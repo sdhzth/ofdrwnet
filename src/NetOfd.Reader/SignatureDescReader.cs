@@ -49,6 +49,11 @@ public static class SignatureDescReader
         var rl = reader.GetResourceLocator();
         var baseLoc = new STLoc(signature.BaseLoc);
         XElement? root = rl.Get(baseLoc);
+        if (root is null && !signature.BaseLoc.StartsWith("/"))
+        {
+            // 兜底：个别文件 BaseLoc 写成文档根相对形式却实际存于 Doc_N/Signs/ 下
+            root = rl.Get(new STLoc("Signs/" + signature.BaseLoc.TrimStart('/')));
+        }
         if (root is null) return null;
 
         var signedValueLoc = ChildText(root, "SignedValue");

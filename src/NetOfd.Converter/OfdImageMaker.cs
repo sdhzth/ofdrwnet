@@ -40,7 +40,29 @@ public class OfdImageMaker : IDisposable
         var (w, h) = GetPageSize(pageIndex);
         // 注释实体（印章/水印等）懒加载并缓存：图层渲染之后由渲染器绘制（对齐 Java AWTMaker）
         _annots ??= _reader.GetAnnotationEntities();
-        return OfdPageRenderer.Render(page, _reader.GetResourceManager(), w, h, opts, _annots);
+        // 签名印章贴图（SES 电子印章，StampAnnot 指定本页位置）：最后盖在最上层。
+        // 注意 PageRef 对应的是 Document.xml <Page ID>（页面节点 ID），
+        // 页面内容文件根节点通常不带 ID，须经 GetPageObjectId（1-based）获取。
+        var pageId = _reader.GetPageObjectId(pageIndex + 1)?.Value.ToString();
+        var stamps = StampExtractor.ExtractForPage(_reader, pageId);
+        return OfdPageRenderer.Render(page, _reader.GetResourceManager(), w, h, opts, _annots, ResolveTemplates(page), stamps);
+    }
+
+    /// <summary>
+    /// 解析页面引用的全部模板页（CT_Template.TemplateID → CommonData.TemplatePage 内容）。
+    /// 引用 ID 无对应模板、或模板无内容时跳过。
+    /// </summary>
+    private List<(Core.BasicStructure.PageObj.Layer.LayerType ZOrder, PageObject Page)> ResolveTemplates(PageObject page)
+    {
+        var res = new List<(Core.BasicStructure.PageObj.Layer.LayerType, PageObject)>();
+        foreach (var t in page.GetTemplates())
+        {
+            if (t.TemplateID is null) continue;
+            var entity = _reader.GetTemplate(t.TemplateID.Value.ToString());
+            if (entity?.Page?.Content is not null)
+                res.Add((t.ZOrder, entity.Page));
+        }
+        return res;
     }
 
     /// <summary>页面尺寸（mm）：优先 PageObject.Area，其次 Document.CommonData.PageArea，最后 A4。</summary>

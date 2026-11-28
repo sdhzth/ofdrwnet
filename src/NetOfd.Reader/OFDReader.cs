@@ -222,11 +222,23 @@ public class OFDReader : IDisposable
         // 宽容：按 LocalName 取 <Signature> 摘要子元素（忽略命名空间前缀差异）
         foreach (var s in el.Elements().Where(e => e.Name.LocalName == "Signature"))
         {
+            var baseLoc = s.Attribute("BaseLoc")?.Value ?? string.Empty;
+            if (baseLoc.Length > 0 && !baseLoc.StartsWith("/"))
+            {
+                // GB/T 33190：BaseLoc 相对位置相对于**引用文件（Signatures.xml）所在目录**，
+                // 而非文档根——解析为绝对路径后再返回，消费方可直接定位。
+                try
+                {
+                    var resolved = STLoc.Resolve(sigLoc.Parent().Value, baseLoc);
+                    baseLoc = new STLoc(resolved.Value).Value;
+                }
+                catch { /* 解析失败则保留原相对路径 */ }
+            }
             res.Add(new SignatureInfo
             {
                 Id = s.Attribute("ID")?.Value ?? string.Empty,
                 Type = s.Attribute("Type")?.Value ?? "Seal",
-                BaseLoc = s.Attribute("BaseLoc")?.Value ?? string.Empty,
+                BaseLoc = baseLoc,
                 Relative = s.Attribute("Relative")?.Value,
             });
         }

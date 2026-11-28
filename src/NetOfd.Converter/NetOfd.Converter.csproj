@@ -20,5 +20,6 @@
     <ProjectReference Include="..\NetOfd.Pkg\NetOfd.Pkg.csproj" />
     <ProjectReference Include="..\NetOfd.Layout\NetOfd.Layout.csproj" />
     <ProjectReference Include="..\NetOfd.Graphics2D\NetOfd.Graphics2D.csproj" />
+    <ProjectReference Include="..\NetOfd.Sign\NetOfd.Sign.csproj" />
   </ItemGroup>
 </Project>

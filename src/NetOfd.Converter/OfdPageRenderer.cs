@@ -29,6 +29,8 @@ public static class OfdPageRenderer
     /// <param name="pageHmm">页面高度（mm）</param>
     /// <param name="opts">配置项</param>
     /// <param name="annots">页面注释实体（可为 null）；非 null 时在图层之后绘制注释外观（对齐 Java AWTMaker）</param>
+    /// <param name="templates">页面引用的模板页（ZOrder + 内容）；模板层按引用 ZOrder 与页面层统一排序合成</param>
+    /// <param name="stamps">签名印章贴图（Boundary + 图片字节 + 格式声明，来自 <see cref="StampExtractor"/>）；在图层与注释之后绘制</param>
     /// <returns>渲染后的位图；页为空时返回 null</returns>
     public static SKBitmap? Render(
         PageObject? page,
@@ -36,7 +38,9 @@ public static class OfdPageRenderer
         double pageWmm,
         double pageHmm,
         ConverterOptions opts,
-        IReadOnlyList<AnnotionEntity>? annots = null)
+        IReadOnlyList<AnnotionEntity>? annots = null,
+        IReadOnlyList<(LayerType ZOrder, PageObject Page)>? templates = null,
+        IReadOnlyList<(Core.BasicType.STBox Boundary, byte[] Picture, string PictureType)>? stamps = null)
     {
         if (page is null) return null;
 
@@ -46,7 +50,7 @@ public static class OfdPageRenderer
         var bitmap = new SKBitmap(w, h);
         using var canvas = new SKCanvas(bitmap);
         canvas.Clear(opts.Background);
-        RenderTo(canvas, page, resMgt, opts, annots);
+        RenderTo(canvas, page, resMgt, opts, annots, templates, stamps);
         return bitmap;
     }
 
@@ -63,23 +67,48 @@ public static class OfdPageRenderer
     /// <param name="resMgt">资源管理器</param>
     /// <param name="opts">配置项</param>
     /// <param name="annots">页面注释实体（可为 null）；非 null 时在图层之后绘制注释外观（对齐 Java AWTMaker）</param>
+    /// <param name="templates">页面引用的模板页（ZOrder + 内容）；模板层按引用 ZOrder 与页面层统一排序合成</param>
+    /// <param name="stamps">签名印章贴图（Boundary + 图片字节 + 格式声明）；在图层与注释之后绘制</param>
     public static void RenderTo(
         SKCanvas canvas,
         PageObject? page,
         ResourceManage resMgt,
         ConverterOptions opts,
-        IReadOnlyList<AnnotionEntity>? annots = null)
+        IReadOnlyList<AnnotionEntity>? annots = null,
+        IReadOnlyList<(LayerType ZOrder, PageObject Page)>? templates = null,
+        IReadOnlyList<(Core.BasicType.STBox Boundary, byte[] Picture, string PictureType)>? stamps = null)
     {
         if (page is null) return;
 
         int restoreTo = canvas.Save();
         try
         {
+            // 合成模板层与页面内容层，按统一 Z 序绘制：
+            //   模板层取页面引用（CT_Template.ZOrder）的顺序，映射为 *_Template 变体；
+            //   页面层取图层自身 Type。枚举序天然满足 Background < Body < Foreground，
+            //   且 *_Template 排在同组页面层之前（模板在下、页面内容在上）。
+            var renderLayers = new List<(int Priority, int Seq, CTLayer Layer)>();
+            int seq = 0;
+            if (templates is not null)
+            {
+                foreach (var (zOrder, tplPage) in templates)
+                {
+                    var tplContent = tplPage?.Content;
+                    if (tplContent is null) continue;
+                    int prio = (int)ToTemplateVariant(zOrder);
+                    foreach (var l in tplContent.GetLayers())
+                        renderLayers.Add((prio, seq++, l));
+                }
+            }
             var content = page.Content;
-            if (content is null) return;
+            if (content is not null)
+            {
+                foreach (var l in content.GetLayers())
+                    renderLayers.Add(((int)l.LayerType, seq++, l));
+            }
 
             // 按图层 Z 序绘制（Background → Body → Foreground）
-            foreach (var layer in content.GetLayersInZOrder())
+            foreach (var (_, _, layer) in renderLayers.OrderBy(g => g.Priority).ThenBy(g => g.Seq))
             {
                 if (layer is null) continue;
 
@@ -130,6 +159,11 @@ public static class OfdPageRenderer
             // 「绘制注解对象」循环——电子印章、水印等注释均走此路径）。
             if (annots is not null && annots.Count > 0)
                 RenderAnnots(canvas, annots, resMgt, opts);
+
+            // 签名印章贴图（SES 电子印章）：最后绘制，保证盖在全部内容之上。
+            if (stamps is not null)
+                foreach (var (boundary, picture, pictureType) in stamps)
+                    DrawStamp(canvas, boundary, picture, pictureType, opts);
         }
         finally
         {
@@ -230,6 +264,99 @@ public static class OfdPageRenderer
     }
 
     // ── 页面注释（对齐 Java AWTMaker.writePage 注解对象循环）────
+
+    /// <summary>把图层基础类型映射为对应的 *_Template 变体（模板层排在同组页面层之前）。</summary>
+    private static LayerType ToTemplateVariant(LayerType type) => type switch
+    {
+        LayerType.Background or LayerType.Background_Template => LayerType.Background_Template,
+        LayerType.Body or LayerType.Body_Template => LayerType.Body_Template,
+        _ => LayerType.Foreground_Template,
+    };
+
+    /// <summary>
+    /// 绘制签名印章贴图：等比缩放放进 Boundary（页坐标 mm）内并居中，
+    /// 坐标按 <see cref="ConverterOptions.PPM"/> 换算为像素（与图元一致，无全局画布缩放）。
+    /// <para>
+    /// 支持两类章体：位图（PNG/JPG/SVG，SkiaSharp 直接解码）与
+    /// GB/T 38540 矢量章（PictureType="OFD"，zip 迷你 OFD 包）——矢量章用本渲染器
+    /// 自身离屏渲染（不递归印章，防环）。
+    /// </para>
+    /// </summary>
+    private static void DrawStamp(SKCanvas canvas, Core.BasicType.STBox boundary,
+        byte[] picture, string pictureType, ConverterOptions opts)
+    {
+        if (boundary.Width <= 0 || boundary.Height <= 0 || picture.Length == 0) return;
+
+        double ppm = opts.PPM;
+
+        // 矢量章（迷你 OFD 包）→ 离屏渲染为位图
+        SKBitmap? vectorBmp = null;
+        SKImage? img = null;
+        try
+        {
+            if (picture[0] == 0x50 && picture[1] == 0x4B || // zip 魔数 PK
+                "ofd".Equals(pictureType, StringComparison.OrdinalIgnoreCase))
+            {
+                vectorBmp = RenderVectorStamp(picture, opts);
+            }
+            if (vectorBmp is null)
+                img = SKImage.FromEncodedData(picture);
+            if (img is null && vectorBmp is null) return;
+
+            double scale = img is not null
+                ? Math.Min(boundary.Width / img.Width, boundary.Height / img.Height)
+                : Math.Min(boundary.Width / vectorBmp!.Width, boundary.Height / vectorBmp.Height);
+            double sw = img?.Width ?? vectorBmp!.Width;
+            double sh = img?.Height ?? vectorBmp!.Height;
+            double dw = sw * scale, dh = sh * scale;
+            double dx = boundary.TopLeftX + (boundary.Width - dw) / 2;
+            double dy = boundary.TopLeftY + (boundary.Height - dh) / 2;
+
+            var dest = new SKRect(
+                (float)(dx * ppm), (float)(dy * ppm),
+                (float)((dx + dw) * ppm), (float)((dy + dh) * ppm));
+            using var paint = new SKPaint { FilterQuality = SKFilterQuality.High };
+            if (img is not null) canvas.DrawImage(img, dest, paint);
+            else canvas.DrawBitmap(vectorBmp, dest, paint);
+        }
+        finally
+        {
+            img?.Dispose();
+            vectorBmp?.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// 将 GB/T 38540 矢量章（zip 形式的迷你 OFD 包）离屏渲染为位图。
+    /// 递归保护：渲染章体页时不提取/绘制其自身签名印章。
+    /// <para>
+    /// 背景必须<b>透明</b>：章以"盖章"方式叠加在宿主页内容之上，
+    /// 若用白色背景位图会把 Boundary 矩形内的页面文字全部遮住。
+    /// </para>
+    /// </summary>
+    private static SKBitmap? RenderVectorStamp(byte[] picture, ConverterOptions opts)
+    {
+        try
+        {
+            using var ms = new MemoryStream(picture);
+            using var reader = new NetOfd.Reader.OFDReader(ms);
+            var page = reader.GetPage(0);
+            if (page is null) return null;
+            var (wmm, hmm) = PageSizeUtil.GetPageSize(reader, 0);
+            // 章体按宿主页 PPM 渲染，保证缩放到 Boundary 时清晰度与宿主一致；
+            // 背景透明，仅保留章体自身笔画（印文），实现"透底"效果
+            var stampOpts = new ConverterOptions
+            {
+                PPM = opts.PPM,
+                Background = SKColors.Transparent,
+            };
+            return Render(page, reader.GetResourceManager(), wmm, hmm, stampOpts);
+        }
+        catch
+        {
+            return null; // 章 包损坏/非 OFD 结构时静默跳过
+        }
+    }
 
     /// <summary>
     /// 渲染页面注释外观：每个 <see cref="NetOfd.Core.Annotation.PageAnnot.Annot.Appearance"/>（CT_PageBlock）按 Boundary
