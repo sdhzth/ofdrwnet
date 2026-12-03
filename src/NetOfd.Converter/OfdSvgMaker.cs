@@ -1,4 +1,5 @@
 using NetOfd.Reader;
+using NetOfd.Reader.Model;
 using SkiaSharp;
 using System.Text;
 
@@ -87,6 +88,12 @@ public class OfdSvgMaker : IDisposable
         int w = PixelOf(wmm, Options.PPM);
         int h = PixelOf(hmm, Options.PPM);
 
+        // 模板层与签名印章：与 OfdImageMaker.MakePage 保持同一合成规则
+        // （模板按引用 ZOrder 合成；SES 印章最后盖在最上层）
+        _annots ??= _reader.GetAnnotationEntities();
+        var pageId = _reader.GetPageObjectId(pageIndex + 1)?.Value.ToString();
+        var stamps = StampExtractor.ExtractForPage(_reader, pageId);
+
         using var ms = new MemoryStream();
         // 注意：SVG 的结尾标签在 canvas / wstream 释放时才写出，
         // 因此必须先离开 using 块再读取 MemoryStream，否则拿到的是残缺 XML。
@@ -100,10 +107,30 @@ public class OfdSvgMaker : IDisposable
                 canvas.DrawRect(new SKRect(0, 0, w, h), bg);
             }
 
-            OfdPageRenderer.RenderTo(canvas, page, _reader.GetResourceManager(), Options);
+            OfdPageRenderer.RenderTo(canvas, page, _reader.GetResourceManager(), Options,
+                _annots, ResolveTemplates(page), stamps);
         }
 
         return Encoding.UTF8.GetString(ms.ToArray());
+    }
+
+    private List<AnnotionEntity>? _annots;
+
+    /// <summary>
+    /// 解析页面引用的全部模板页（CT_Template.TemplateID → CommonData.TemplatePage 内容）。
+    /// 引用 ID 无对应模板、或模板无内容时跳过。
+    /// </summary>
+    private List<(Core.BasicStructure.PageObj.Layer.LayerType ZOrder, Core.BasicStructure.PageObj.PageObject Page)> ResolveTemplates(Core.BasicStructure.PageObj.PageObject page)
+    {
+        var res = new List<(Core.BasicStructure.PageObj.Layer.LayerType, Core.BasicStructure.PageObj.PageObject)>();
+        foreach (var t in page.GetTemplates())
+        {
+            if (t.TemplateID is null) continue;
+            var entity = _reader.GetTemplate(t.TemplateID.Value.ToString());
+            if (entity?.Page?.Content is not null)
+                res.Add((t.ZOrder, entity.Page));
+        }
+        return res;
     }
 
     private static int PixelOf(double mm, double ppm)

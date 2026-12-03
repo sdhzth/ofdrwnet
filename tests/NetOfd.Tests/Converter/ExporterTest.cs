@@ -209,7 +209,7 @@ public class ExporterTest
     // ══════════════════════════════════════════════════════
 
     [Fact]
-    public void HtmlExporter_ShouldEmbedSvgAndSelectableTextLayer()
+    public void HtmlExporter_ShouldEmbedVisualAndSelectableTextLayer()
     {
         var dir = Dir("html");
         string ofd = MakeTextOfd(dir, "HTML导出验证文字");
@@ -226,7 +226,8 @@ public class ExporterTest
         Assert.EndsWith("</html>", doc);
         Assert.Contains("<title>病历预览</title>", doc);
         Assert.Contains("class=\"ofd-page\"", doc);
-        Assert.Contains("<svg", doc);
+        // 默认位图视觉层：PNG data URI（性能：Skia SVG 画布对每次文本调用有 ~13ms 固定开销）
+        Assert.Contains("data:image/png;base64,", doc);
         // 文本层：透明但可选中
         Assert.Contains("class=\"ofd-text\"", doc);
         Assert.Contains("color:transparent", doc);
@@ -236,10 +237,25 @@ public class ExporterTest
     }
 
     [Fact]
-    public void HtmlExporter_TextLayerDisabled_ShouldOnlyKeepSvg()
+    public void HtmlExporter_VectorMode_ShouldEmbedSvg()
+    {
+        var dir = Dir("html_svg");
+        string ofd = MakeTextOfd(dir, "矢量视觉层");
+        string html = Path.Combine(dir, "out.html");
+
+        using (var exporter = new HtmlExporter(ofd, html) { BitmapVisual = false })
+            exporter.Export();
+
+        string doc = File.ReadAllText(html);
+        Assert.Contains("<svg", doc);
+        Assert.DoesNotContain("data:image/png;base64,", doc);
+    }
+
+    [Fact]
+    public void HtmlExporter_TextLayerDisabled_ShouldOnlyKeepVisual()
     {
         var dir = Dir("html_notext");
-        string ofd = MakeTextOfd(dir, "仅矢量层");
+        string ofd = MakeTextOfd(dir, "仅视觉层");
         string html = Path.Combine(dir, "out.html");
 
         using (var exporter = new HtmlExporter(ofd, html))
@@ -249,7 +265,7 @@ public class ExporterTest
         }
 
         string doc = File.ReadAllText(html);
-        Assert.Contains("<svg", doc);
+        Assert.Contains("class=\"ofd-canvas\"", doc);
         Assert.DoesNotContain("class=\"ofd-text\"", doc);
     }
 

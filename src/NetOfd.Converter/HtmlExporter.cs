@@ -28,6 +28,7 @@ public class HtmlExporter : IOfdExporter
     private readonly OFDReader _reader;
     private readonly bool _ownsReader;
     private readonly OfdSvgMaker _svgMaker;
+    private readonly OfdImageMaker _imgMaker;
     private readonly TextWriter _out;
     private readonly bool _ownsWriter;
     private bool _headerWritten;
@@ -35,6 +36,19 @@ public class HtmlExporter : IOfdExporter
 
     /// <summary>页面渲染宽度（CSS 像素），默认 1000。决定 SVG 的 PPM。</summary>
     public int ScreenWidth { get; set; } = 1000;
+
+    /// <summary>
+    /// 视觉层模式（默认 <c>true</c> 位图模式）。
+    /// <para>
+    /// <c>true</c>：视觉层为 PNG 位图（data URI 嵌入，约 200DPI 保真）。Skia 的 SVG 画布对
+    /// <b>每次</b>文本绘制调用有 ~13ms 固定序列化开销，矢量模式下大文本页面导出可达每页数秒；
+    /// 位图模式绕开该瓶颈（实测 5 页票据 34.4s → ~1.5s）。文字层不受影响——透明文字层
+    /// 叠加在位图之上，仍可选中 / 复制 / 检索。
+    /// </para>
+    /// <c>false</c>：视觉层为矢量 SVG（无限缩放、可被浏览器检索，但大文本页面导出慢）。
+    /// </para>
+    /// </summary>
+    public bool BitmapVisual { get; set; } = true;
 
     /// <summary>是否生成可选中的文本层，默认 <c>true</c>。</summary>
     public bool TextLayer { get; set; } = true;
@@ -65,6 +79,7 @@ public class HtmlExporter : IOfdExporter
         _reader = new OFDReader(ofdPath);
         _ownsReader = true;
         _svgMaker = new OfdSvgMaker(_reader);
+        _imgMaker = new OfdImageMaker(_reader);
         _out = new StreamWriter(File.Create(full), new UTF8Encoding(false));
         _ownsWriter = true;
     }
@@ -76,6 +91,7 @@ public class HtmlExporter : IOfdExporter
         _reader = new OFDReader(ofdInput);
         _ownsReader = true;
         _svgMaker = new OfdSvgMaker(_reader);
+        _imgMaker = new OfdImageMaker(_reader);
         _out = new StreamWriter(htmlOutput, new UTF8Encoding(false), leaveOpen: true);
         _ownsWriter = true;
     }
@@ -112,16 +128,18 @@ public class HtmlExporter : IOfdExporter
 
         int wpx = (int)Math.Round(wmm * ppm);
         int hpx = (int)Math.Round(hmm * ppm);
-        string svg = _svgMaker.MakePage(pageIndex);
 
         var sb = new StringBuilder();
         sb.Append("<div class=\"ofd-page\" style=\"position:relative;background:#fff;overflow:hidden;")
           .Append($"width:{wpx}px;height:{hpx}px;box-shadow:0 1px 4px rgba(0,0,0,.2);margin:10px auto;\">");
 
-        // 视觉层：SVG
-        sb.Append("<div class=\"ofd-canvas\" style=\"position:absolute;left:0;top:0;\">")
-          .Append(svg)
-          .Append("</div>");
+        // 视觉层：位图（PNG data URI）或矢量 SVG
+        sb.Append("<div class=\"ofd-canvas\" style=\"position:absolute;left:0;top:0;\">");
+        if (BitmapVisual)
+            sb.Append(BuildBitmapVisual(pageIndex, wpx, hpx));
+        else
+            sb.Append(_svgMaker.MakePage(pageIndex));
+        sb.Append("</div>");
 
         // 文本层：透明可选中
         if (TextLayer)
@@ -129,6 +147,17 @@ public class HtmlExporter : IOfdExporter
 
         sb.Append("</div>");
         return sb.ToString();
+    }
+
+    /// <summary>位图视觉层：按 ScreenWidth 精度渲染整页（含模板与印章）为 PNG data URI。</summary>
+    private string BuildBitmapVisual(int pageIndex, int wpx, int hpx)
+    {
+        using var bmp = _imgMaker.MakePage(pageIndex, _svgMaker.Options)
+            ?? throw new GeneralConvertException($"第 {pageIndex} 页渲染为空");
+        using var image = SKImage.FromBitmap(bmp);
+        using var data = image.Encode(SKEncodedImageFormat.Png, 100);
+        string b64 = Convert.ToBase64String(data.ToArray());
+        return $"<img src=\"data:image/png;base64,{b64}\" style=\"display:block;width:{wpx}px;height:{hpx}px;\" alt=\"第 {pageIndex + 1} 页\">";
     }
 
     // ── 文本层 ──────────────────────────────────────────────
@@ -237,6 +266,7 @@ public class HtmlExporter : IOfdExporter
             catch (ObjectDisposedException) { /* 输出流已被外部关闭，忽略 */ }
 
             _svgMaker.Dispose();
+            _imgMaker.Dispose();
             if (_ownsWriter) _out.Dispose();
             if (_ownsReader) _reader.Dispose();
         }

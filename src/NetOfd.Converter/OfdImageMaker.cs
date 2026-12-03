@@ -14,17 +14,29 @@ namespace NetOfd.Converter;
 public class OfdImageMaker : IDisposable
 {
     private readonly OFDReader _reader;
+    private readonly bool _ownsReader;
     private List<AnnotionEntity>? _annots;
     private bool _disposed;
 
     public OfdImageMaker(string ofdPath)
     {
         _reader = new OFDReader(ofdPath);
+        _ownsReader = true;
     }
 
     public OfdImageMaker(Stream ofdInput)
     {
         _reader = new OFDReader(ofdInput);
+        _ownsReader = true;
+    }
+
+    /// <summary>
+    /// 复用已有的 <see cref="OFDReader"/>（默认<b>不</b>接管其生命周期，调用方负责释放）。
+    /// </summary>
+    public OfdImageMaker(OFDReader reader, bool ownsReader = false)
+    {
+        _reader = reader ?? throw new ArgumentNullException(nameof(reader));
+        _ownsReader = ownsReader;
     }
 
     /// <summary>文档总页数</summary>
@@ -73,7 +85,7 @@ public class OfdImageMaker : IDisposable
     {
         if (!_disposed)
         {
-            _reader.Dispose();
+            if (_ownsReader) _reader.Dispose();
             _disposed = true;
         }
         GC.SuppressFinalize(this);

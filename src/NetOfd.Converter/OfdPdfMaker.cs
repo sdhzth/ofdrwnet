@@ -1,4 +1,5 @@
 using NetOfd.Reader;
+using NetOfd.Reader.Model;
 using SkiaSharp;
 
 namespace NetOfd.Converter;
@@ -72,9 +73,33 @@ public class OfdPdfMaker : IDisposable
         float wpt = (float)(wmm * 72.0 / 25.4);
         float hpt = (float)(hmm * 72.0 / 25.4);
 
+        // 模板层与签名印章：与 OfdImageMaker.MakePage 保持同一合成规则
+        _annots ??= _reader.GetAnnotationEntities();
+        var pageId = _reader.GetPageObjectId(pageIndex + 1)?.Value.ToString();
+        var stamps = StampExtractor.ExtractForPage(_reader, pageId);
+
         using var canvas = doc.BeginPage(wpt, hpt);
-        OfdPageRenderer.RenderTo(canvas, page, _reader.GetResourceManager(), Options);
+        OfdPageRenderer.RenderTo(canvas, page, _reader.GetResourceManager(), Options,
+            _annots, ResolveTemplates(page), stamps);
         doc.EndPage();
+    }
+
+    private List<AnnotionEntity>? _annots;
+
+    /// <summary>
+    /// 解析页面引用的全部模板页（与 OfdImageMaker.ResolveTemplates 同一规则）。
+    /// </summary>
+    private List<(Core.BasicStructure.PageObj.Layer.LayerType ZOrder, Core.BasicStructure.PageObj.PageObject Page)> ResolveTemplates(Core.BasicStructure.PageObj.PageObject page)
+    {
+        var res = new List<(Core.BasicStructure.PageObj.Layer.LayerType, Core.BasicStructure.PageObj.PageObject)>();
+        foreach (var t in page.GetTemplates())
+        {
+            if (t.TemplateID is null) continue;
+            var entity = _reader.GetTemplate(t.TemplateID.Value.ToString());
+            if (entity?.Page?.Content is not null)
+                res.Add((t.ZOrder, entity.Page));
+        }
+        return res;
     }
 
     /// <summary>

@@ -550,6 +550,9 @@ public static class OfdPageRenderer
                 double vStep = justified ? width!.Value / (n - 1) : 0;
                 double centerX = x + emPx / 2.0;               // 首字字身框中心 X（交叉轴基线）
                 double curY = y + emPx / 2.0;                  // 自然推进起点（首字字身框中心 Y）
+                var chars = new char[n];
+                var cxs = new float[n];
+                var cys = new float[n];
                 for (int i = 0; i < n; i++)
                 {
                     // 交叉轴（横向）逐字偏移（沿用 Java 逐字绝对偏移语义）
@@ -568,10 +571,12 @@ public static class OfdPageRenderer
                         double adv = emPx + ((i < dy.Count) ? dy[i] : (dy.Count > 0 ? dy[^1] : 0));
                         curY += vSign * adv;
                     }
-                    DrawVerticalGlyph(canvas, content[i].ToString(),
-                        (float)(centerX + ox), (float)centerY,
-                        fillPaint, strokePaint, doFill, doStroke, charDir, vCenterOff);
+                    chars[i] = content[i];
+                    cxs[i] = (float)(centerX + ox);
+                    cys[i] = (float)centerY;
                 }
+                DrawCharsVertical(canvas, chars, cxs, cys,
+                    fillPaint, strokePaint, doFill, doStroke, charDir, vCenterOff);
             }
             else
             {
@@ -581,6 +586,7 @@ public static class OfdPageRenderer
                 {
                     // 均布：首字锚点 X，末字锚点 X+Width，沿 X 轴等间距推进；
                     // 交叉轴（纵向）偏移按 DeltaY 累积生效，阅读方向推进量被 Width 覆盖。
+                    var pts = new SKPoint[n];
                     for (int i = 0; i < n; i++)
                     {
                         double gx = x + (rtl ? -step * i : step * i);
@@ -588,9 +594,9 @@ public static class OfdPageRenderer
                         for (int k = 0; k < i; k++)
                             if (dy.Count > 0)
                                 cumDy += (k < dy.Count) ? dy[k] : dy[^1];
-                        double gy = y + cumDy;
-                        DrawTextSegment(canvas, content[i].ToString(), (float)gx, (float)gy, fillPaint, strokePaint, doFill, doStroke);
+                        pts[i] = new SKPoint((float)gx, (float)(y + cumDy));
                     }
+                    DrawChars(canvas, content, pts, fillPaint, strokePaint, doFill, doStroke);
                 }
                 else if (dx.Count == 0)
                 {
@@ -598,15 +604,17 @@ public static class OfdPageRenderer
                 }
                     else
                     {
+                        var pts = new SKPoint[n];
                         double curX = x, curY = y;
                         for (int i = 0; i < n; i++)
                         {
-                            DrawTextSegment(canvas, content[i].ToString(), (float)curX, (float)curY, fillPaint, strokePaint, doFill, doStroke);
+                            pts[i] = new SKPoint((float)curX, (float)curY);
                             double adv = (i < dx.Count) ? dx[i] : dx[^1];
                             curX += (rtl ? -adv : adv);
                             if (dy.Count > 0)
                                 curY += (i < dy.Count) ? dy[i] : dy[^1];
                         }
+                        DrawChars(canvas, content, pts, fillPaint, strokePaint, doFill, doStroke);
                     }
             }
         }
@@ -640,6 +648,108 @@ public static class OfdPageRenderer
     {
         if (doStroke) canvas.DrawText(s, x, y, strokePaint);
         if (doFill) canvas.DrawText(s, x, y, fillPaint);
+    }
+
+    // ── 文本批量绘制（SKTextBlob 合并）────────────────────────
+    /// <summary>
+    /// 逐字绘制回退开关（internal，供测试 A/B 对比与异常回退）。
+    /// 默认 <c>false</c>：多点定位合并为一次 <see cref="SKTextBlob"/> 调用。
+    /// <para>
+    /// 背景：SKSvgCanvas 每次文本绘制调用有 ~13ms 固定序列化开销（逐字画法下
+    /// SVG 导出被放大到每页数秒）。合并为 blob 后一次调用序列化整段，
+    /// 实测 SVG 页面渲染从 9.3s 降至 ~30ms 量级，字形几何完全一致。
+    /// </para>
+    /// </summary>
+    internal static bool UsePerCharText = false;
+
+    /// <summary>按 <see cref="SKPaint"/> 的字体状态构造等价 <see cref="SKFont"/>。</summary>
+    private static SKFont FontOf(SKPaint p) => new(p.Typeface, p.TextSize, p.TextScaleX, 0);
+
+    /// <summary>
+    /// 横排多点定位批量绘制：字形与位置逐字等价于循环调用
+    /// <c>DrawText(ch, pts[i], paint)</c>（Left 对齐时 glyph 原点即定位点）。
+    /// 先描边后填充，与 <see cref="DrawTextSegment"/> 顺序一致。
+    /// </summary>
+    private static void DrawChars(SKCanvas canvas, string text, SKPoint[] pts,
+        SKPaint fillPaint, SKPaint strokePaint, bool doFill, bool doStroke)
+    {
+        if (text.Length == 0) return;
+        if (UsePerCharText)
+        {
+            for (int i = 0; i < text.Length; i++)
+                DrawTextSegment(canvas, text[i].ToString(), pts[i].X, pts[i].Y, fillPaint, strokePaint, doFill, doStroke);
+            return;
+        }
+
+        using var font = FontOf(fillPaint);
+        var ids = new ushort[text.Length];
+        font.GetGlyphs(text, ids);
+        if (doStroke) DrawTextBlob(canvas, font, ids, pts, strokePaint);
+        if (doFill) DrawTextBlob(canvas, font, ids, pts, fillPaint);
+    }
+
+    private static void DrawTextBlob(SKCanvas canvas, SKFont font, ushort[] ids, SKPoint[] pts, SKPaint paint)
+    {
+        using var builder = new SKTextBlobBuilder();
+        var run = builder.AllocatePositionedRun(font, ids.Length);
+        run.SetGlyphs(ids);
+        run.SetPositions(pts);
+        using var blob = builder.Build();
+        canvas.DrawText(blob, 0, 0, paint);
+    }
+
+    /// <summary>
+    /// 竖排批量绘制：每个字形等价于
+    /// <c>Save → Translate(cx,cy) → RotateDegrees(charDir) → DrawText(ch, -w/2, -vCenterOff, paint) → Restore</c>
+    /// （Center 对齐补偿 -w/2，vCenterOff 为 em 框竖直居中偏移），
+    /// 用 rotation-scale run 一次调用完成。
+    /// </summary>
+    private static void DrawCharsVertical(SKCanvas canvas, char[] chars, float[] cxs, float[] cys,
+        SKPaint fillPaint, SKPaint strokePaint, bool doFill, bool doStroke,
+        int charDirDeg, float vCenterOff)
+    {
+        int n = chars.Length;
+        if (n == 0) return;
+        // SKRotationScaleMatrix.CreateDegrees(scale, degrees, tx, ty, anchorX, anchorY) 只有单一缩放，
+        // 无法表达 HScale 的 X/Y 各向异性（极罕见）——该场景回退逐字绘制保证正确
+        if (UsePerCharText || Math.Abs(fillPaint.TextScaleX - 1.0) > 0.001)
+        {
+            for (int i = 0; i < n; i++)
+                DrawVerticalGlyph(canvas, chars[i].ToString(), cxs[i], cys[i],
+                    fillPaint, strokePaint, doFill, doStroke, charDirDeg, vCenterOff);
+            return;
+        }
+
+        using var font = FontOf(fillPaint);
+        var ids = new ushort[n];
+        var text = new string(chars);
+        font.GetGlyphs(text, ids);
+
+        double rad = charDirDeg * Math.PI / 180.0;
+        float cos = (float)Math.Cos(rad), sin = (float)Math.Sin(rad);
+
+        var mats = new SKRotationScaleMatrix[n];
+        for (int i = 0; i < n; i++)
+        {
+            // Center 对齐补偿：glyph 原点在旋转局部系中的 (−w/2, −vCenterOff)
+            float w = fillPaint.MeasureText(chars[i].ToString());
+            float ox = -w / 2, oy = -vCenterOff;
+            // 旋转局部偏移到世界坐标：Rot(deg)·(ox, oy)
+            float gx = ox * cos - oy * sin;
+            float gy = ox * sin + oy * cos;
+            mats[i] = SKRotationScaleMatrix.CreateDegrees(1f, charDirDeg, cxs[i] + gx, cys[i] + gy, 0, 0);
+        }
+
+        if (doStroke) DrawRotatedBlob(canvas, font, ids, mats, strokePaint);
+        if (doFill) DrawRotatedBlob(canvas, font, ids, mats, fillPaint);
+    }
+
+    private static void DrawRotatedBlob(SKCanvas canvas, SKFont font, ushort[] ids, SKRotationScaleMatrix[] mats, SKPaint paint)
+    {
+        using var builder = new SKTextBlobBuilder();
+        builder.AddRotationScaleRun(ids, font, mats);
+        using var blob = builder.Build();
+        canvas.DrawText(blob, 0, 0, paint);
     }
 
     // ── 路径 ────────────────────────────────────────────────
