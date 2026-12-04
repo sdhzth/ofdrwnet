@@ -222,8 +222,18 @@ internal class ResManagerG2D
             MediaFile = new STLoc(fileName)
         };
         var docRes = _doc.DocDir.ObtainDocumentRes();
+        // AddResource 写入 Doc_0/Res/，DocumentRes.xml 必须声明 BaseLoc="Res"，
+        // 否则 Reader 按 Doc_0/ 直接解析媒体文件而找不到（图片图元渲染为空白）。
+        docRes.BaseLoc ??= new STLoc("Res");
         docRes.AddMultiMedia(mm);
         _doc.DocDir.SetDocumentRes(docRes);
+        // 关键：Document.xml 的 CommonData 必须显式登记 DocumentRes，
+        // 否则 OFDReader 的资源枚举不会加载该文件，所有 ImageObject 渲染为空白。
+        var doc = _doc.DocDir.ObtainDocument();
+        var common = doc.ObtainCommonData();
+        if (common.DocumentResList.Count == 0)
+            common.AddDocumentRes(new STLoc("DocumentRes.xml"));
+        _doc.DocDir.SetDocument(doc);
 
         return new OFDMedia
         {

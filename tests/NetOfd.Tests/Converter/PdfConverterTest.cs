@@ -275,4 +275,58 @@ public class PdfConverterTest
         var pages = reader.GetPages().Where(p => p is not null).ToList();
         Assert.Equal(4, pages.Count);
     }
+
+    /// <summary>
+    /// PDFGraphicsConverter（图形化 PDF→OFD）：整页渲染为图片图元，
+    /// 并验证 OFDGraphicsDocument 生成的 DocumentRes 登记正确（BaseLoc + DocumentRes 引用），
+    /// 使回读渲染不出现空白图片。
+    /// </summary>
+    [Fact]
+    public void PdfGraphicsConverter_ShouldEmbedRenderedPageAsImage()
+    {
+        var pdfPath = CreatePdf(1);
+        var ofdPath = Path.Combine(OutDir(), "gfx_convert.ofd");
+
+        using (var conv = new PdfGraphicsConverter(ofdPath))
+        {
+            conv.Convert(pdfPath);
+            conv.Close();
+        }
+        Assert.True(File.Exists(ofdPath));
+
+        // 结构断言：Document.xml 登记 DocumentRes；DocumentRes.xml 声明 BaseLoc="Res"
+        using (var zip = System.IO.Compression.ZipFile.OpenRead(ofdPath))
+        {
+            var docEntry = zip.GetEntry("Doc_0/Document.xml");
+            Assert.NotNull(docEntry);
+            using (var s = docEntry!.Open())
+            {
+                var x = XDocument.Load(s);
+                var ns = XNamespace.Get("http://www.ofdspec.org/2016");
+                var res = x.Root?.Element(ns + "CommonData")?.Element(ns + "DocumentRes");
+                Assert.NotNull(res);
+                Assert.Equal("DocumentRes.xml", res!.Value);
+            }
+            var resEntry = zip.GetEntry("Doc_0/DocumentRes.xml");
+            Assert.NotNull(resEntry);
+            using (var s = resEntry!.Open())
+            {
+                var x = XDocument.Load(s);
+                Assert.Equal("Res", x.Root?.Attribute("BaseLoc")?.Value);
+            }
+        }
+
+        // 回读渲染：生成的图片图元必须能被渲染出内容（非空白页）
+        using var reader = new NetOfd.Reader.OFDReader(ofdPath);
+        Assert.Equal(1, reader.GetPageCount());
+        var files = ConvertHelper.ToImage(ofdPath, Path.Combine(OutDir(), "gfx_png"), "png", 3);
+        Assert.Single(files);
+        using var bmp = SkiaSharp.SKBitmap.Decode(files[0]);
+        Assert.NotNull(bmp);
+        int painted = 0;
+        for (int y = 0; y < bmp!.Height; y++)
+            for (int x = 0; x < bmp.Width; x++)
+                if (bmp.GetPixel(x, y) != SkiaSharp.SKColors.White) painted++;
+        Assert.True(painted > 100, $"图形化转换页应有可见内容（实际 {painted} 像素）");
+    }
 }

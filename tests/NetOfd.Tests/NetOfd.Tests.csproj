@@ -17,6 +17,7 @@
     <None Include="Resources\SESV4SignDoc.ofd" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Resources\UserV4.esl" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Resources\SESealData.DER" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="Resources\SignedValueV5.dat" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Resources\hello-integrity.ofd" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Resources\sign_cert.pem" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Resources\sign_key.pem" CopyToOutputDirectory="PreserveNewest" />

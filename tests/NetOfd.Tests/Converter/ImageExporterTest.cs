@@ -167,6 +167,50 @@ public class ImageExporterTest
         Assert.All(paths, p => Assert.True(File.Exists(p), "应生成 PNG 文件"));
         Assert.All(paths, p => Assert.True(SKBitmapLoader.Load(p).Width > 0, "PNG 应可解码"));
     }
+
+    // ── DPI 元数据（PNG pHYs / JPEG JFIF APP0）────────────────────
+    [Fact]
+    public void ExportPng_ShouldWritePhysChunk()
+    {
+        var ofdPath = Out("dpi_png.ofd");
+        using (var doc = new OFDDoc(ofdPath))
+            doc.Add(new Paragraph().AddText("DPI 元数据").SetFontSize(12d));
+
+        var dir = Out("dpi_png_imgs");
+        var ppm = 7.874; // ≈200 DPI
+        var paths = ConvertHelper.ToImage(ofdPath, dir, "png", ppm);
+        var bytes = File.ReadAllBytes(paths[0]);
+
+        // PNG 签名(8) + IHDR(4len+4type+13data+4crc=25) 之后应为 pHYs 块
+        Assert.Equal(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 }, bytes[..8]);
+        Assert.Equal("pHYs"u8.ToArray(), bytes[37..41]);
+        int pxPerMeter = (int)((bytes[41] << 24) | (bytes[42] << 16) | (bytes[43] << 8) | bytes[44]);
+        Assert.Equal(7874, pxPerMeter); // ppm × 1000
+        Assert.Equal(7874, (int)((bytes[45] << 24) | (bytes[46] << 16) | (bytes[47] << 8) | bytes[48]));
+        Assert.Equal(1, bytes[49]);     // unit = meter（X/Y 各 4 字节之后）
+        Assert.True(SKBitmapLoader.Load(paths[0]).Width > 0, "写入 pHYs 后仍可正常解码");
+    }
+
+    [Fact]
+    public void ExportJpeg_ShouldWriteJfifDensity()
+    {
+        var ofdPath = Out("dpi_jpg.ofd");
+        using (var doc = new OFDDoc(ofdPath))
+            doc.Add(new Paragraph().AddText("JFIF 密度").SetFontSize(12d));
+
+        var dir = Out("dpi_jpg_imgs");
+        var paths = ConvertHelper.ToImage(ofdPath, dir, "jpg", 7.874);
+        var bytes = File.ReadAllBytes(paths[0]);
+
+        Assert.Equal(0xFF, bytes[0]);
+        Assert.Equal(0xD8, bytes[1]); // SOI
+        Assert.Equal(0xE0, bytes[3]); // APP0
+        Assert.Equal("JFIF"u8.ToArray(), bytes[6..10]);
+        Assert.Equal(1, bytes[13]);   // units = dpi（'J' 后 7 字节）
+        int dpi = (bytes[14] << 8) | bytes[15];
+        Assert.Equal(200, dpi);       // 7.874 × 25.4 ≈ 200
+        Assert.True(SKBitmapLoader.Load(paths[0]).Width > 0, "写入 JFIF 后仍可正常解码");
+    }
 }
 
 /// <summary>

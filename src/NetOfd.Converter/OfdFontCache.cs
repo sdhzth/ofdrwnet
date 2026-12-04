@@ -90,6 +90,13 @@ public static class OfdFontCache
             if (tf is not null)
                 return tf;
         }
+
+        // 系统无对应字体（如 Linux 容器未装中文字体）时，回退内置思源字体。
+        // 与 Java 2.5.3 内置思源黑体/宋体策略一致；粗体/斜体由 Skia 合成。
+        var embedded = NetOfd.Font.EmbeddedFonts.ForSerif(PreferSerif(ctFont));
+        if (embedded is not null)
+            return embedded;
+
         return SKTypeface.Default;
     }
 
@@ -135,6 +142,18 @@ public static class OfdFontCache
         var tf = SKFontManager.Default.MatchFamily(name, style);
         _cache[key] = tf;
         return tf;
+    }
+
+    /// <summary>按 OFD 字体名判断是否偏好衬线体（宋体/仿宋/楷体），用于内置字体兜底选择。</summary>
+    private static bool PreferSerif(CT_Font ctFont)
+    {
+        var name = $"{ctFont.FamilyName} {ctFont.FontName}";
+        return name.Contains("宋", StringComparison.Ordinal)
+            || name.Contains("仿宋", StringComparison.Ordinal)
+            || name.Contains("楷", StringComparison.Ordinal)
+            || name.Contains("Serif", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("Song", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("Kai", StringComparison.OrdinalIgnoreCase);
     }
 
     private static SKFontStyle MakeStyle(CT_Font ctFont)

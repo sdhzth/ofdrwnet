@@ -186,18 +186,23 @@ public class ImageExporter : IDisposable
     private void SaveImage(SKBitmap bitmap, string path)
     {
         var format = ToImageFormat(_imageType);
+        byte[] encoded;
         if (format == SKEncodedImageFormat.Png && FastPng)
         {
             using var pix = bitmap.PeekPixels();
             using var data = pix.Encode(new SKPngEncoderOptions(SKPngEncoderFilterFlags.NoFilters, 1));
             if (data is null) throw new InvalidOperationException("图像编码失败");
-            File.WriteAllBytes(path, data.ToArray());
-            return;
+            encoded = data.ToArray();
         }
-        using var image = SKImage.FromBitmap(bitmap);
-        using var data2 = image.Encode(format, 100);
-        if (data2 is null) throw new InvalidOperationException("图像编码失败");
-        File.WriteAllBytes(path, data2.ToArray());
+        else
+        {
+            using var image = SKImage.FromBitmap(bitmap);
+            using var data2 = image.Encode(format, 100);
+            if (data2 is null) throw new InvalidOperationException("图像编码失败");
+            encoded = data2.ToArray();
+        }
+        // 写入 DPI 元数据（PNG pHYs / JPEG JFIF APP0），仅改元数据、不动像素
+        File.WriteAllBytes(path, ImageMetadata.WithDpi(encoded, format, _opts.PPM));
     }
 
     private static string NormalizeType(string type)

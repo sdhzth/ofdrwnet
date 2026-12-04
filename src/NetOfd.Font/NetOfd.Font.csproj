@@ -13,4 +13,9 @@
   <ItemGroup>
     <ProjectReference Include="..\NetOfd.Core\NetOfd.Core.csproj" />
   </ItemGroup>
+  <!-- 内置中文字体（思源黑体/宋体，OFL 1.1）：嵌入程序集，无外部文件依赖 -->
+  <ItemGroup>
+    <EmbeddedResource Include="Resources\fonts\*.otf" LogicalName="NetOfd.Font.Resources.fonts.%(Filename)%(Extension)" />
+    <None Include="Resources\fonts\OFL.txt" Pack="true" PackagePath="\" />
+  </ItemGroup>
 </Project>

@@ -46,7 +46,6 @@ public class HtmlExporter : IOfdExporter
     /// 叠加在位图之上，仍可选中 / 复制 / 检索。
     /// </para>
     /// <c>false</c>：视觉层为矢量 SVG（无限缩放、可被浏览器检索，但大文本页面导出慢）。
-    /// </para>
     /// </summary>
     public bool BitmapVisual { get; set; } = true;
 

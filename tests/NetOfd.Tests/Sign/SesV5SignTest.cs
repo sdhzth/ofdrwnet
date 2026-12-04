@@ -55,6 +55,27 @@ public class SesV5SignTest
             version: 5);
     }
 
+    /// <summary>对照 Java ofdrw-gm 官方 V5 数据（SignedValueV5.dat）验证跨语言解析兼容。</summary>
+    [Fact]
+    public void ParseOfficialJavaV5SignedValue_ShouldExtractSeal()
+    {
+        var path = Path.Combine(AppContext.BaseDirectory, "Resources", "SignedValueV5.dat");
+        Assert.True(File.Exists(path), "Java V5 fixture 应随测试输出");
+
+        var sv = File.ReadAllBytes(path);
+        var seq = Asn1Sequence.GetInstance(Asn1Object.FromByteArray(sv));
+        var tbs = Asn1Sequence.GetInstance(seq[0]);
+        Assert.Equal(5, DerInteger.GetInstance(tbs[0]).Value.IntValue);
+
+        var seal = SesSeal.Parse(tbs[1].GetEncoded());
+        Assert.Equal(5, seal.Version);
+        Assert.Equal("OFD R&W V5测试用印章", seal.Name);
+        Assert.Equal("PNG", seal.PictureType);
+        Assert.True(seal.PictureData is { Length: > 1000 });
+        Assert.Equal(40, seal.PictureWidth);
+        Assert.Equal(40, seal.PictureHeight);
+    }
+
     [Fact]
     public void SesV5_Sign_ThenVerify_ShouldBeValid()
     {
