@@ -42,6 +42,42 @@ public class OfdImageMaker : IDisposable
     /// <summary>文档总页数</summary>
     public int PageCount => _reader.GetPageCount();
 
+    /// <summary>
+    /// 串行预热指定页所需的所有共享缓存，使后续可安全地在多个渲染器间共享同一 <see cref="OFDReader"/> 并行渲染。
+    /// <para>
+    /// 容器层的 FileCache/DirCache 与 ResourceManage 的各资源 map 均为普通 Dictionary（并发写不安全），
+    /// 但并发只读安全；字体缓存本身已是 ConcurrentDictionary。预热把这些字典一次性填满，
+    /// 并行阶段便只剩只读访问。图片/印章字节走 GetRaw（磁盘读取、不写缓存），天然并发安全。
+    /// </para>
+    /// </summary>
+    internal void Prewarm(IReadOnlyList<int> indexes)
+    {
+        // 注释实体（全文档一次）
+        _annots = _reader.GetAnnotationEntities();
+
+        var resMgt = _reader.GetResourceManager();
+        // 强制枚举全部资源映射：内部会读取所有页 Content.xml 与 Res XML，并填充目录缓存
+        _ = resMgt.GetFontMap();
+        _ = resMgt.GetMultiMediaMap();
+        _ = resMgt.GetColorSpaceMap();
+        _ = resMgt.GetDrawParamMap();
+        _ = resMgt.GetCompositeGraphicUnitMap();
+
+        foreach (var idx in indexes)
+        {
+            var page = _reader.GetPage(idx);
+            if (page is null) continue;
+            _ = ResolveTemplates(page);
+            var pageId = _reader.GetPageObjectId(idx + 1)?.Value.ToString();
+            _ = StampExtractor.ExtractForPage(_reader, pageId);
+            _ = PageSizeUtil.GetPageSize(_reader, idx);
+        }
+
+        // 读取每个媒体的字节，预热目录对象缓存（数据本身不缓存，后续并发读磁盘安全）
+        foreach (var mm in resMgt.GetMultiMediaMap().Values)
+            _ = resMgt.GetImageData(mm);
+    }
+
     /// <summary>获取指定页（0-based）的位图；页码越界返回 null。</summary>
     public SKBitmap? MakePage(int pageIndex, ConverterOptions? opts = null)
     {

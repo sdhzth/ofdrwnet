@@ -26,7 +26,7 @@ public class ImageExporter : IDisposable
     private bool _disposed;
 
     /// <summary>
-    /// 并行导出模式：每个页面在独立的工作线程中使用各自的文档实例渲染与编码。
+    /// 并行导出模式：先串行预热共享文档的全部缓存，再由多个工作线程共享同一文档实例渲染与编码。
     /// <para>多核机器上可显著缩短大批量页面的导出耗时（瓶颈为图像编码，可跨页并行）；
     /// 代价是峰值内存约为 单页位图 × 并行度。仅在以<b>文件路径</b>构造时可用。</para>
     /// </summary>
@@ -125,6 +125,11 @@ public class ImageExporter : IDisposable
             throw new InvalidOperationException(
                 "并行导出仅支持以文件路径构造的 ImageExporter（流构造请先落盘）");
 
+        // 串行预热共享文档的全部懒加载缓存（容器 XML/目录、资源映射、注释、印章、资源路径）。
+        // 预热完成后并行阶段只剩只读访问，可安全共享同一个 OFDReader，
+        // 避免每页重新解压/解析文档（大文档上该开销占 58% 以上）。
+        _maker.Prewarm(list);
+
         var results = new ConcurrentDictionary<int, string>();
         var errors = new ConcurrentQueue<Exception>();
         using var semaphore = new SemaphoreSlim(Math.Max(1, MaxParallelism));
@@ -135,9 +140,8 @@ public class ImageExporter : IDisposable
                 semaphore.Wait();
                 try
                 {
-                    // 每页独立文档实例，规避共享容器懒加载缓存的线程安全问题
-                    using var maker = new OfdImageMaker(_ofdPath);
-                    var bitmap = maker.MakePage(idx, _opts);
+                    // 共享预热完成的渲染器：reader 与注释列表均已填充，并行阶段所有访问只读。
+                    var bitmap = _maker.MakePage(idx, _opts);
                     if (bitmap is null) return;
                     string path = Path.Combine(_outDir, $"{idx}.{_imageType}");
                     try
