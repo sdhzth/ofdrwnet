@@ -648,12 +648,30 @@ public static class OfdPageRenderer
                     }
                     DrawChars(canvas, content, pts, fillPaint, strokePaint, doFill, doStroke);
                 }
-                else if (dx.Count == 0)
+                else if (dx.Count == 0 && dy.Count == 0)
                 {
                     if (PreferTextAsPath && !UsePerCharText)
                         DrawSegmentAsPath(canvas, content, (float)x, (float)y, fillPaint, strokePaint, doFill, doStroke);
                     else
                         DrawTextSegment(canvas, content, (float)x, (float)y, fillPaint, strokePaint, doFill, doStroke);
+                }
+                else if (dx.Count == 0)
+                {
+                    // DeltaX 缺省但 DeltaY 存在：字形沿 Y 轴逐字推进（竖排堆叠）。
+                    // 常见于发票的「购买方」「密码区」「销售方」「备注」等竖排标签：
+                    // 它们不写 ReadDirection（缺省 0），只用 DeltaY 表达纵向步进，
+                    // TextCode 的 (X,Y) 为首字字形锚点。此处必须逐字定位，
+                    // 否则整串会被横向一次性绘制（文字溢出边框，对齐 Java HtmlMaker 的
+                    // isVerticalDirection 判据：DeltaY 存在且 DeltaX 缺省）。
+                    var vpts = new SKPoint[n];
+                    double curX = x, curY = y;
+                    for (int i = 0; i < n; i++)
+                    {
+                        vpts[i] = new SKPoint((float)curX, (float)curY);
+                        if (i < n - 1)
+                            curY += (i < dy.Count) ? dy[i] : dy[^1];
+                    }
+                    DrawChars(canvas, content, vpts, fillPaint, strokePaint, doFill, doStroke);
                 }
                     else
                     {

@@ -400,6 +400,36 @@ public class TextRenderTest
         return (Measure(false), Measure(true));
     }
 
+    [Fact]
+    public void Render_DeltaYOnly_StacksVertically()
+    {
+        // ReadDirection 缺省(0) 但只有 DeltaY 时，字形应沿 Y 轴逐字堆叠（竖排）。
+        // 真实场景：999.ofd 发票的「购买方」「密码区」「销售方」「备注」标签都不写
+        // ReadDirection，只用 DeltaY 表达纵向步进；修复前整串被横向一次性绘制，
+        // 文字溢出右侧边框并压到相邻内容区。
+        var page = new PageObject();
+        var content = page.ObtainContent();
+        var layer = content.ObtainBodyLayer();
+
+        var text = new CTText();
+        text.Boundary = new STBox(0, 0, 120, 120);
+        text.Size = 30;
+        // ReadDirection 保持缺省 0；仅给 DeltaY（每字步进 = 2em）
+        text.AddTextCode(new TextCode { X = 10, Y = 20, Text = "中文字", DeltaY = "60 60" });
+        layer.AddTextObject(text);
+
+        using var docDir = new DocDir("Doc_0", null);
+        var resMgt = new ResourceManage(docDir, new Document());
+        var opts = new ConverterOptions { PPM = 6, Background = SKColors.White };
+        using var bmp = OfdPageRenderer.Render(page, resMgt, 120, 120, opts);
+        Assert.NotNull(bmp);
+
+        var bbox = NonWhiteBoundingBox(bmp!);
+        Assert.True(bbox.Count > 100, $"仅 DeltaY 的文本应产生可见像素，实际非白像素数={bbox.Count}");
+        Assert.True(bbox.Height > bbox.Width,
+            $"仅 DeltaY 应按竖排堆叠（包围盒高大于宽），实际 width={bbox.Width}, height={bbox.Height}");
+    }
+
     /// <summary>
     /// 计算位图中非白像素的包围盒与数量（非白判定：R/G/B 任一 &lt; 250）。
     /// </summary>
