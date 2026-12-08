@@ -191,6 +191,57 @@ public class ImageExporterTest
         Assert.True(SKBitmapLoader.Load(paths[0]).Width > 0, "写入 pHYs 后仍可正常解码");
     }
 
+    // ── ToImageFast（并行 + FastPng）：像素须与默认路径逐像素一致 ──
+    [Fact]
+    public void ToImageFast_PixelsIdenticalToDefault()
+    {
+        var ofdPath = Out("fast_pixels.ofd");
+        using (var doc = new OFDDoc(ofdPath))
+        {
+            doc.AddPage();
+            doc.AddPage();
+            doc.Add(new Paragraph().AddText("快速导出像素一致性验证 ABC 123").SetFontSize(11d));
+            doc.Add(new Paragraph().AddText("第二页：中文与 English mixed 8.5").SetFontSize(9d));
+        }
+
+        var ppm = 7.874;
+        var normalDir = Out("fast_pixels_normal");
+        var fastDir = Out("fast_pixels_fast");
+        var normal = ConvertHelper.ToImage(ofdPath, normalDir, "png", ppm);
+        var fast = ConvertHelper.ToImageFast(ofdPath, fastDir, "png", ppm);
+
+        Assert.Equal(normal.Count, fast.Count);
+        Assert.Equal(2, fast.Count);
+
+        for (int i = 0; i < normal.Count; i++)
+        {
+            using var a = SkiaSharp.SKBitmap.Decode(normal[i]);
+            using var b = SkiaSharp.SKBitmap.Decode(fast[i]);
+            Assert.NotNull(a);
+            Assert.NotNull(b);
+            Assert.Equal(a!.Width, b!.Width);
+            Assert.Equal(a.Height, b.Height);
+            for (int y = 0; y < a.Height; y++)
+                for (int x = 0; x < a.Width; x++)
+                    Assert.Equal(a.GetPixel(x, y), b.GetPixel(x, y));
+        }
+    }
+
+    // ── ToImageFast：PNG 快速编码仍须写入 pHYs DPI 元数据 ──────────
+    [Fact]
+    public void ToImageFast_PngStillWritesDpi()
+    {
+        var ofdPath = Out("fast_dpi.ofd");
+        using (var doc = new OFDDoc(ofdPath))
+            doc.Add(new Paragraph().AddText("快速编码 DPI").SetFontSize(12d));
+
+        var paths = ConvertHelper.ToImageFast(ofdPath, Out("fast_dpi_imgs"), "png", 7.874);
+        var bytes = File.ReadAllBytes(paths[0]);
+        Assert.Equal("pHYs"u8.ToArray(), bytes[37..41]);
+        int pxPerMeter = (int)((bytes[41] << 24) | (bytes[42] << 16) | (bytes[43] << 8) | bytes[44]);
+        Assert.Equal(7874, pxPerMeter);
+    }
+
     [Fact]
     public void ExportJpeg_ShouldWriteJfifDensity()
     {

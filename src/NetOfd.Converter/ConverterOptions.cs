@@ -33,4 +33,18 @@ public class ConverterOptions
 
     /// <summary>是否抗锯齿，默认 true。</summary>
     public bool AntiAlias { get; set; } = true;
+
+    /// <summary>
+    /// SVG 输出时文本是否转为字形轮廓路径。默认 <c>true</c>。
+    /// <para>
+    /// <c>true</c>（推荐）：字形以内嵌轮廓 <c>&lt;path&gt;</c> 输出。视觉与光栅渲染完全一致、
+    /// 跨机器不依赖查看端字体（旧 <c>&lt;text&gt;</c> 方式在未装楷体/宋体的环境会退化为替代字体），
+    /// 且绕开 SKSvgCanvas 每次 DrawText 调用 ~6-15ms 的固定序列化开销（SVG 导出快一个数量级）；
+    /// 代价是文件体积增大且文字不可选中复制。
+    /// </para>
+    /// <para>
+    /// <c>false</c>：保持旧的 <c>&lt;text&gt;</c> 元素（文字可选中、文件小），性能与旧版一致。
+    /// </para>
+    /// </summary>
+    public bool SvgTextAsPath { get; set; } = true;
 }

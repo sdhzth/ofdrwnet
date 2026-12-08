@@ -108,7 +108,7 @@ public class OfdSvgMaker : IDisposable
             }
 
             OfdPageRenderer.RenderTo(canvas, page, _reader.GetResourceManager(), Options,
-                _annots, ResolveTemplates(page), stamps);
+                _annots, ResolveTemplates(page), stamps, svgCanvas: true);
         }
 
         return Encoding.UTF8.GetString(ms.ToArray());

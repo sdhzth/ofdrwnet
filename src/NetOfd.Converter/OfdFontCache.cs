@@ -27,6 +27,14 @@ public static class OfdFontCache
     private static readonly ConcurrentDictionary<string, SKTypeface?> _cache = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
+    /// CT_Font → 最终 Typeface 的一级缓存。每个文字图元都会请求 Typeface，
+    /// 而候选链构造（HashSet + 别名展开 + Resolve 字符串拼接）属纯函数重复计算；
+    /// 按 (字体名, 样式) 缓存终值可省去这些分配，输入相同结果必然相同。
+    /// </summary>
+    private readonly record struct FontKey(string? Family, string? Name, int Weight, int Width, SKFontStyleSlant Slant);
+    private static readonly ConcurrentDictionary<FontKey, SKTypeface> _resolvedCache = new();
+
+    /// <summary>
     /// OFD 常见字体内码名/别名 → 系统字体族名候选映射。
     /// 国内 OFD 多用 GB2312 字体内码名（KaiTi_GB2312 等），Windows 家族名为中文（楷体），
     /// Linux/macOS 上常又是 KaiTi/SimSun 等英文名，逐一登记，按序 MatchFamily 精确匹配。
@@ -82,22 +90,29 @@ public static class OfdFontCache
         if (ctFont is null) return SKTypeface.Default;
 
         var style = MakeStyle(ctFont, textBold, textItalic);
+        var key = new FontKey(ctFont.FamilyName, ctFont.FontName,
+            style.Weight, style.Width, style.Slant);
+        if (_resolvedCache.TryGetValue(key, out var cached))
+            return cached;
 
         // 候选链：FamilyName/FontName 原名 → 别名展开 → 中文字体兜底。
+        SKTypeface? resolved = null;
         foreach (var name in BuildCandidates(ctFont))
         {
             var tf = Resolve(name, style);
             if (tf is not null)
-                return tf;
+            {
+                resolved = tf;
+                break;
+            }
         }
 
         // 系统无对应字体（如 Linux 容器未装中文字体）时，回退内置思源字体。
         // 与 Java 2.5.3 内置思源黑体/宋体策略一致；粗体/斜体由 Skia 合成。
-        var embedded = NetOfd.Font.EmbeddedFonts.ForSerif(PreferSerif(ctFont));
-        if (embedded is not null)
-            return embedded;
+        resolved ??= NetOfd.Font.EmbeddedFonts.ForSerif(PreferSerif(ctFont))
+                     ?? SKTypeface.Default;
 
-        return SKTypeface.Default;
+        return _resolvedCache.GetOrAdd(key, resolved);
     }
 
     /// <summary>构造候选字体名链（去重、保序）。</summary>

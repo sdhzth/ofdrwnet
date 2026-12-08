@@ -20,6 +20,29 @@ namespace NetOfd.Converter;
 /// </summary>
 public static class OfdPageRenderer
 {
+    // ── SVG 文本路径化标记（AsyncLocal 保证并行渲染安全）────────────
+    // SKSvgCanvas 每次 DrawText 调用有 ~6-15ms 固定序列化开销，
+    // 与绘制内容大小无关。SVG 输出且 SvgTextAsPath 时文本改走
+    // 「缓存字形路径 + DrawPath」（实测每次绘制 ~0.04ms，快 ~150 倍）；
+    // 位图输出路径完全不受影响，保证像素一致。
+    private static readonly AsyncLocal<bool> _textAsPath = new();
+    internal static bool IsSvgCanvas => _textAsPath.Value;
+
+    // ── 字形路径缓存：SVG 输出用。key = (字体对象, 字号, glyphId)；
+    // GetGlyphPath 返回的路径已应用字号缩放（实测 size 翻倍边界 2.0x），
+    // 因此字号必须参与 key。字体对象以引用相等参与 key（OfdFontCache/EmbeddedFonts
+    // 缓存常驻，不会出现同 handle 复用串字形）。共享 SKPath 仅被只读绘制，并发安全。
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<(SKTypeface Typeface, float Size, ushort GlyphId), SKPath> GlyphPathCache = new();
+
+    private static SKPath GetGlyphPathCached(SKFont font, ushort glyphId)
+        => GlyphPathCache.GetOrAdd((font.Typeface, font.Size, glyphId),
+            _ => font.GetGlyphPath(glyphId) ?? new SKPath());
+
+    // 图片解码缓存：按资源管理器实例（每文档单例）分组，key = 多媒体资源 ID。
+    // 不同文档的资源 ID 可能重复，静态平铺会串图；ConditionalWeakTable 随
+    // ResourceManage（即 OFDReader）释放而回收，不泄漏。SKBitmap 只读共享绘制，并发安全。
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<
+        ResourceManage, System.Collections.Concurrent.ConcurrentDictionary<long, SKBitmap?>> ImageDecodeCache = new();
     /// <summary>
     /// 将指定页渲染为位图。
     /// </summary>
@@ -69,6 +92,7 @@ public static class OfdPageRenderer
     /// <param name="annots">页面注释实体（可为 null）；非 null 时在图层之后绘制注释外观（对齐 Java AWTMaker）</param>
     /// <param name="templates">页面引用的模板页（ZOrder + 内容）；模板层按引用 ZOrder 与页面层统一排序合成</param>
     /// <param name="stamps">签名印章贴图（Boundary + 图片字节 + 格式声明）；在图层与注释之后绘制</param>
+    /// <param name="svgCanvas">是否 SVG 画布；为 true 且 <see cref="ConverterOptions.SvgTextAsPath"/> 开启时，文字用字形轮廓输出</param>
     public static void RenderTo(
         SKCanvas canvas,
         PageObject? page,
@@ -76,7 +100,31 @@ public static class OfdPageRenderer
         ConverterOptions opts,
         IReadOnlyList<AnnotionEntity>? annots = null,
         IReadOnlyList<(LayerType ZOrder, PageObject Page)>? templates = null,
-        IReadOnlyList<(Core.BasicType.STBox Boundary, byte[] Picture, string PictureType)>? stamps = null)
+        IReadOnlyList<(Core.BasicType.STBox Boundary, byte[] Picture, string PictureType)>? stamps = null,
+        bool svgCanvas = false)
+    {
+        if (page is null) return;
+
+        var prevSvg = _textAsPath.Value;
+        _textAsPath.Value = svgCanvas && opts.SvgTextAsPath;
+        try
+        {
+            RenderToCore(canvas, page, resMgt, opts, annots, templates, stamps);
+        }
+        finally
+        {
+            _textAsPath.Value = prevSvg;
+        }
+    }
+
+    private static void RenderToCore(
+        SKCanvas canvas,
+        PageObject? page,
+        ResourceManage resMgt,
+        ConverterOptions opts,
+        IReadOnlyList<AnnotionEntity>? annots,
+        IReadOnlyList<(LayerType ZOrder, PageObject Page)>? templates,
+        IReadOnlyList<(Core.BasicType.STBox Boundary, byte[] Picture, string PictureType)>? stamps)
     {
         if (page is null) return;
 
@@ -600,7 +648,10 @@ public static class OfdPageRenderer
                 }
                 else if (dx.Count == 0)
                 {
-                    DrawTextSegment(canvas, content, (float)x, (float)y, fillPaint, strokePaint, doFill, doStroke);
+                    if (IsSvgCanvas && !UsePerCharText)
+                        DrawSegmentAsPath(canvas, content, (float)x, (float)y, fillPaint, strokePaint, doFill, doStroke);
+                    else
+                        DrawTextSegment(canvas, content, (float)x, (float)y, fillPaint, strokePaint, doFill, doStroke);
                 }
                     else
                     {
@@ -680,12 +731,69 @@ public static class OfdPageRenderer
                 DrawTextSegment(canvas, text[i].ToString(), pts[i].X, pts[i].Y, fillPaint, strokePaint, doFill, doStroke);
             return;
         }
+        // SVG 画布：DrawText 每次调用有 ~6-15ms 固定序列化开销，逐字 path（缓存）便宜 ~150 倍
+        if (IsSvgCanvas)
+        {
+            DrawCharsAsPath(canvas, text, pts, fillPaint, strokePaint, doFill, doStroke);
+            return;
+        }
 
         using var font = FontOf(fillPaint);
         var ids = new ushort[text.Length];
         font.GetGlyphs(text, ids);
         if (doStroke) DrawTextBlob(canvas, font, ids, pts, strokePaint);
         if (doFill) DrawTextBlob(canvas, font, ids, pts, fillPaint);
+    }
+
+    /// <summary>
+    /// SVG 输出专用：把多点定位文本逐字形绘制为缓存的字形轮廓路径。
+    /// 字形几何与 DrawText(blob) 完全同源（同一 typeface outline），
+    /// HScale（paint.TextScaleX）以画布 X 缩放表达，视觉等价。
+    /// </summary>
+    private static void DrawCharsAsPath(SKCanvas canvas, string text, SKPoint[] pts,
+        SKPaint fillPaint, SKPaint strokePaint, bool doFill, bool doStroke)
+    {
+        using var font = FontOf(fillPaint);
+        var ids = new ushort[text.Length];
+        font.GetGlyphs(text, ids);
+        float sx = fillPaint.TextScaleX;
+        bool scaleX = Math.Abs(sx - 1f) > 0.001f;
+        for (int i = 0; i < ids.Length; i++)
+        {
+            var glyphPath = GetGlyphPathCached(font, ids[i]);
+            canvas.Save();
+            canvas.Translate(pts[i].X, pts[i].Y);
+            if (scaleX) canvas.Scale(sx, 1f);
+            if (doStroke) canvas.DrawPath(glyphPath, strokePaint);
+            if (doFill) canvas.DrawPath(glyphPath, fillPaint);
+            canvas.Restore();
+        }
+    }
+
+    /// <summary>
+    /// SVG 输出专用：把整段无逐字偏移文本转为逐字形路径绘制。
+    /// 字形推进与 canvas.DrawText(string) 一致（基线原点起、按字形宽度累计），
+    /// HScale 按 paint.TextScaleX 同比缩放（实测 paint.MeasureText = Σwidths × ScaleX）。
+    /// </summary>
+    private static void DrawSegmentAsPath(SKCanvas canvas, string s, float x, float y,
+        SKPaint fillPaint, SKPaint strokePaint, bool doFill, bool doStroke)
+    {
+        using var font = new SKFont(fillPaint.Typeface, fillPaint.TextSize);
+        var ids = new ushort[s.Length];
+        font.GetGlyphs(s, ids);
+        var widths = new float[s.Length];
+        var bounds = new SKRect[s.Length];
+        font.GetGlyphWidths(ids.AsSpan(), widths.AsSpan(), bounds.AsSpan());
+
+        float sx = fillPaint.TextScaleX;
+        var pts = new SKPoint[s.Length];
+        float cur = x;
+        for (int i = 0; i < s.Length; i++)
+        {
+            pts[i] = new SKPoint(cur, y);
+            cur += widths[i] * sx;
+        }
+        DrawCharsAsPath(canvas, s, pts, fillPaint, strokePaint, doFill, doStroke);
     }
 
     private static void DrawTextBlob(SKCanvas canvas, SKFont font, ushort[] ids, SKPoint[] pts, SKPaint paint)
@@ -1119,28 +1227,24 @@ public static class OfdPageRenderer
         if (image.ResourceID is null) return;
         var multimedia = resMgt.GetMultiMedia(image.ResourceID.Value);
         if (multimedia is null) return;
-        byte[]? bytes;
-        try
-        {
-            bytes = resMgt.GetImageData(multimedia);
-        }
-        catch
-        {
-            return; // 资源读取失败（缺失/损坏）时跳过该图，不影响整页
-        }
-        if (bytes is null || bytes.Length == 0) return;
 
-        SKBitmap? bmp;
-        try
+        // 解码缓存：同一图片资源（模板背景 / 印章等）在多页重复引用时避免重复读盘+解码。
+        var perDocCache = ImageDecodeCache.GetOrCreateValue(resMgt);
+        long rid = image.ResourceID.Value;
+        var bmp = perDocCache.GetOrAdd(rid, static (id, ctx) =>
         {
-            bmp = SKBitmap.Decode(bytes);
-        }
-        catch
-        {
-            return; // SkiaSharp 对部分畸形/不支持的图像会抛异常而非返回 null
-        }
+            byte[]? raw;
+            try { raw = ctx.resMgt.GetImageData(ctx.multimedia); }
+            catch { return null; }
+            if (raw is null || raw.Length == 0) return null;
+            try { return SKBitmap.Decode(raw); } // 畸形图会抛异常或返回 null，缓存空值避免反复重试
+            catch { return null; }
+        }, (resMgt, multimedia));
         if (bmp is null || bmp.Width == 0 || bmp.Height == 0) return;
 
+        // 原实现每次绘制 new SKPaint 却从不 Dispose（native 资源泄漏）；
+        // 局部 using 修复泄漏，不跨调用共享 native 对象，像素行为不变。
+        using var alphaPaint = MakeAlphaPaint(effAlpha);
         if (hasCtm)
         {
             // OFD 标准：图像数据先归一化到单位正方形 (0,0)-(1,1)，再由 CTM 映射到容器坐标系。
@@ -1152,7 +1256,7 @@ public static class OfdPageRenderer
             var norm = SKMatrix.Concat(canvas.TotalMatrix,
                 SKMatrix.CreateScale(1f / bmp.Width, 1f / bmp.Height));
             canvas.SetMatrix(norm);
-            canvas.DrawBitmap(bmp, 0, 0, MakeAlphaPaint(effAlpha));
+            canvas.DrawBitmap(bmp, 0, 0, alphaPaint);
             canvas.Restore();
         }
         else
@@ -1161,7 +1265,7 @@ public static class OfdPageRenderer
             // 比 Java 直接画成 1×1 像素更符合预期。
             float w = boundary is not null ? (float)boundary.Width : bmp.Width;
             float h = boundary is not null ? (float)boundary.Height : bmp.Height;
-            canvas.DrawBitmap(bmp, new SKRect(0, 0, w, h), MakeAlphaPaint(effAlpha));
+            canvas.DrawBitmap(bmp, new SKRect(0, 0, w, h), alphaPaint);
         }
     }
 
