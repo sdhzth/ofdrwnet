@@ -20,13 +20,13 @@ namespace NetOfd.Converter;
 /// </summary>
 public static class OfdPageRenderer
 {
-    // ── SVG 文本路径化标记（AsyncLocal 保证并行渲染安全）────────────
-    // SKSvgCanvas 每次 DrawText 调用有 ~6-15ms 固定序列化开销，
-    // 与绘制内容大小无关。SVG 输出且 SvgTextAsPath 时文本改走
-    // 「缓存字形路径 + DrawPath」（实测每次绘制 ~0.04ms，快 ~150 倍）；
+    // ── 文本路径化标记（AsyncLocal 保证并行渲染安全）────────────
+    // SVG（SvgTextAsPath）与 PDF（PdfTextAsPath）输出时文本改走
+    // 「缓存字形路径 + DrawPath」：SVG 规避每次 DrawText 的固定序列化开销；
+    // PDF 避免嵌入完整中文字体（十数 MB / 10s+ 的 Close 开销）并保证跨查看器显示一致。
     // 位图输出路径完全不受影响，保证像素一致。
     private static readonly AsyncLocal<bool> _textAsPath = new();
-    internal static bool IsSvgCanvas => _textAsPath.Value;
+    internal static bool PreferTextAsPath => _textAsPath.Value;
 
     // ── 字形路径缓存：SVG 输出用。key = (字体对象, 字号, glyphId)；
     // GetGlyphPath 返回的路径已应用字号缩放（实测 size 翻倍边界 2.0x），
@@ -93,6 +93,7 @@ public static class OfdPageRenderer
     /// <param name="templates">页面引用的模板页（ZOrder + 内容）；模板层按引用 ZOrder 与页面层统一排序合成</param>
     /// <param name="stamps">签名印章贴图（Boundary + 图片字节 + 格式声明）；在图层与注释之后绘制</param>
     /// <param name="svgCanvas">是否 SVG 画布；为 true 且 <see cref="ConverterOptions.SvgTextAsPath"/> 开启时，文字用字形轮廓输出</param>
+    /// <param name="pdfCanvas">是否 PDF 画布；为 true 且 <see cref="ConverterOptions.PdfTextAsPath"/> 开启时，文字用字形轮廓输出（不嵌入字体）</param>
     public static void RenderTo(
         SKCanvas canvas,
         PageObject? page,
@@ -101,12 +102,13 @@ public static class OfdPageRenderer
         IReadOnlyList<AnnotionEntity>? annots = null,
         IReadOnlyList<(LayerType ZOrder, PageObject Page)>? templates = null,
         IReadOnlyList<(Core.BasicType.STBox Boundary, byte[] Picture, string PictureType)>? stamps = null,
-        bool svgCanvas = false)
+        bool svgCanvas = false,
+        bool pdfCanvas = false)
     {
         if (page is null) return;
 
         var prevSvg = _textAsPath.Value;
-        _textAsPath.Value = svgCanvas && opts.SvgTextAsPath;
+        _textAsPath.Value = (svgCanvas && opts.SvgTextAsPath) || (pdfCanvas && opts.PdfTextAsPath);
         try
         {
             RenderToCore(canvas, page, resMgt, opts, annots, templates, stamps);
@@ -648,7 +650,7 @@ public static class OfdPageRenderer
                 }
                 else if (dx.Count == 0)
                 {
-                    if (IsSvgCanvas && !UsePerCharText)
+                    if (PreferTextAsPath && !UsePerCharText)
                         DrawSegmentAsPath(canvas, content, (float)x, (float)y, fillPaint, strokePaint, doFill, doStroke);
                     else
                         DrawTextSegment(canvas, content, (float)x, (float)y, fillPaint, strokePaint, doFill, doStroke);
@@ -732,7 +734,7 @@ public static class OfdPageRenderer
             return;
         }
         // SVG 画布：DrawText 每次调用有 ~6-15ms 固定序列化开销，逐字 path（缓存）便宜 ~150 倍
-        if (IsSvgCanvas)
+        if (PreferTextAsPath)
         {
             DrawCharsAsPath(canvas, text, pts, fillPaint, strokePaint, doFill, doStroke);
             return;

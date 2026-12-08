@@ -80,7 +80,7 @@ public class OfdPdfMaker : IDisposable
 
         using var canvas = doc.BeginPage(wpt, hpt);
         OfdPageRenderer.RenderTo(canvas, page, _reader.GetResourceManager(), Options,
-            _annots, ResolveTemplates(page), stamps);
+            _annots, ResolveTemplates(page), stamps, pdfCanvas: true);
         doc.EndPage();
     }
 

@@ -27,6 +27,14 @@ public class PdfConverter : IDisposable
     /// <summary>每毫米的点数（1pt = 25.4/72 mm）。</summary>
     private const double PtPerMm = 72.0 / 25.4;
 
+    /// <summary>
+    /// PdfPig 遇到部分生成器（如 SkiaSharp）写入的非标准 CID 中文字体时会抛
+    /// InvalidFontFormatException（"The head table is required"），导致整份 PDF 无法打开。
+    /// SkipMissingFonts 是 PdfPig 官方降级选项：仅跳过无法解析的字体内容，
+    /// 其余文字、矢量路径和图片照常读取；对字体正常的 PDF 行为完全不变。
+    /// </summary>
+    private static readonly ParsingOptions Parsing = new() { SkipMissingFonts = true };
+
     private readonly OFDGraphicsDocument _doc;
     private bool _closed;
     private int _renderedPages;
@@ -71,7 +79,7 @@ public class PdfConverter : IDisposable
 
         try
         {
-            using var pdf = PdfDocument.Open(pdfPath);
+            using var pdf = PdfDocument.Open(pdfPath, Parsing);
             var pages = pdf.GetPages().ToList();
 
             if (indexes is { Length: > 0 })

@@ -178,6 +178,36 @@ public class PdfExporterTest
     }
 
     [Fact]
+    public void PdfTextAsPath_DefaultTrue_AndToggleWorks()
+    {
+        Assert.True(new ConverterOptions().PdfTextAsPath,
+            "PDF 文字路径化应默认开启（避免嵌入完整中文字体、保证跨查看器显示一致）");
+
+        var dir = Dir("pdf_textpath_toggle");
+        string ofd = MakeTextOfd(dir, "路径化开关验证", "第二行文字");
+
+        long pathBytes, fontBytes;
+        using (var maker = new OfdPdfMaker(ofd))
+        {
+            maker.Options.PdfTextAsPath = true;
+            using var ms = new MemoryStream();
+            maker.MakeAll(ms);
+            pathBytes = ms.Length;
+        }
+        using (var maker = new OfdPdfMaker(ofd))
+        {
+            maker.Options.PdfTextAsPath = false;
+            using var ms = new MemoryStream();
+            maker.MakeAll(ms);
+            fontBytes = ms.Length;
+        }
+
+        // 路径化不嵌入完整字体，体积应显著小于默认字体内嵌模式
+        Assert.True(pathBytes > 100, "路径化 PDF 应有实际内容");
+        Assert.True(fontBytes > pathBytes, $"字体内嵌模式应更大：路径 {pathBytes} vs 内嵌 {fontBytes}");
+    }
+
+    [Fact]
     public void OfdPdfMaker_InvalidIndex_ShouldThrowConvertException()
     {
         var dir = Dir("pdf_bad");

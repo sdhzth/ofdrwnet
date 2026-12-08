@@ -5,6 +5,8 @@ using System.Linq;
 using System.Text;
 using System.Xml.Linq;
 using NetOfd.Converter;
+using NetOfd.Layout;
+using NetOfd.Layout.Element;
 using UglyToad.PdfPig.Core;
 using UglyToad.PdfPig.Writer;
 using Xunit;
@@ -328,5 +330,47 @@ public class PdfConverterTest
             for (int x = 0; x < bmp.Width; x++)
                 if (bmp.GetPixel(x, y) != SkiaSharp.SKColors.White) painted++;
         Assert.True(painted > 100, $"图形化转换页应有可见内容（实际 {painted} 像素）");
+    }
+
+    /// <summary>
+    /// SkiaSharp 生成的 PDF 会嵌入非标准 CID 中文字体，PdfPig 默认解析会抛
+    /// InvalidFontFormatException（"The head table is required"）导致整份 PDF 打不开。
+    /// 验证两条 PDF→OFD 路径都能通过 SkipMissingFonts 容错正常转换（P0 回归）。
+    /// <para>
+    /// 注意：SkipMissingFonts 仅跳过 PdfPig 自身无法解析的字体内容。对 Skia 嵌入
+    /// KaiTi/SimSun 的 PDF（999 发票场景）实测完整保留 626 个 TextObject；
+    /// 对部分 OTF（如内置 Noto CJK）PdfPig 会跳空文字，属其解析能力上限。
+    /// 本测试锁定「不抛异常且生成有效 OFD」这一容错目标。
+    /// </para>
+    /// </summary>
+    [Fact]
+    public void Convert_WhenPdfHasSkiaEmbeddedCjkFont_ShouldNotThrow()
+    {
+        var dir = OutDir();
+        var srcOfd = Path.Combine(dir, "cjk_src.ofd");
+        using (var doc = new OFDDoc(srcOfd))
+            doc.Add(new Paragraph().AddText("中文字体容错验证").SetFontSize(10d));
+
+        var pdf = Path.Combine(dir, "cjk_embedded.pdf");
+        using (var maker = new OfdPdfMaker(srcOfd))
+        {
+            maker.Options.PdfTextAsPath = false; // 嵌入完整中文字体，触发 PdfPig 字体解析
+            using var ms = new MemoryStream();
+            maker.MakeAll(ms);
+            File.WriteAllBytes(pdf, ms.ToArray());
+        }
+        Assert.True(new FileInfo(pdf).Length > 100_000, "应生成带嵌入字体的大体积 PDF");
+
+        // 矢量路径：修复前此处抛 InvalidFontFormatException
+        var vectorOfd = Path.Combine(dir, "cjk_vector.ofd");
+        using (var conv = new PdfConverter(vectorOfd)) { conv.Convert(pdf); conv.Close(); }
+        Assert.True(new FileInfo(vectorOfd).Length > 100);
+        Assert.NotEmpty(ReadContents(vectorOfd));
+
+        // 图形化路径：修复前同样抛 InvalidFontFormatException
+        var gfxOfd = Path.Combine(dir, "cjk_gfx.ofd");
+        using (var conv = new PdfGraphicsConverter(gfxOfd)) { conv.Convert(pdf); conv.Close(); }
+        Assert.True(new FileInfo(gfxOfd).Length > 100);
+        Assert.NotEmpty(ReadContents(gfxOfd));
     }
 }

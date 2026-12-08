@@ -47,4 +47,18 @@ public class ConverterOptions
     /// </para>
     /// </summary>
     public bool SvgTextAsPath { get; set; } = true;
+
+    /// <summary>
+    /// PDF 输出时文字是否转为字形轮廓路径。默认 <c>true</c>。
+    /// <para>
+    /// 文字转为轮廓后不再依赖嵌入字体：999.ofd 实测 PDF 体积 16.8MB → 1.34MB、
+    /// 生成耗时 6-12s → 0.1s，且不同 PDF 查看器的字体渲染/缩放表现一致
+    /// （避免放大后文字发虚、彩色重影）。适合发票/票据等以打印和视觉保真为主的场景。
+    /// </para>
+    /// <para>
+    /// 设为 <c>false</c> 可保留可选中/可检索文字（Skia 会嵌入完整中文字体，
+    /// 体积与耗时会显著增加）。
+    /// </para>
+    /// </summary>
+    public bool PdfTextAsPath { get; set; } = true;
 }

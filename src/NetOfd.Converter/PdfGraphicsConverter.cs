@@ -26,6 +26,12 @@ public sealed class PdfGraphicsConverter : IDisposable
 {
     private const double PtPerMm = 72.0 / 25.4;
 
+    /// <summary>
+    /// 与 <see cref="PdfConverter"/> 一致：跳过 PdfPig 无法解析的字体，
+    /// 避免 SkiaSharp 等生成的带嵌入中文字体 PDF 直接抛 InvalidFontFormatException。
+    /// </summary>
+    private static readonly ParsingOptions Parsing = new() { SkipMissingFonts = true };
+
     private readonly OFDGraphicsDocument _doc;
     private string? _ofdPath;
     private bool _closed;
@@ -56,7 +62,7 @@ public sealed class PdfGraphicsConverter : IDisposable
 
         try
         {
-            using var pdf = PdfDocument.Open(pdfPath);
+            using var pdf = PdfDocument.Open(pdfPath, Parsing);
             var pages = pdf.GetPages().ToList();
             var selected = indexes is { Length: > 0 }
                 ? indexes.Where(i => i >= 0 && i < pages.Count).Select(i => pages[i])
