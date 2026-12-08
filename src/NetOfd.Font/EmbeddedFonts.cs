@@ -17,20 +17,18 @@ public static class EmbeddedFonts
     private const string SansResource = "NetOfd.Font.Resources.fonts.NotoSansCJKsc-Regular.otf";
     private const string SerifResource = "NetOfd.Font.Resources.fonts.NotoSerifCJKsc-Regular.otf";
 
-    private static SKTypeface? _sans;
-    private static SKTypeface? _serif;
-    // 字体字节由 native SKData 常驻持有：SKTypeface.FromData 内部引用该 data，
-    // 若只传 MemoryStream（含局部流），Skia 在部分平台延迟读取，流被 GC 后
-    // 底层数据悬空 → 访问 FamilyName/字形触发 0xC0000005。静态字段保证永不释放。
+    // 只常驻字体字节，不共享 SKTypeface 实例：调用方（如 PdfGraphicsConverter 的
+    // using var typeface）会 Dispose 返回对象；若共享静态实例，一旦被 Dispose，
+    // 后续访问 FamilyName/字形就会触发 0xC0000005。SKData 常驻保证底层字节有效。
     private static SKData? _sansData;
     private static SKData? _serifData;
     private static readonly object Sync = new();
 
     /// <summary>思源黑体（无衬线，对应 OFD 黑体/雅黑类字形）。</summary>
-    public static SKTypeface? Sans => Get(ref _sans, SansResource, ref _sansData);
+    public static SKTypeface? Sans => Create(SansResource, ref _sansData);
 
     /// <summary>思源宋体（衬线，对应 OFD 宋体/仿宋类字形）。</summary>
-    public static SKTypeface? Serif => Get(ref _serif, SerifResource, ref _serifData);
+    public static SKTypeface? Serif => Create(SerifResource, ref _serifData);
 
     /// <summary>按衬线偏好返回内置字体。</summary>
     public static SKTypeface? ForSerif(bool serif) => serif ? Serif : Sans;
@@ -38,31 +36,35 @@ public static class EmbeddedFonts
     /// <summary>内置字体是否可用（资源缺失时返回 false）。</summary>
     public static bool IsAvailable => Sans is not null || Serif is not null;
 
-    private static SKTypeface? Get(ref SKTypeface? field, string resourceName, ref SKData? dataField)
+    private static SKTypeface? Create(string resourceName, ref SKData? dataField)
     {
-        if (field is not null) return field;
-        lock (Sync)
+        var data = dataField;
+        if (data is null)
         {
-            if (field is not null) return field;
-            try
+            lock (Sync)
             {
-                var asm = typeof(EmbeddedFonts).Assembly;
-                using var resource = asm.GetManifestResourceStream(resourceName);
-                if (resource is null) return null;
-                using var ms = new MemoryStream();
-                resource.CopyTo(ms);
-                // native 层复制字体字节并常驻持有；SKTypeface.FromData 内部引用该 data。
-                // 两者都是进程级静态单例，杜绝流/字节被 GC 后 Skia 延迟读取造成的悬空访问。
-                dataField = SKData.CreateCopy(ms.ToArray());
-                field = SKTypeface.FromData(dataField);
+                if (dataField is null)
+                {
+                    try
+                    {
+                        var asm = typeof(EmbeddedFonts).Assembly;
+                        using var resource = asm.GetManifestResourceStream(resourceName);
+                        if (resource is null) return null;
+                        using var ms = new MemoryStream();
+                        resource.CopyTo(ms);
+                        // native 层复制字体字节并常驻持有，杜绝流/字节被 GC 后 Skia 延迟读取。
+                        dataField = SKData.CreateCopy(ms.ToArray());
+                    }
+                    catch
+                    {
+                        // 资源损坏 / 平台不支持时静默降级，调用方回退 SKTypeface.Default
+                        dataField = null;
+                    }
+                }
+                data = dataField;
             }
-            catch
-            {
-                // 资源损坏 / 平台不支持时静默降级为 null，调用方回退 SKTypeface.Default
-                dataField = null;
-                field = null;
-            }
-            return field;
         }
+        // 每次构造独立实例：调用方 Dispose 不会影响其他使用者或常驻字节。
+        return data is null ? null : SKTypeface.FromData(data);
     }
 }
