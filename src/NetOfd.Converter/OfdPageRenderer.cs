@@ -94,6 +94,8 @@ public static class OfdPageRenderer
     /// <param name="stamps">签名印章贴图（Boundary + 图片字节 + 格式声明）；在图层与注释之后绘制</param>
     /// <param name="svgCanvas">是否 SVG 画布；为 true 且 <see cref="ConverterOptions.SvgTextAsPath"/> 开启时，文字用字形轮廓输出</param>
     /// <param name="pdfCanvas">是否 PDF 画布；为 true 且 <see cref="ConverterOptions.PdfTextAsPath"/> 开启时，文字用字形轮廓输出（不嵌入字体）</param>
+    /// <param name="tplCache">模板层画面缓存；非 null 且 <see cref="ConverterOptions.ReuseTemplatePicture"/> 开启时，
+    /// 同一模板页仅录制一次、后续页回放。跨页复用需由调用方在整份文档范围内持有同一实例。</param>
     public static void RenderTo(
         SKCanvas canvas,
         PageObject? page,
@@ -103,7 +105,8 @@ public static class OfdPageRenderer
         IReadOnlyList<(LayerType ZOrder, PageObject Page)>? templates = null,
         IReadOnlyList<(Core.BasicType.STBox Boundary, byte[] Picture, string PictureType)>? stamps = null,
         bool svgCanvas = false,
-        bool pdfCanvas = false)
+        bool pdfCanvas = false,
+        TemplateLayerCache? tplCache = null)
     {
         if (page is null) return;
 
@@ -111,7 +114,7 @@ public static class OfdPageRenderer
         _textAsPath.Value = (svgCanvas && opts.SvgTextAsPath) || (pdfCanvas && opts.PdfTextAsPath);
         try
         {
-            RenderToCore(canvas, page, resMgt, opts, annots, templates, stamps);
+            RenderToCore(canvas, page, resMgt, opts, annots, templates, stamps, tplCache);
         }
         finally
         {
@@ -126,7 +129,8 @@ public static class OfdPageRenderer
         ConverterOptions opts,
         IReadOnlyList<AnnotionEntity>? annots,
         IReadOnlyList<(LayerType ZOrder, PageObject Page)>? templates,
-        IReadOnlyList<(Core.BasicType.STBox Boundary, byte[] Picture, string PictureType)>? stamps)
+        IReadOnlyList<(Core.BasicType.STBox Boundary, byte[] Picture, string PictureType)>? stamps,
+        TemplateLayerCache? tplCache = null)
     {
         if (page is null) return;
 
@@ -137,29 +141,40 @@ public static class OfdPageRenderer
             //   模板层取页面引用（CT_Template.ZOrder）的顺序，映射为 *_Template 变体；
             //   页面层取图层自身 Type。枚举序天然满足 Background < Body < Foreground，
             //   且 *_Template 排在同组页面层之前（模板在下、页面内容在上）。
-            var renderLayers = new List<(int Priority, int Seq, CTLayer Layer)>();
+            //
+            // 模板层以「整张模板页」为一个绘制单元（Layer 为 null、TplPage 非 null），
+            // 页面层以单图层为单元。绝不把模板拆成多条图层记录——否则模板复用会把
+            // 整张模板按图层数重复绘制（zsbk.ofd 的 TPL_1 有 2 个图层，会导致输出翻倍）。
+            var renderLayers = new List<(int Priority, int Seq, CTLayer? Layer, PageObject? TplPage)>();
             int seq = 0;
             if (templates is not null)
             {
                 foreach (var (zOrder, tplPage) in templates)
                 {
-                    var tplContent = tplPage?.Content;
-                    if (tplContent is null) continue;
-                    int prio = (int)ToTemplateVariant(zOrder);
-                    foreach (var l in tplContent.GetLayers())
-                        renderLayers.Add((prio, seq++, l));
+                    if (tplPage?.Content is null) continue;
+                    renderLayers.Add(((int)ToTemplateVariant(zOrder), seq++, null, tplPage));
                 }
             }
             var content = page.Content;
             if (content is not null)
             {
                 foreach (var l in content.GetLayers())
-                    renderLayers.Add(((int)l.LayerType, seq++, l));
+                    renderLayers.Add(((int)l.LayerType, seq++, l, null));
             }
 
             // 按图层 Z 序绘制（Background → Body → Foreground）
-            foreach (var (_, _, layer) in renderLayers.OrderBy(g => g.Priority).ThenBy(g => g.Seq))
+            foreach (var (_, _, layer, tplPage) in renderLayers.OrderBy(g => g.Priority).ThenBy(g => g.Seq))
             {
+                // 模板层：复用开启时整页录制/回放，否则整页直绘
+                if (tplPage is not null)
+                {
+                    if (tplCache is not null && opts.ReuseTemplatePicture)
+                        DrawTemplatePage(canvas, tplPage, resMgt, opts, tplCache);
+                    else
+                        DrawTemplateLayers(canvas, tplPage, resMgt, opts);
+                    continue;
+                }
+
                 if (layer is null) continue;
 
                 // 图层级 DrawParam 级联（透明度乘积 + 可见性）
@@ -176,33 +191,7 @@ public static class OfdPageRenderer
                 }
                 if (!layerVisible) continue;
 
-                // GetGraphicObjects 已递归展开 PageBlock，顺序即 Z 序
-                foreach (var obj in layer.GetGraphicObjects())
-                {
-                    if (obj is null) continue;
-
-                    // 图元级 DrawParam 级联（继承图层级 α）
-                    double objAlpha = layerAlpha;
-                    bool objVisible = true;
-                    CT_DrawParam? dp = null;
-                    if (obj.DrawParam is not null)
-                    {
-                        dp = resMgt.GetDrawParamResolved(obj.DrawParam);
-                        if (dp is not null)
-                        {
-                            if (!dp.Visible) objVisible = false;
-                            if (dp.RawAlpha is not null) objAlpha *= dp.RawAlpha.Value / 255.0;
-                        }
-                    }
-                    // 图元自身 Visible（缺省 true）与 Alpha（缺省 255）
-                    if (!obj.Visible) objVisible = false;
-                    var ownAlpha = obj.Alpha;
-                    if (ownAlpha is not null) objAlpha *= ownAlpha.Value / 255.0;
-
-                    if (!objVisible || objAlpha <= 0) continue;
-
-                    DrawGraphicUnit(canvas, obj, resMgt, opts, objAlpha, dp);
-                }
+                DrawLayerObjects(canvas, layer, resMgt, opts, layerAlpha);
             }
 
             // 页面注释外观：图层全部画完后绘制（对齐 Java AWTMaker.writePage 末尾的
@@ -218,6 +207,147 @@ public static class OfdPageRenderer
         finally
         {
             canvas.RestoreToCount(restoreTo);
+        }
+    }
+
+    /// <summary>
+    /// 绘制一个图层的全部图元（含图层级 α 的向后级联）。
+    /// </summary>
+    /// <param name="canvas">目标画布</param>
+    /// <param name="layer">待绘制图层</param>
+    /// <param name="resMgt">资源管理器</param>
+    /// <param name="opts">配置项</param>
+    /// <param name="layerAlpha">图层级已累积的有效不透明度</param>
+    private static void DrawLayerObjects(SKCanvas canvas, CTLayer layer, ResourceManage resMgt,
+        ConverterOptions opts, double layerAlpha)
+    {
+        // GetGraphicObjects 已递归展开 PageBlock，顺序即 Z 序
+        foreach (var obj in layer.GetGraphicObjects())
+        {
+            if (obj is null) continue;
+
+            // 图元级 DrawParam 级联（继承图层级 α）
+            double objAlpha = layerAlpha;
+            bool objVisible = true;
+            CT_DrawParam? dp = null;
+            if (obj.DrawParam is not null)
+            {
+                dp = resMgt.GetDrawParamResolved(obj.DrawParam);
+                if (dp is not null)
+                {
+                    if (!dp.Visible) objVisible = false;
+                    if (dp.RawAlpha is not null) objAlpha *= dp.RawAlpha.Value / 255.0;
+                }
+            }
+            // 图元自身 Visible（缺省 true）与 Alpha（缺省 255）
+            if (!obj.Visible) objVisible = false;
+            var ownAlpha = obj.Alpha;
+            if (ownAlpha is not null) objAlpha *= ownAlpha.Value / 255.0;
+
+            if (!objVisible || objAlpha <= 0) continue;
+
+            DrawGraphicUnit(canvas, obj, resMgt, opts, objAlpha, dp);
+        }
+    }
+
+    /// <summary>
+    /// 绘制一整张模板页（自适应复用：首次直接绘制，确认共享后才录制）。
+    /// <para>
+    /// 录制 <see cref="SKPicture"/> 本身比直接绘制更贵，若无差别先录制，会在模板不被共享时
+    /// 变成净损失。因此：
+    /// </para>
+    /// <list type="number">
+    ///   <item><description>首次遇到：直接逐图元绘制，不录制（与不用本优化完全等价）；</description></item>
+    ///   <item><description>第二次遇到：确认确被共享，录制一次并立即回放；</description></item>
+    ///   <item><description>之后：仅回放记录树。</description></item>
+    /// </list>
+    /// <para>
+    /// <b>含图像/复合对象的模板不复用</b>（<see cref="TemplateLayerCache.SupportsRecording"/>）：
+    /// 录制画布上的 <c>DrawBitmap</c> 会被 Skia 快照成一张与当前画布矩阵匹配的整幅位图
+    /// （zsbk.ofd 实测：原图引用变成 2388×3478 的 5.4MB 位图），导致 PDF 体积暴涨且
+    /// 画质受录制矩阵量化影响。此类模板回退到逐图元绘制，保证输出与不复用时逐字节一致。
+    /// </para>
+    /// <para>
+    /// 录制态画布矩阵保持单位矩阵：本渲染器不设全局缩放（PPM 已烘焙进各图元矩阵），
+    /// 因此录制与回放的坐标系一致。
+    /// </para>
+    /// <para>
+    /// 回放用 <c>DrawPicture(pic)</c> 而非 <c>DrawPicture(pic, matrix, paint)</c>：
+    /// 后者在 SkiaSharp 2.88 中会额外插入一次 SaveLayer，可能改变半透明图层的混合结果。
+    /// </para>
+    /// </summary>
+    private static void DrawTemplatePage(SKCanvas canvas, PageObject tplPage,
+        ResourceManage resMgt, ConverterOptions opts, TemplateLayerCache cache)
+    {
+        var key = new TemplateLayerCache.Key(
+            tplPage.Element,
+            opts.PPM,
+            opts.TextSizeScale,
+            opts.AntiAlias,
+            PreferTextAsPath);
+
+        // 已录制：直接回放
+        if (cache.TryGetPicture(key, out var recorded))
+        {
+            canvas.DrawPicture(recorded);
+            return;
+        }
+
+        // 含图像/复合对象的模板：录制会改变输出（位图快照），一律直绘
+        if (!TemplateLayerCache.SupportsRecording(tplPage))
+        {
+            DrawTemplateLayers(canvas, tplPage, resMgt, opts);
+            return;
+        }
+
+        // 首次出现：直接绘制，不付出录制成本
+        if (!cache.MarkSeen(key))
+        {
+            DrawTemplateLayers(canvas, tplPage, resMgt, opts);
+            return;
+        }
+
+        // 第二次出现：确认共享，录制一次供后续回放
+        var cull = new SKRect(0, 0,
+            (float)Math.Max(1, opts.PPM * 100),
+            (float)Math.Max(1, opts.PPM * 100));
+
+        using var recorder = new SKPictureRecorder();
+        var recCanvas = recorder.BeginRecording(cull);
+        DrawTemplateLayers(recCanvas, tplPage, resMgt, opts);
+        var pic = recorder.EndRecording();
+        cache.PutPicture(key, pic);
+        canvas.DrawPicture(pic);
+    }
+
+    /// <summary>
+    /// 逐图层绘制模板页内容（含图层级 DrawParam 级联）。
+    /// 供模板首次绘制与录制两条路径共用，保证两者绘制指令完全一致。
+    /// </summary>
+    private static void DrawTemplateLayers(SKCanvas canvas, PageObject tplPage,
+        ResourceManage resMgt, ConverterOptions opts)
+    {
+        var tplContent = tplPage.Content;
+        if (tplContent is null) return;
+
+        foreach (var layer in tplContent.GetLayers())
+        {
+            if (layer is null) continue;
+
+            double layerAlpha = 1.0;
+            bool layerVisible = true;
+            if (layer.DrawParam is not null)
+            {
+                var dp = resMgt.GetDrawParamResolved(layer.DrawParam);
+                if (dp is not null)
+                {
+                    layerVisible = dp.Visible;
+                    if (dp.RawAlpha is not null) layerAlpha *= dp.RawAlpha.Value / 255.0;
+                }
+            }
+            if (!layerVisible) continue;
+
+            DrawLayerObjects(canvas, layer, resMgt, opts, layerAlpha);
         }
     }
 

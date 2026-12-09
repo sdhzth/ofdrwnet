@@ -52,7 +52,7 @@ public class ConverterOptions
     /// PDF 输出时文字是否转为字形轮廓路径。默认 <c>true</c>。
     /// <para>
     /// 文字转为轮廓后不再依赖嵌入字体：999.ofd 实测 PDF 体积 16.8MB → 1.34MB、
-    /// 生成耗时 6-12s → 0.1s，且不同 PDF 查看器的字体渲染/缩放表现一致
+    /// 生成耗时 6-12s → 0.1s
     /// （避免放大后文字发虚、彩色重影）。适合发票/票据等以打印和视觉保真为主的场景。
     /// </para>
     /// <para>
@@ -61,4 +61,24 @@ public class ConverterOptions
     /// </para>
     /// </summary>
     public bool PdfTextAsPath { get; set; } = true;
+
+    /// <summary>
+    /// PDF 输出时是否复用模板层。默认 <c>true</c>。
+    /// <para>
+    /// 当多页引用<b>同一模板页</b>（抬头、表格框线、二维码区）时，首次直接绘制、
+    /// 第二次起录制为 <see cref="SkiaSharp.SKPicture"/> 并回放，省去重复的图元解析与绘制。
+    /// 非共享模板不付出录制成本。含 <c>ImageObject</c>/<c>CompositeObject</c> 的模板
+    /// 自动回退为直绘——录制画布会把图像烘焙成整幅位图，改变输出体积与画质。
+    /// </para>
+    /// <para>
+    /// 注意：SkiaSharp 的 PDF 后端回放 <c>DrawPicture</c> 时<b>不生成 Form XObject</b>，
+    /// 内容流仍按页重写，PDF 体积不变；该选项只节省 CPU 时间。输出与关闭时逐字节一致。
+    /// 实测共享模板场景纯渲染快 30~33%，端到端含 PDF 编码时收益随页数增加而衰减。
+    /// </para>
+    /// <para>
+    /// 仅对 OFD→PDF 生效；SVG/图像输出不启用（SVG 导出器需要每个模板输出独立的
+    /// &lt;defs&gt;，复用会破坏文件结构）。
+    /// </para>
+    /// </summary>
+    public bool ReuseTemplatePicture { get; set; } = true;
 }

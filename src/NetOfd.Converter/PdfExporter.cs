@@ -18,6 +18,13 @@ public class PdfExporter : IOfdExporter
     private readonly string? _outPath;
     private readonly Stream? _outStream;
     private bool _disposed;
+
+    /// <summary>
+    /// 渲染配置（构造后、Export 前可调整）。<see cref="OfdPdfMaker.Options"/> 的同一实例，
+    /// 修改对后续 <see cref="Export"/> 生效。
+    /// </summary>
+    public ConverterOptions Options => _maker.Options;
+
     /// <summary>从文件路径创建导出器。</summary>
     /// <param name="ofdPath">待转换 OFD 文件</param>
     /// <param name="pdfPath">PDF 输出文件路径</param>

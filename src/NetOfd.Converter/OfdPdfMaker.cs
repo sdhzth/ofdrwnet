@@ -18,6 +18,15 @@ public class OfdPdfMaker : IDisposable
     private readonly bool _ownsReader;
     private bool _disposed;
 
+    /// <summary>
+    /// 模板层画面缓存（文档级，跨页共享）。
+    /// <para>
+    /// 多页引用同一模板页时，模板只需录制一次、后续页回放，省去重复的
+    /// 图元解析与绘制。详见 <see cref="TemplateLayerCache"/>。
+    /// </para>
+    /// </summary>
+    private readonly TemplateLayerCache _tplCache = new();
+
     /// <summary>渲染配置（可在调用 <see cref="MakePage"/> 前调整）。</summary>
     public ConverterOptions Options { get; }
 
@@ -80,7 +89,7 @@ public class OfdPdfMaker : IDisposable
 
         using var canvas = doc.BeginPage(wpt, hpt);
         OfdPageRenderer.RenderTo(canvas, page, _reader.GetResourceManager(), Options,
-            _annots, ResolveTemplates(page), stamps, pdfCanvas: true);
+            _annots, ResolveTemplates(page), stamps, pdfCanvas: true, tplCache: _tplCache);
         doc.EndPage();
     }
 
@@ -91,7 +100,7 @@ public class OfdPdfMaker : IDisposable
     /// </summary>
     private List<(Core.BasicStructure.PageObj.Layer.LayerType ZOrder, Core.BasicStructure.PageObj.PageObject Page)> ResolveTemplates(Core.BasicStructure.PageObj.PageObject page)
     {
-        var res = new List<(Core.BasicStructure.PageObj.Layer.LayerType, Core.BasicStructure.PageObj.PageObject)>();
+        var res = new List<(Core.BasicStructure.PageObj.Layer.LayerType ZOrder, Core.BasicStructure.PageObj.PageObject Page)>();
         foreach (var t in page.GetTemplates())
         {
             if (t.TemplateID is null) continue;
@@ -119,6 +128,7 @@ public class OfdPdfMaker : IDisposable
     {
         if (!_disposed)
         {
+            _tplCache.Dispose();
             if (_ownsReader) _reader.Dispose();
             _disposed = true;
         }
