@@ -8,6 +8,7 @@
     <Project Path="src/NetOfd.Pkg/NetOfd.Pkg.csproj" />
     <Project Path="src/NetOfd.Reader/NetOfd.Reader.csproj" />
     <Project Path="src/NetOfd/NetOfd.csproj" />
+    <Project Path="src/NetOfd.PdfWriter/NetOfd.PdfWriter.csproj" />
     <Project Path="src/NetOfd.Converter/NetOfd.Converter.csproj" />
     <Project Path="src/NetOfd.Sign/NetOfd.Sign.csproj" />
     <Project Path="src/NetOfd.Tool/NetOfd.Tool.csproj" />

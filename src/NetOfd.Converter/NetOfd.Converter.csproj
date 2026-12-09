@@ -13,9 +13,9 @@
   <ItemGroup>
     <PackageReference Include="SkiaSharp" />
     <PackageReference Include="UglyToad.PdfPig" />
-    <PackageReference Include="PdfSharp" />
   </ItemGroup>
   <ItemGroup>
+    <ProjectReference Include="..\NetOfd.PdfWriter\NetOfd.PdfWriter.csproj" />
     <ProjectReference Include="..\NetOfd.Core\NetOfd.Core.csproj" />
     <ProjectReference Include="..\NetOfd.Font\NetOfd.Font.csproj" />
     <ProjectReference Include="..\NetOfd.Reader\NetOfd.Reader.csproj" />

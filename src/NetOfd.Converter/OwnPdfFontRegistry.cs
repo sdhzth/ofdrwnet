@@ -1,0 +1,148 @@
+using System.Collections.Concurrent;
+using NetOfd.Core.PageDescription.Font;
+using NetOfd.Reader;
+using NetOfd.PdfWriter;
+
+namespace NetOfd.Converter;
+
+/// <summary>
+/// 字体解析：OFD 字体名 → TrueType 字节。
+/// <para>查找优先级：OFD 内嵌 FontFile → NETOFD_FONTS 环境变量目录 → 应用自带 fonts/ 目录
+/// → 当前平台系统字体目录（Windows/Linux/macOS）。</para>
+/// <para>跨平台约定：不依赖 System.Drawing.Common，全部按文件名在搜索目录中定位 TTF/TTC。</para>
+/// </summary>
+public static class OwnPdfFontRegistry
+{
+    private static readonly ConcurrentDictionary<string, byte[]> s_embedded = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConcurrentDictionary<string, byte[]> s_cache = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConcurrentDictionary<string, TrueTypeReader> s_readers = new(StringComparer.OrdinalIgnoreCase);
+
+    // OFD 内码名 / 中文名 → 字体文件名（在搜索目录中按此名定位）。
+    // 注意：不映射微软雅黑（msyh.ttc）——雅黑文档统一走 SimSun→simhei.ttf 兜底。
+    private static readonly Dictionary<string, string> s_systemFonts = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["SimSun"] = "simhei.ttf", ["宋体"] = "simhei.ttf", ["NSimSun"] = "simhei.ttf", ["新宋体"] = "simhei.ttf",
+        ["SimHei"] = "simhei.ttf", ["黑体"] = "simhei.ttf",
+        ["Arial"] = "arial.ttf", ["KaiTi"] = "simkai.ttf", ["楷体"] = "simkai.ttf",
+        ["FangSong"] = "simfang.ttf", ["仿宋"] = "simfang.ttf",
+    };
+
+    /// <summary>跨平台字体搜索目录（懒加载，按存在性过滤）。</summary>
+    private static readonly Lazy<string[]> s_searchDirs = new(BuildSearchDirs);
+
+    private static string[] BuildSearchDirs()
+    {
+        var dirs = new List<string>();
+
+        // 1. 显式配置：环境变量 NETOFD_FONTS（部署侧无需改代码即可指定字体目录）
+        string? env = Environment.GetEnvironmentVariable("NETOFD_FONTS");
+        if (!string.IsNullOrWhiteSpace(env)) dirs.Add(env!);
+
+        // 2. 应用自带字体：{应用目录}/fonts/（Linux 容器部署推荐把 simhei.ttf/arial.ttf 放这里）
+        dirs.Add(Path.Combine(AppContext.BaseDirectory, "fonts"));
+
+        // 3. 各平台系统字体目录（不使用 System.Drawing.Common）
+        if (OperatingSystem.IsWindows())
+        {
+            dirs.Add(Environment.GetFolderPath(Environment.SpecialFolder.Fonts));
+        }
+        else if (OperatingSystem.IsMacOS())
+        {
+            dirs.Add("/System/Library/Fonts");
+            dirs.Add("/Library/Fonts");
+            dirs.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Library", "Fonts"));
+        }
+        else // Linux 及其他 Unix
+        {
+            dirs.Add("/usr/share/fonts");
+            dirs.Add("/usr/local/share/fonts");
+            dirs.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".fonts"));
+            dirs.Add("/usr/share/fonts/truetype"); // Debian/Ubuntu 常见布局
+        }
+
+        return dirs.Where(Directory.Exists).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+    }
+
+    /// <summary>注册 OFD 内嵌字体字节（key 为字体名或资源 ID）。</summary>
+    public static void Register(string key, byte[] bytes)
+    {
+        if (!string.IsNullOrWhiteSpace(key) && bytes is { Length: > 0 }) s_embedded[key] = bytes;
+    }
+
+    public static void Clear() { s_embedded.Clear(); s_cache.Clear(); s_readers.Clear(); }
+
+    /// <summary>缓存解析后的 TrueTypeReader，避免每个图元重复解析 9.7MB 的 simhei.ttf。</summary>
+    public static TrueTypeReader GetReader(string key, byte[] bytes)
+        => s_readers.GetOrAdd(key, _ => TrueTypeReader.Parse(bytes));
+
+    /// <summary>取内嵌字体字节（若调用方已注册）。</summary>
+    public static byte[]? ResolveBytes(ResourceManage resMgt, CT_Font? ctFont)
+    {
+        if (ctFont is null) return null;
+        foreach (var key in new[] { ctFont.FontName, ctFont.FamilyName, ctFont.ID.Value.ToString() })
+        {
+            if (!string.IsNullOrWhiteSpace(key) && s_embedded.TryGetValue(key!, out var bytes)) return bytes;
+        }
+        return null;
+    }
+
+    public static string? Normalize(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return null;
+        return name!.Trim();
+    }
+
+    /// <summary>
+    /// 字体规范名：映射到实际使用的系统字体文件名，使多个 OFD 字体 ID
+    /// （宋体/黑体/楷体等都回退到 simhei.ttf）共用同一个 PDF 字体对象。
+    /// </summary>
+    public static string? CanonicalName(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return null;
+        string n = name!.Trim();
+        return s_systemFonts.TryGetValue(n, out var file) ? file : n;
+    }
+
+    /// <summary>按字体名映射到文件名，并在全部搜索目录中定位读取。</summary>
+    public static byte[]? LoadSystemFont(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return null;
+        string key = name!;
+        if (s_cache.TryGetValue(key, out var cached)) return cached;
+        if (!s_systemFonts.TryGetValue(key, out var file)) return null;
+
+        byte[]? bytes = TryReadFontFile(file);
+        if (bytes is null) s_cache[key] = Array.Empty<byte>(); // 记录 miss，避免反复扫目录
+        else s_cache[key] = bytes;
+        return bytes is null || bytes.Length == 0 ? null : bytes;
+    }
+
+    /// <summary>在搜索目录中按文件名定位字体文件。</summary>
+    private static byte[]? TryReadFontFile(string fileName)
+    {
+        foreach (string dir in s_searchDirs.Value)
+        {
+            string path = Path.Combine(dir, fileName);
+            if (File.Exists(path))
+            {
+                try { return File.ReadAllBytes(path); }
+                catch (IOException) { /* 目录不可读，继续找下一个 */ }
+            }
+        }
+        return null;
+    }
+
+    /// <summary>取得用于 Latin-1 符号回退的西文字体资源（Arial 及跨平台等价字体）。</summary>
+    public static PdfFontResource? GetArial(PdfFontManager fonts)
+    {
+        // 回退链：Arial → Liberation Sans / DejaVu Sans（Linux 常见）→ simhei.ttf（含 Latin-1 字形）
+        foreach (string file in new[] { "arial.ttf", "LiberationSans-Regular.ttf", "DejaVuSans.ttf", "simhei.ttf" })
+        {
+            byte[]? bytes = TryReadFontFile(file);
+            if (bytes is null) continue;
+            try { return fonts.Register("sys:" + file, TrueTypeReader.Parse(bytes)); }
+            catch { continue; }
+        }
+        return null;
+    }
+}

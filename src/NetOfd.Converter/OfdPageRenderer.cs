@@ -523,11 +523,13 @@ public static class OfdPageRenderer
             var page = reader.GetPage(0);
             if (page is null) return null;
             var (wmm, hmm) = PageSizeUtil.GetPageSize(reader, 0);
-            // 章体按宿主页 PPM 渲染，保证缩放到 Boundary 时清晰度与宿主一致；
-            // 背景透明，仅保留章体自身笔画（印文），实现"透底"效果
+            // 章体按宿主页 PPM 的超采样倍率渲染：宿主 PPM（≈2.835）只有 85×57 px，
+            // 印文小字模糊；4 倍超采样后弧形小字清晰，边界缩放按比例适配不受影响。
+            // 单边封顶约 1500px，防止异常大的章体页撑爆内存。
+            double factor = Math.Clamp(1500.0 / Math.Max(1.0, Math.Max(wmm, hmm) * opts.PPM), 1.0, 4.0);
             var stampOpts = new ConverterOptions
             {
-                PPM = opts.PPM,
+                PPM = opts.PPM * factor,
                 Background = SKColors.Transparent,
             };
             return Render(page, reader.GetResourceManager(), wmm, hmm, stampOpts);

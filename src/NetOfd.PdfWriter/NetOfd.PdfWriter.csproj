@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AssemblyName>NetOfd.PdfWriter</AssemblyName>
+    <RootNamespace>NetOfd.PdfWriter</RootNamespace>
+    <PackageId>NetOfd.PdfWriter</PackageId>
+    <Description>Minimal dependency-free PDF 1.7 writer: objects, xref, streams, Type0/CID fonts with TrueType subsetting, text/path/image content streams.</Description>
+  </PropertyGroup>
+</Project>

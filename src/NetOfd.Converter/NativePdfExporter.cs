@@ -1,20 +1,15 @@
 using NetOfd.Core.BasicStructure.PageObj.Layer;
 using NetOfd.Reader;
-using PdfSharp.Drawing;
-using PdfSharp.Pdf;
+using NetOfd.PdfWriter;
 
 namespace NetOfd.Converter;
 
 /// <summary>
-/// 原生 PDF 导出器：使用 PdfSharp 直接写 PDF 内容流（<c>Tj</c> 文字 + 子集字体），
-/// 替代 SkiaSharp 的 <c>SKDocument.CreatePdf</c> 后端。
+/// 原生 PDF 导出器：零第三方 PDF 依赖，使用自研 <see cref="NetOfd.PdfWriter"/> 引擎
+/// 把 OFD 图元写成 PDF 内容流（<c>Tj</c> 文字 + 子集字体），替代 SkiaSharp 路径化后端。
 /// <para>
-/// 体积与耗时优势来自三处（均经实测）：
-/// <list type="number">
-///   <item>汉字以 CID + Tj 写入，不再展开成每字几十条贝塞尔曲线；</item>
-///   <item>TrueType 字体按实际使用字形子集化（POC 1600 字仅 26KB，Skia 全量嵌入 9.3MB）；</item>
-///   <item>字体对象跨页复用，页面资源字典只引用一次。</item>
-/// </list>
+/// 优势（均经实测）：汉字以 CID + Tj 写入不展开贝塞尔；TrueType 按实际用字子集化；
+/// 字体对象跨页复用。
 /// </para>
 /// </summary>
 public sealed class NativePdfExporter : IDisposable
@@ -29,16 +24,13 @@ public sealed class NativePdfExporter : IDisposable
     public ConverterOptions Options { get; } = new() { PPM = 72.0 / 25.4 };
 
     public NativePdfExporter(string ofdPath) : this(new OFDReader(ofdPath), true) { }
-
     public NativePdfExporter(Stream ofdInput) : this(new OFDReader(ofdInput), true) { }
-
     public NativePdfExporter(OFDReader reader) : this(reader, false) { }
 
     private NativePdfExporter(OFDReader reader, bool ownsReader)
     {
         _reader = reader ?? throw new ArgumentNullException(nameof(reader));
         _ownsReader = ownsReader;
-        PdfSharpFontResolver.Install();
     }
 
     /// <summary>导出指定页（0 起）；不传则导出全部。</summary>
@@ -54,16 +46,19 @@ public sealed class NativePdfExporter : IDisposable
 
         var annots = _reader.GetAnnotationEntities();
         var resMgt = _reader.GetResourceManager();
+        var fonts = new PdfFontManager(_doc);
+        var imageCache = new Dictionary<string, (PdfReference Reference, string Name)>(StringComparer.Ordinal);
 
         foreach (int i in target)
         {
             var page = _reader.GetPage(i)
                 ?? throw new GeneralConvertException($"第 {i} 页内容为空");
             var (wmm, hmm) = PageSizeUtil.GetPageSize(_reader, i);
+            double ppm = Options.PPM;
+            double wpt = wmm * ppm, hpt = hmm * ppm;
 
-            var pdfPage = _doc.AddPage();
-            pdfPage.Width = XUnit.FromPoint(wmm * 72.0 / 25.4);
-            pdfPage.Height = XUnit.FromPoint(hmm * 72.0 / 25.4);
+            var pdfPage = _doc.AddPage(wpt, hpt);
+            var canvas = new NativePdfCanvas(_doc, pdfPage, fonts, hpt, ppm, imageCache);
 
             var templates = page.GetTemplates()
                 .Where(t => t.TemplateID is not null)
@@ -75,11 +70,16 @@ public sealed class NativePdfExporter : IDisposable
             var pageId = _reader.GetPageObjectId(i + 1)?.Value.ToString();
             var stamps = StampExtractor.ExtractForPage(_reader, pageId);
 
-            using var gfx = XGraphics.FromPdfPage(pdfPage);
-            NativePdfRenderer.RenderPage(gfx, page, resMgt, Options, templates, stamps);
+            OwnPdfRenderer.RenderPage(canvas, page, resMgt, Options, templates, stamps);
+            pdfPage.AddContent(canvas.ToBytes());
         }
 
-        _doc.Save(output, false);
+        // 字体对象必须在所有页面文字收集完后生成（子集化需要全集字形）
+        fonts.FinalizeAll();
+        foreach (var p in _doc.Pages) fonts.RegisterToPage(p);
+
+        byte[] pdf = _doc.Save();
+        output.Write(pdf, 0, pdf.Length);
     }
 
     public void Dispose()

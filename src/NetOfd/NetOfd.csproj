@@ -15,6 +15,7 @@
     <ProjectReference Include="..\NetOfd.Reader\NetOfd.Reader.csproj" />
     <ProjectReference Include="..\NetOfd.Layout\NetOfd.Layout.csproj" />
     <ProjectReference Include="..\NetOfd.Graphics2D\NetOfd.Graphics2D.csproj" />
+    <ProjectReference Include="..\NetOfd.PdfWriter\NetOfd.PdfWriter.csproj" />
     <ProjectReference Include="..\NetOfd.Converter\NetOfd.Converter.csproj" />
     <ProjectReference Include="..\NetOfd.Sign\NetOfd.Sign.csproj" />
     <ProjectReference Include="..\NetOfd.Crypto\NetOfd.Crypto.csproj" />
