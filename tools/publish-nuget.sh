@@ -96,6 +96,7 @@ ORDER=(
   NetOfd.Archive
   NetOfd.Layout
   NetOfd.Graphics2D
+  NetOfd.PdfWriter
   NetOfd.Converter
   NetOfd.Emr
   NetOfd.Tool
@@ -116,7 +117,7 @@ if [[ "$MISSING" == "1" ]]; then
   echo "  依赖顺序不完整（缺依赖者时先推依赖包会被 nuget.org 拒绝）。"
   exit 1
 fi
-echo "✓ 14 个包齐备"
+echo "✓ ${#ORDER[@]} 个包齐备"
 
 # ── 前置检查 5：README 已打包（NuGet 包详情页会展示）────────────────────
 for id in "${ORDER[@]}"; do

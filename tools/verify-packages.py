@@ -39,6 +39,7 @@ EXPECTED_PACKAGES = [
     "NetOfd.Archive",
     "NetOfd.Layout",
     "NetOfd.Graphics2D",
+    "NetOfd.PdfWriter",
     "NetOfd.Converter",
     "NetOfd.Emr",
     "NetOfd.Tool",
