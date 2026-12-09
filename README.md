@@ -367,7 +367,8 @@ dotnet run --project samples/OfdHWriter -- <out.ofd> [--work <工作目录>] [--
 
 | 版本 | 中文 | English |
 |---|---|---|
-| **v1.8.3**（当前） | [v1.8.3.md](docs/releases/v1.8.3.md) | [v1.8.3.en.md](docs/releases/v1.8.3.en.md) |
+| **v1.9.0**（当前） | [v1.9.0.md](docs/releases/v1.9.0.md) | [v1.9.0.en.md](docs/releases/v1.9.0.en.md) |
+| v1.8.3 | [v1.8.3.md](docs/releases/v1.8.3.md) | [v1.8.3.en.md](docs/releases/v1.8.3.en.md) |
 | v1.8.2 | [v1.8.2.md](docs/releases/v1.8.2.md) | [v1.8.2.en.md](docs/releases/v1.8.2.en.md) |
 | v1.8.1 | [v1.8.1.md](docs/releases/v1.8.1.md) | [v1.8.1.en.md](docs/releases/v1.8.1.en.md) |
 | v1.8.0 | [v1.8.0.md](docs/releases/v1.8.0.md) | [v1.8.0.en.md](docs/releases/v1.8.0.en.md) |

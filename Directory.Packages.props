@@ -11,6 +11,8 @@
     <PackageVersion Include="SkiaSharp.NativeAssets.macOS" Version="2.88.8" />
     <!-- PdfPig for PDF → OFD vector conversion -->
     <PackageVersion Include="UglyToad.PdfPig" Version="1.7.0-custom-5" />
+    <!-- PdfSharp for native OFD → PDF writing (Tj text + font subsetting) -->
+    <PackageVersion Include="PdfSharp" Version="6.2.4" />
     <!-- Microsoft.Extensions for DI and logging support (optional) -->
     <PackageVersion Include="Microsoft.Extensions.Logging.Abstractions" Version="8.0.1" />
     <!-- xUnit for testing -->

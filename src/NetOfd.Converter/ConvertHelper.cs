@@ -70,6 +70,68 @@ public static class ConvertHelper
     }
 
     // ────────────────────────────────────────────────────────
+    //  Native PDF（Tj 文字 + 子集字体；体积更小、速度更快、文本可检索）
+    // ────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// OFD → PDF（原生写入路径）：文字以 PDF <c>Tj</c> 指令 + 子集字体输出，
+    /// 相比默认的 Skia 路径化，体积通常缩小 10~60 倍、速度提升 1.4~10 倍，且文本可检索。
+    /// <para>输出与 <see cref="ToPdf(string,string,int[])"/> 不同（文字不再是轮廓），按需选用。</para>
+    /// </summary>
+    public static void ToPdfNative(string ofdPath, string pdfPath, params int[] indexes)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(pdfPath))!);
+        using var fs = File.Create(pdfPath);
+        using var exporter = new NativePdfExporter(ofdPath);
+        exporter.Export(fs, indexes);
+    }
+
+    /// <summary>OFD 文件 → PDF 流（原生路径，输出流由调用方关闭）。</summary>
+    public static void ToPdfNative(string ofdPath, Stream output, params int[] indexes)
+    {
+        using var exporter = new NativePdfExporter(ofdPath);
+        exporter.Export(output, indexes);
+    }
+
+    /// <summary>OFD 流 → PDF 文件（原生路径，输入流由调用方关闭）</summary>
+    public static void ToPdfNative(Stream input, string pdfPath, params int[] indexes)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(pdfPath))!);
+        using var fs = File.Create(pdfPath);
+        using var exporter = new NativePdfExporter(input);
+        exporter.Export(fs, indexes);
+    }
+
+    /// <summary>OFD 流 → PDF 流（原生路径，两个流均由调用方关闭）。</summary>
+    public static void ToPdfNative(Stream input, Stream output, params int[] indexes)
+    {
+        using var exporter = new NativePdfExporter(input);
+        exporter.Export(output, indexes);
+    }
+
+    /// <summary>OFD 文件 → PDF 字节数组（原生路径）。</summary>
+    public static byte[] ToPdfBytesNative(string ofdPath, params int[] indexes)
+    {
+        using var ms = new MemoryStream();
+        using (var exporter = new NativePdfExporter(ofdPath))
+        {
+            exporter.Export(ms, indexes);
+        }
+        return ms.ToArray();
+    }
+
+    /// <summary>OFD 流 → PDF 字节数组（原生路径，输入流由调用方关闭）。</summary>
+    public static byte[] ToPdfBytesNative(Stream input, params int[] indexes)
+    {
+        using var ms = new MemoryStream();
+        using (var exporter = new NativePdfExporter(input))
+        {
+            exporter.Export(ms, indexes);
+        }
+        return ms.ToArray();
+    }
+
+    // ────────────────────────────────────────────────────────
     //  HTML
     // ────────────────────────────────────────────────────────
 
