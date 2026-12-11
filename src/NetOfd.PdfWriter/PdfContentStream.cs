@@ -27,6 +27,17 @@ public sealed class PdfContentStream
     /// <summary>设置描边色（RGB 0~1）。</summary>
     public PdfContentStream SetStrokeColor(double r, double g, double b) { Emit($"{N(r)} {N(g)} {N(b)} RG"); return this; }
 
+    /// <summary>
+    /// 设置填充色为图案（渐变底纹）：/Pattern cs + /Name scn。
+    /// 资源须先经 <c>Page.AddResource("Pattern", …)</c> 登记。
+    /// </summary>
+    public PdfContentStream SetPatternFillColor(string resourceName)
+    {
+        Emit("/Pattern cs");
+        Emit($"/{resourceName} scn");
+        return this;
+    }
+
     /// <summary>设置线宽。</summary>
     public PdfContentStream SetLineWidth(double w) { Emit($"{N(w)} w"); return this; }
 

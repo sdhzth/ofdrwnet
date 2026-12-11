@@ -102,5 +102,60 @@ public sealed class NativePdfCanvas
     /// <summary>文档级图像 XObject 缓存：相同字节的图像跨页复用同一个 PDF 对象。</summary>
     public Dictionary<string, (PdfReference Reference, string Name)> ImageCache { get; }
 
+    // ── 页面级资源登记（ExtGState / Pattern）────────────────────────
+
+    private readonly Dictionary<string, string> _pageResCache = new();
+    private int _resCounter;
+
+    /// <summary>
+    /// 向当前页登记一个资源字典对象并返回资源名（GS0 / P0…）。
+    /// <para>按 <paramref name="dedupKey"/> 去重：同页内相同键复用同一资源。</para>
+    /// </summary>
+    public string AddPageResource(string category, PdfDictionary dict, string dedupKey)
+    {
+        if (_pageResCache.TryGetValue(category + "|" + dedupKey, out var cached)) return cached;
+        string name = category switch
+        {
+            "ExtGState" => $"GS{_resCounter++}",
+            _ => $"P{_resCounter++}",
+        };
+        Page.AddResource(category, name, Document.Add(dict));
+        _pageResCache[category + "|" + dedupKey] = name;
+        return name;
+    }
+
+    /// <summary>
+    /// 设置当前不透明度（0~1）：登记 ExtGState（/CA /ca 同值）并写入 gs 指令。
+    /// ≥0.999 视为不透明，不写 ca/CA（对齐 Java ofdrw 2.5.x「未声明不透明」语义，
+    /// 避免把「未设置」当成显式透明而引入半透明渲染开销）。
+    /// </summary>
+    public void SetAlpha(double alpha)
+    {
+        alpha = Math.Clamp(alpha, 0.0, 1.0);
+        if (alpha >= 0.999) return;
+        // 量化到 1/1000 去重，避免 ExtGState 对象爆炸
+        string key = "alpha:" + Math.Round(alpha, 3).ToString("0.000", System.Globalization.CultureInfo.InvariantCulture);
+        var dict = new PdfDictionary()
+            .Set("Type", "ExtGState")
+            .Set("CA", alpha)
+            .Set("ca", alpha);
+        string name = AddPageResource("ExtGState", dict, key);
+        Content.SetAlpha(name);
+    }
+
+    /// <summary>
+    /// 登记一个渐变底纹 Pattern（PatternType 2 = Shading Pattern），返回资源名。
+    /// <para>Coords 已由调用方经 <see cref="ToPdf"/> 换算为页面绝对坐标（pt），
+    /// 与「图案坐标系 = 绘制时的用户空间」一致。</para>
+    /// </summary>
+    public string RegisterShadingPattern(PdfDictionary shading, string dedupKey)
+    {
+        var pattern = new PdfDictionary()
+            .Set("Type", "Pattern")
+            .Set("PatternType", 2)
+            .Set("Shading", shading);
+        return AddPageResource("Pattern", pattern, dedupKey);
+    }
+
     public byte[] ToBytes() => Content.ToBytes();
 }

@@ -101,6 +101,12 @@ public static class OwnPdfRenderer
         canvas.Save();
         try
         {
+            // 图元透明度：ExtGState ca/CA（P0，对齐 Java ofdrw 2.5.x SetAlpha 语义）
+            if (alpha < 0.999) canvas.SetAlpha(alpha);
+            // 裁剪区域：页坐标 mm 的 Clip 各 Area 路径（P1，多 Area 同路径拼接即并集），
+            // 必须在 Boundary 平移 / CTM 之前施加（与 Skia 路径 ApplyClips 时序一致）
+            ApplyClips(canvas, obj);
+
             // OFD 对象空间（mm）：Boundary 平移 → CTM；mm→pt 由 canvas.ToPdf 统一处理
             var b = obj.Boundary;
             if (b is not null) canvas.Translate(b.TopLeftX, b.TopLeftY);
@@ -121,6 +127,28 @@ public static class OwnPdfRenderer
             }
         }
         finally { canvas.Restore(); }
+    }
+
+    /// <summary>
+    /// 原生路径裁剪：把 Clip 各 Area 的 AbbreviatedData 作为子路径依次拼进同一路径后
+    /// 一次 W n（非零环绕规则下多子路径即并集，免去 Skia 路径的显式 PathOps 求并）。
+    /// 坐标为页坐标 mm，经 canvas.ToPdf 换算（此时画布矩阵尚为页级恒等）。
+    /// </summary>
+    private static void ApplyClips(NativePdfCanvas canvas, CTGraphicUnit obj)
+    {
+        var clips = obj.GetClips();
+        if (clips is null) return;
+        foreach (var clip in clips.Clips)
+        {
+            bool emitted = false;
+            foreach (var area in clip.Areas)
+            {
+                if (string.IsNullOrWhiteSpace(area.AbbreviatedData)) continue;
+                OwnPdfPathRenderer.EmitPath(canvas, area.AbbreviatedData);
+                emitted = true;
+            }
+            if (emitted) canvas.Content.Clip();
+        }
     }
 
     // ── 文字 ───────────────────────────────────────────────────────────
@@ -144,7 +172,6 @@ public static class OwnPdfRenderer
         // 颜色
         var c = canvas.Content;
         c.Save();
-        if (effAlpha < 0.999) { /* alpha 通过 ExtGState 处理（当前简化：忽略细微 alpha） */ }
         c.SetFillColor(fillColor.r, fillColor.g, fillColor.b);
         c.BeginText().SetFont(fontRes.ResourceName, emPt);
         try

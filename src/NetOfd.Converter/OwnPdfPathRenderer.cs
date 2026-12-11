@@ -25,23 +25,34 @@ internal static class OwnPdfPathRenderer
         {
             bool fill = path.Fill;
             bool stroke = path.Stroke;
-            var fc = OwnPdfColorUtil.ToRgb((CT_Color?)(path.FillColor ?? dp?.FillColor), resMgt);
+            var fillColor = (CT_Color?)(path.FillColor ?? dp?.FillColor);
+            var fc = OwnPdfColorUtil.ToRgb(fillColor, resMgt);
             var sc = OwnPdfColorUtil.ToRgb((CT_Color?)(path.StrokeColor ?? dp?.StrokeColor ?? path.FillColor), resMgt);
             double lineWidth = path.LineWidth != 0.353 ? path.LineWidth : (dp?.RawLineWidth ?? 0.353);
+
+            // 渐变底纹（P2）：AxialShd/RadialShd → PDF Shading Pattern；
+            // 无渐变时 pattern 为 null，保持纯色 rg 填充
+            string? pattern = OwnPdfShading.TryCreatePattern(canvas, fillColor, resMgt);
 
             EmitPath(canvas, abbr!);
             if (fill && stroke)
             {
-                c.SetFillColor(fc.r, fc.g, fc.b).SetStrokeColor(sc.r, sc.g, sc.b)
-                 .SetLineWidth(lineWidth).FillAndStroke();
+                c.SetStrokeColor(sc.r, sc.g, sc.b).SetLineWidth(lineWidth);
+                if (pattern is not null) c.SetPatternFillColor(pattern);
+                else c.SetFillColor(fc.r, fc.g, fc.b);
+                c.FillAndStroke();
             }
-            else if (fill) c.SetFillColor(fc.r, fc.g, fc.b).Fill();
+            else if (fill)
+            {
+                if (pattern is not null) c.SetPatternFillColor(pattern).Fill();
+                else c.SetFillColor(fc.r, fc.g, fc.b).Fill();
+            }
             else if (stroke) c.SetStrokeColor(sc.r, sc.g, sc.b).SetLineWidth(lineWidth).Stroke();
         }
         finally { c.Restore(); }
     }
 
-    private static void EmitPath(NativePdfCanvas canvas, string data)
+    internal static void EmitPath(NativePdfCanvas canvas, string data)
     {
         var c = canvas.Content;
         var tokens = data.Split(new[] { ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
