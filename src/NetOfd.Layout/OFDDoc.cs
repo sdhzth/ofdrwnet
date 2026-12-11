@@ -58,6 +58,13 @@ public class OFDDoc : IDisposable
     /// <summary>模板页目录名自增计数器（Doc_N/Tpl_M），保证整个文档内目录名唯一</summary>
     private int _nextTplIndex;
 
+    /// <summary>
+    /// 共享模板注册表：同一 <see cref="VirtualPage"/> 实例在多页 AddTemplate 时只渲染/落盘一次
+    /// （Doc_N/Tpl_M 仅一份，各页以相同 TemplateID 引用）。此前每页重复落盘一份模板，
+    /// 导致读回后各页模板 XElement 互不相同、Converter 的 TemplateLayerCache 永远无法命中。
+    /// </summary>
+    private readonly Dictionary<VirtualPage, STID> _sharedTemplateIds = new();
+
     // ── AreaHolderBlock 写侧消费（对齐 Java AreaHolderBlockRender，2026-09-04 增量 I）──
     // 渲染到 AreaHolderBlock 元素时：向当前页图层插入空 PageBlock（仅 ID，占位）并登记
     // AreaHolderBlocks.xml（boundary/pageLoc/pageBlockID）。登记在 Flush 末尾统一落盘。
@@ -1219,36 +1226,41 @@ public class OFDDoc : IDisposable
         // 渲染本页图层内容
         RenderVPageLayers(vPage, pageObj);
 
-        // 渲染并注册模板页（Doc_N/Tpl_M/Content.xml），在本页以 <Template> 引用
+        // 渲染并注册模板页（Doc_N/Tpl_M/Content.xml），在本页以 <Template> 引用。
+        // 同一 VirtualPage 实例只落盘一次，后续页面复用同一 TemplateID（共享模板）。
         foreach (var tpl in vPage.Templates)
         {
-            var tplId = new STID(++_maxUnitId);
-            int tplIndex = _nextTplIndex++;
-
-            var tplPageObj = new PageObject();
-            tplPageObj.Area = new Core.BasicStructure.Doc.CT_PageArea
+            if (!_sharedTemplateIds.TryGetValue(tpl, out var tplId))
             {
-                PhysicalBox = new STBox(0, 0, tpl.Width, tpl.Height),
-                ApplicationBox = new STBox(0, 0, tpl.Width, tpl.Height)
-            };
-            // 模板页渲染期间 _renderPageLoc 指向模板 Content.xml（模板内 AreaHolderBlock 罕见，
-            // 但 loc 须正确；下个 RenderVPage/AddPage 会重设回各自页面 loc）
-            var savedRenderLoc = _renderPageLoc;
-            _renderPageLoc = $"/{docDir.Name}/Tpl_{tplIndex}/Content.xml";
-            RenderVPageLayers(tpl, tplPageObj);
-            _renderPageLoc = savedRenderLoc;
+                tplId = new STID(++_maxUnitId);
+                int tplIndex = _nextTplIndex++;
 
-            // 模板页内容写入 Doc_N/Tpl_M/Content.xml
-            var tplDir = docDir.ObtainContainer($"Tpl_{tplIndex}");
-            tplDir.PutFile("Content.xml", tplPageObj.Element);
+                var tplPageObj = new PageObject();
+                tplPageObj.Area = new Core.BasicStructure.Doc.CT_PageArea
+                {
+                    PhysicalBox = new STBox(0, 0, tpl.Width, tpl.Height),
+                    ApplicationBox = new STBox(0, 0, tpl.Width, tpl.Height)
+                };
+                // 模板页渲染期间 _renderPageLoc 指向模板 Content.xml（模板内 AreaHolderBlock 罕见，
+                // 但 loc 须正确；下个 RenderVPage/AddPage 会重设回各自页面 loc）
+                var savedRenderLoc = _renderPageLoc;
+                _renderPageLoc = $"/{docDir.Name}/Tpl_{tplIndex}/Content.xml";
+                RenderVPageLayers(tpl, tplPageObj);
+                _renderPageLoc = savedRenderLoc;
 
-            // 注册模板页到公共数据（CommonData），供各页面通过 Template 引用
-            _commonData!.AddTemplatePage(new CTTemplatePage
-            {
-                ID = tplId,
-                ZOrder = LayerType.Background,
-                BaseLoc = new STLoc($"Tpl_{tplIndex}/Content.xml")
-            });
+                // 模板页内容写入 Doc_N/Tpl_M/Content.xml
+                var tplDir = docDir.ObtainContainer($"Tpl_{tplIndex}");
+                tplDir.PutFile("Content.xml", tplPageObj.Element);
+
+                // 注册模板页到公共数据（CommonData），供各页面通过 Template 引用
+                _commonData!.AddTemplatePage(new CTTemplatePage
+                {
+                    ID = tplId,
+                    ZOrder = LayerType.Background,
+                    BaseLoc = new STLoc($"Tpl_{tplIndex}/Content.xml")
+                });
+                _sharedTemplateIds[tpl] = tplId;
+            }
 
             // 本页添加模板引用（默认绘制在正文之下）
             pageObj.AddTemplate(new CTTemplate

@@ -105,13 +105,23 @@ public sealed class TemplateLayerCache : IDisposable
     /// <returns><c>false</c> 表示这是首次访问（调用方应直接绘制）；<c>true</c> 表示已被共享。</returns>
     internal bool MarkSeen(in Key key) => !_seen.Add(key);
 
+    /// <summary>已录制为 <see cref="SKPicture"/> 的共享模板画面数（诊断/测试用）。</summary>
+    internal int RecordedCount { get; private set; }
+
+    /// <summary>录制画面回放总次数（复用生效的直接证据，诊断/测试用）。</summary>
+    internal int ReplayCount { get; private set; }
+
     internal bool TryGetPicture(in Key key, out SKPicture picture)
-        => _pictures.TryGetValue(key, out picture!);
+    {
+        if (_pictures.TryGetValue(key, out picture!)) { ReplayCount++; return true; }
+        return false;
+    }
 
     internal void PutPicture(in Key key, SKPicture picture)
     {
         if (_disposed) { picture.Dispose(); return; }
         if (_pictures.TryGetValue(key, out var old)) old.Dispose();
+        else RecordedCount++;
         _pictures[key] = picture;
     }
 
