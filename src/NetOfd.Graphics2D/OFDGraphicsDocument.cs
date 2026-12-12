@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Security.Cryptography;
 using NetOfd.Core;
 using NetOfd.Core.BasicStructure.Doc;
 using NetOfd.Core.BasicStructure.OFD;
@@ -109,8 +110,14 @@ public class OFDGraphicsDocument : IDisposable
     /// <summary>注册字体</summary>
     internal STRefID RegisterFont(string fontName) => ResMgr.RegisterFont(fontName);
 
-    /// <summary>添加图片资源</summary>
+    /// <summary>添加图片资源（按内容去重，对齐 Java 2.5.x 摘要去重策略）</summary>
     public OFDMedia AddImage(string filePath) => ResMgr.AddImage(filePath);
+
+    /// <summary>
+    /// 添加图片字节资源（PDF 图片直通/PNG 编码结果均走此入口）。
+    /// <paramref name="formatHint"/> 为编码格式（PNG/JPEG）；资源按内容摘要命名并去重。
+    /// </summary>
+    public OFDMedia AddImage(byte[] bytes, string formatHint = "PNG") => ResMgr.AddImage(bytes, formatHint);
 
     /// <summary>添加绘制参数</summary>
     public STRefID AddDrawParam(CT_DrawParam dp) => ResMgr.AddDrawParam(dp);
@@ -196,29 +203,44 @@ internal class ResManagerG2D
 
     public OFDMedia AddImage(string filePath)
     {
-        var fileName = Path.GetFileName(filePath);
-        if (_mediaCache.TryGetValue(fileName, out var existingId))
-            return new OFDMedia { Id = existingId, FileName = fileName };
-
         if (!File.Exists(filePath))
             throw new FileNotFoundException("图片文件不存在", filePath);
+        var ext = Path.GetExtension(filePath).TrimStart('.');
+        if (string.IsNullOrWhiteSpace(ext)) ext = "PNG";
+        return AddImage(File.ReadAllBytes(filePath), ext);
+    }
 
-        var imgBytes = File.ReadAllBytes(filePath);
+    /// <summary>
+    /// 按内容摘要写入图片资源：同一摘要只写一份文件、只注册一次 CT_MultiMedia，
+    /// 多页复用同一个 ResourceID（对齐 Java OFDGraphicsDocument 的 SM3 去重语义）。
+    /// </summary>
+    public OFDMedia AddImage(byte[] imgBytes, string formatHint)
+    {
+        if (imgBytes is null || imgBytes.Length == 0)
+            throw new ArgumentException("图片字节为空", nameof(imgBytes));
+
+        var format = string.IsNullOrWhiteSpace(formatHint) ? "PNG" : formatHint.TrimStart('.').ToUpperInvariant();
+        // SHA256 摘要作为资源名：内容相同 → 同名 → 天然复用（Java 用 SM3，语义等价）。
+        var digest = Convert.ToHexString(SHA256.HashData(imgBytes)).ToLowerInvariant();
+        if (_mediaCache.TryGetValue(digest, out var existingId))
+            return new OFDMedia { Id = existingId, FileName = digest + "." + format.ToLowerInvariant(), Format = format };
+
+        var fileName = digest + "." + format.ToLowerInvariant();
         var resDir = _doc.DocDir.ObtainRes();
         resDir.AddResource(fileName, imgBytes);
 
         var resId = _doc.NewId();
-        _mediaCache[fileName] = resId;
+        _mediaCache[digest] = resId;
 
-        // 读取图片尺寸（不依赖 System.Drawing）
-        var (w, h) = ReadPngSize(imgBytes);
+        // 读取图片尺寸（PNG/JPEG 纯托管解析，不依赖 System.Drawing）
+        var (w, h) = ReadImageSize(imgBytes, format);
 
         // 注册到资源 XML
         var mm = new CT_MultiMedia
         {
             ID = new STID(resId),
             Type = "Image",
-            Format = Path.GetExtension(filePath).TrimStart('.').ToUpperInvariant(),
+            Format = format,
             MediaFile = new STLoc(fileName)
         };
         var docRes = _doc.DocDir.ObtainDocumentRes();
@@ -255,6 +277,15 @@ internal class ResManagerG2D
         return refId;
     }
 
+    /// <summary>读取图片宽高：PNG 直接读 IHDR，JPEG 扫描 SOF 标记（纯托管）。</summary>
+    private static (int w, int h) ReadImageSize(byte[] data, string format)
+    {
+        if (format.Equals("JPEG", StringComparison.OrdinalIgnoreCase) ||
+            format.Equals("JPG", StringComparison.OrdinalIgnoreCase))
+            return ReadJpegSize(data);
+        return ReadPngSize(data);
+    }
+
     /// <summary>读取 PNG 图片宽高（大端 offset=16/20）</summary>
     private static (int w, int h) ReadPngSize(byte[] data)
     {
@@ -264,5 +295,36 @@ internal class ResManagerG2D
         int w = (data[16] << 24) | (data[17] << 16) | (data[18] << 8) | data[19];
         int h = (data[20] << 24) | (data[21] << 16) | (data[22] << 8) | data[23];
         return (w, h);
+    }
+
+    /// <summary>
+    /// 读取 JPEG 宽高：扫描 SOF0/SOF1/SOF2/SOF3/SOF5-7/SOF9-11/SOF13-15 段。
+    /// 段结构：FF Cn len(2) precision(1) height(2) width(2) components(1)…
+    /// </summary>
+    private static (int w, int h) ReadJpegSize(byte[] data)
+    {
+        if (data.Length < 4 || data[0] != 0xFF || data[1] != 0xD8) return (0, 0);
+        int i = 2;
+        while (i + 4 < data.Length)
+        {
+            if (data[i] != 0xFF) { i++; continue; }
+            while (i < data.Length && data[i] == 0xFF) i++;
+            if (i >= data.Length) break;
+            byte marker = data[i++];
+            if (marker is 0xD8 or 0xD9 or 0x01 || marker is >= 0xD0 and <= 0xD7) continue;
+            if (i + 2 > data.Length) break;
+            int len = (data[i] << 8) | data[i + 1];
+            if (len < 2 || i + len > data.Length) break;
+            bool sof = marker is 0xC0 or 0xC1 or 0xC2 or 0xC3 or 0xC5 or 0xC6 or 0xC7
+                                 or 0xC9 or 0xCA or 0xCB or 0xCD or 0xCE or 0xCF;
+            if (sof && len >= 7)
+            {
+                int h = (data[i + 3] << 8) | data[i + 4];
+                int w = (data[i + 5] << 8) | data[i + 6];
+                return (w, h);
+            }
+            i += len;
+        }
+        return (0, 0);
     }
 }

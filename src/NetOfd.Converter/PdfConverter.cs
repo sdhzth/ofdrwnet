@@ -119,40 +119,105 @@ public class PdfConverter : IDisposable
         DrawImages(g, page, heightPt);
     }
 
-    /// <summary>重绘嵌入图片（尽力而为：解码失败/格式不支持时跳过该项，不影响整体转换）。</summary>
+    /// <summary>
+    /// 重绘嵌入图片（尽力而为：解码失败/格式不支持时跳过该项，不影响整体转换）。
+    /// <para>
+    /// 对齐 Java ofdrw 2.5.4：单级 DCTDecode 且无透明语义的图片直接写入原始 JPEG 字节，
+    /// 避免解码重编码 PNG 造成的体积暴增；其余图片回落 PNG。资源按内容摘要去重。
+    /// </para>
+    /// </summary>
     private void DrawImages(OFDGraphics2D g, Page page, double heightPt)
     {
         try
         {
             foreach (var image in page.GetImages())
             {
-                byte[]? png = null;
-                try { image.TryGetPng(out png); } catch { }
-                if (png is null || png.Length == 0) continue;
+                byte[]? bytes = null;
+                string format = "PNG";
 
-                // 使用唯一文件名写入临时文件（AddImage 按文件名缓存，重名会复用错误图片）。
-                var tmp = Path.Combine(Path.GetTempPath(), "ofdpdfimg_" + Guid.NewGuid().ToString("N") + ".png");
-                try
+                // 优先尝试 JPEG 原始字节直通
+                if (TryGetRawJpeg(image, out var jpeg))
                 {
-                    File.WriteAllBytes(tmp, png);
-                    var media = _doc.AddImage(tmp);
-                    var b = image.Bounds;
-                    g.DrawImage(media,
-                        ToMmX(b.Left),
-                        ToMmY(b.Top, heightPt),
-                        PtsToMm(b.Width),
-                        PtsToMm(b.Height));
+                    bytes = jpeg;
+                    format = "JPEG";
                 }
-                finally
+                else
                 {
-                    try { File.Delete(tmp); } catch { }
+                    try { image.TryGetPng(out bytes); } catch { }
+                    if (bytes is null || bytes.Length == 0) continue;
                 }
+
+                var media = _doc.AddImage(bytes!, format);
+                var b = image.Bounds;
+                g.DrawImage(media,
+                    ToMmX(b.Left),
+                    ToMmY(b.Top, heightPt),
+                    PtsToMm(b.Width),
+                    PtsToMm(b.Height));
             }
         }
         catch
         {
             // 图片解码失败时跳过，保证整体转换不中断（尽力而为）。
         }
+    }
+
+    /// <summary>
+    /// 判定 PDF 图片是否满足 JPEG 原始字节直通条件（对齐 Java OfdPageDrawer.classifyImagePlan）：
+    /// 单级 DCTDecode、无 SMask/Mask/ImageMask、无 Decode 反相、8 位 DeviceRGB/DeviceGray。
+    /// </summary>
+    private static bool TryGetRawJpeg(IPdfImage image, out byte[]? jpeg)
+    {
+        jpeg = null;
+        if (image.IsImageMask || image.BitsPerComponent != 8) return false;
+        if (image.Decode is { Count: > 0 }) return false;   // Decode 反相需解码后重编码
+
+        try
+        {
+            var dict = image.ImageDictionary;
+            // SMask / Mask 表示透明语义 → 必须 PNG 保留 alpha
+            if (GetDictValue(dict, "SMask", "Mask") is not null) return false;
+            // 仅允许单级 DCTDecode 滤镜
+            var filter = GetDictValue(dict, "Filter");
+            if (filter is null || !filter.Contains("DCTDecode", StringComparison.OrdinalIgnoreCase)) return false;
+            string[] filters = ["DCTDecode", "FlateDecode", "LZWDecode", "ASCII85Decode",
+                                "ASCIIHexDecode", "RunLengthDecode", "CCITTFaxDecode",
+                                "JBIG2Decode", "JPXDecode", "Crypt"];
+            if (filters.Count(f => filter.Contains(f, StringComparison.OrdinalIgnoreCase)) != 1) return false;
+            // 仅允许 DeviceRGB/DeviceGray（含 PDF 缩写 RGB/G）
+            var cs = GetDictValue(dict, "ColorSpace");
+            if (cs is null) return false;
+            bool rgb = cs.Contains("DeviceRGB", StringComparison.OrdinalIgnoreCase) ||
+                       cs.Trim() == "/RGB";
+            bool gray = cs.Contains("DeviceGray", StringComparison.OrdinalIgnoreCase) ||
+                        cs.Trim() == "/G";
+            if (!rgb && !gray) return false;
+
+            jpeg = image.RawBytes?.ToArray();
+            return jpeg is { Length: > 4 } && jpeg[0] == 0xFF && jpeg[1] == 0xD8;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>从 ImageDictionary 读取键值（转成字符串判断，兼容 PdfPig 内部 token 类型）。</summary>
+    private static string? GetDictValue(object? dict, params string[] names)
+    {
+        if (dict is null) return null;
+        // PdfPig 的 ImageDictionary 是 DictionaryToken（本身不可枚举），
+        // 其 Data 属性才是 IReadOnlyDictionary<NameToken, PdfToken>。
+        var entries = dict.GetType().GetProperty("Data")?.GetValue(dict) as System.Collections.IEnumerable;
+        if (entries is null) return null;
+        foreach (var entry in entries)
+        {
+            var type = entry.GetType();
+            var key = type.GetProperty("Key")?.GetValue(entry)?.ToString()?.TrimStart('/');
+            if (key is null || !names.Contains(key, StringComparer.OrdinalIgnoreCase)) continue;
+            return type.GetProperty("Value")?.GetValue(entry)?.ToString() ?? "";
+        }
+        return null;
     }
 
     /// <summary>重绘文字（每个 Letter 独立绘制，保留布局与颜色）。</summary>
