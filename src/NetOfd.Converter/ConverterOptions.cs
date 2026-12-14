@@ -92,4 +92,14 @@ public class ConverterOptions
     /// </summary>
     public System.IO.Compression.CompressionLevel PdfFlateCompression { get; set; }
         = System.IO.Compression.CompressionLevel.Optimal;
+
+    /// <summary>
+    /// 原生 PDF 导出时是否并行预编码图像（decode + 照片判定 + JPEG 编码）。默认 <c>true</c>。
+    /// <para>
+    /// 图像编码为纯 CPU、无共享状态，多核并行可显著缩短含大量照片的文档转换耗时
+    /// （308 页地理 OFD：串行图像 6.6s，12 核并行后接近 1s）。仅在图像资源 ≥ 2 张时启用，
+    /// 单图/无图文档无开销。设为 false 可回退到逐图串行处理。
+    /// </para>
+    /// </summary>
+    public bool PdfParallelImagePreencode { get; set; } = true;
 }

@@ -132,17 +132,36 @@ public static class OwnPdfFontRegistry
         return null;
     }
 
+    /// <summary>
+    /// 回退西文字体首次定位到的文件名（null=尚未定位，""=无可用字体）。
+    /// 避免每个 Latin-1 符号都逐目录扫盘 + Parse 9.7MB 字体。
+    /// </summary>
+    private static string? s_arialFile;
+
     /// <summary>取得用于 Latin-1 符号回退的西文字体资源（Arial 及跨平台等价字体）。</summary>
     public static PdfFontResource? GetArial(PdfFontManager fonts)
     {
-        // 回退链：Arial → Liberation Sans / DejaVu Sans（Linux 常见）→ simhei.ttf（含 Latin-1 字形）
-        foreach (string file in new[] { "arial.ttf", "LiberationSans-Regular.ttf", "DejaVuSans.ttf", "simhei.ttf" })
+        string? file = s_arialFile;
+        if (file is null)
         {
-            byte[]? bytes = TryReadFontFile(file);
-            if (bytes is null) continue;
-            try { return fonts.Register("sys:" + file, TrueTypeReader.Parse(bytes)); }
-            catch { continue; }
+            // 回退链：Arial → Liberation Sans / DejaVu Sans（Linux 常见）→ simhei.ttf（含 Latin-1 字形）
+            foreach (string candidate in new[] { "arial.ttf", "LiberationSans-Regular.ttf", "DejaVuSans.ttf", "simhei.ttf" })
+            {
+                byte[]? bytes = TryReadFontFile(candidate);
+                if (bytes is null) continue;
+                file = candidate;
+                GetReader("sys:" + file, bytes); // 预热解析缓存
+                s_arialFile = file;
+                break;
+            }
+            if (file is null) { s_arialFile = ""; return null; }
         }
-        return null;
+        if (file.Length == 0) return null;
+        try
+        {
+            var reader = s_readers.GetOrAdd("sys:" + file, _ => TrueTypeReader.Parse(TryReadFontFile(file)!));
+            return fonts.Register("sys:" + file, reader);
+        }
+        catch { return null; }
     }
 }

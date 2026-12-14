@@ -102,6 +102,12 @@ public sealed class NativePdfCanvas
     /// <summary>文档级图像 XObject 缓存：相同字节的图像跨页复用同一个 PDF 对象。</summary>
     public Dictionary<string, (PdfReference Reference, string Name)> ImageCache { get; }
 
+    /// <summary>
+    /// 导出前并行预编码的图像缓存（原图字节 SHA256 → JPEG）。命中可跳过串行 decode+encode。
+    /// 为 null 时走传统逐图处理路径。
+    /// </summary>
+    internal Dictionary<string, PreEncodedImage>? PreEncodedImages { get; set; }
+
     // ── 页面级资源登记（ExtGState / Pattern）────────────────────────
 
     private readonly Dictionary<string, string> _pageResCache = new();

@@ -55,6 +55,15 @@ public sealed class NativePdfExporter : IDisposable
         var fonts = new PdfFontManager(_doc);
         var imageCache = new Dictionary<string, (PdfReference Reference, string Name)>(StringComparer.Ordinal);
 
+        // 并行预编码全部图像：decode + 照片判定 + JPEG 编码是纯 CPU、无共享状态，
+        // 12 核并行可把串行 ~6.6s 压到接近 1s（308 页地理 OFD 实测）。
+        Dictionary<string, PreEncodedImage>? preEncoded = null;
+        if (Options.PdfParallelImagePreencode)
+        {
+            var concurrent = OwnPdfImageRenderer.BuildParallelCache(resMgt);
+            if (concurrent.Count > 0) preEncoded = new Dictionary<string, PreEncodedImage>(concurrent, StringComparer.Ordinal);
+        }
+
         foreach (int i in target)
         {
             var page = _reader.GetPage(i)
@@ -64,7 +73,10 @@ public sealed class NativePdfExporter : IDisposable
             double wpt = wmm * ppm, hpt = hmm * ppm;
 
             var pdfPage = _doc.AddPage(wpt, hpt);
-            var canvas = new NativePdfCanvas(_doc, pdfPage, fonts, hpt, ppm, imageCache);
+            var canvas = new NativePdfCanvas(_doc, pdfPage, fonts, hpt, ppm, imageCache)
+            {
+                PreEncodedImages = preEncoded
+            };
 
             var templates = page.GetTemplates()
                 .Where(t => t.TemplateID is not null)
