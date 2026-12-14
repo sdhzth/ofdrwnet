@@ -44,6 +44,7 @@ public sealed class NativePdfExporter : IDisposable
             ? Enumerable.Range(0, pageCount).ToArray()
             : indexes.Where(i => i >= 0 && i < pageCount).Distinct().ToArray();
 
+        _doc.FlateCompression = Options.PdfFlateCompression;
         var annots = _reader.GetAnnotationEntities();
         var resMgt = _reader.GetResourceManager();
         var fonts = new PdfFontManager(_doc);

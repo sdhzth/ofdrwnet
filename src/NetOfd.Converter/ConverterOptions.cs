@@ -81,4 +81,15 @@ public class ConverterOptions
     /// </para>
     /// </summary>
     public bool ReuseTemplatePicture { get; set; } = true;
+
+    /// <summary>
+    /// PDF 内容流的 Flate 压缩级别，默认 <see cref="System.IO.Compression.CompressionLevel.Optimal"/>。
+    /// <para>
+    /// 实测（.NET ZLibStream，2026-12）：Fastest 比 Optimal 体积大 10~38%（文字/路径密集流
+    /// 差距最大），耗时省 0~30%。与 Java PDFBox 默认压缩级别（Deflater 级别 6）对齐选 Optimal；
+    /// 追求极限速度可设回 Fastest。
+    /// </para>
+    /// </summary>
+    public System.IO.Compression.CompressionLevel PdfFlateCompression { get; set; }
+        = System.IO.Compression.CompressionLevel.Optimal;
 }

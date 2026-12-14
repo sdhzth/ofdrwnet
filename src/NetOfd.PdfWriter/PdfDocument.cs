@@ -30,6 +30,9 @@ public sealed class PdfDocument
 
     public IReadOnlyList<PdfPage> Pages => _pages;
 
+    /// <summary>FlateDecode 流的压缩级别。Fastest 压得松（体积 +10~38%），Optimal 对齐 PDFBox 默认。</summary>
+    public CompressionLevel FlateCompression { get; set; } = CompressionLevel.Optimal;
+
     /// <summary>加入一个对象，返回其间接引用。</summary>
     public PdfReference Add(PdfObject obj)
     {
@@ -123,7 +126,7 @@ public sealed class PdfDocument
         if (!stream.Dictionary.TryGet("Filter", out var filter) || filter is not PdfName name) return raw;
         if (name.Value != "FlateDecode") return raw;
         using var ms = new MemoryStream();
-        using (var z = new ZLibStream(ms, CompressionLevel.Fastest, leaveOpen: true))
+        using (var z = new ZLibStream(ms, FlateCompression, leaveOpen: true))
             z.Write(raw, 0, raw.Length);
         return ms.ToArray();
     }
