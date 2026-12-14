@@ -28,7 +28,23 @@ public sealed class PdfDocument
     /// <summary>页面树根对象。</summary>
     private PdfReference? _pagesRef;
 
+    /// <summary>文档信息对象（trailer /Info）。</summary>
+    private PdfReference? _infoRef;
+
+    /// <summary>书签树根（Catalog /Outlines）。</summary>
+    private PdfReference? _outlineRootRef;
+
+    /// <summary>嵌入文件名树条目（Catalog /Names /EmbeddedFiles /Names）。</summary>
+    private readonly PdfArray _embeddedNames = new();
+
     public IReadOnlyList<PdfPage> Pages => _pages;
+
+    /// <summary>取已导出页的间接引用，供书签 /Dest、链接目标等结构对象使用。</summary>
+    public PdfReference PageReference(int index)
+    {
+        if (index < 0 || index >= _pages.Count) throw new ArgumentOutOfRangeException(nameof(index));
+        return _pages[index].Reference;
+    }
 
     /// <summary>FlateDecode 流的压缩级别。Fastest 压得松（体积 +10~38%），Optimal 对齐 PDFBox 默认。</summary>
     public CompressionLevel FlateCompression { get; set; } = CompressionLevel.Optimal;
@@ -59,6 +75,103 @@ public sealed class PdfDocument
         var page = new PdfPage(this, widthPt, heightPt);
         _pages.Add(page);
         return page;
+    }
+
+    /// <summary>
+    /// 写入文档信息字典（trailer /Info）。键为 PDF 标准名（Title/Author/Subject/Keywords/Creator/
+    /// Producer/CreationDate/ModDate），值由调用方构造；中文文本用 <see cref="PdfString.FromText"/>。
+    /// </summary>
+    public void SetInfo(PdfDictionary info)
+    {
+        if (_infoRef is null) _infoRef = Add(info);
+        else Replace(_infoRef, info);
+    }
+
+    /// <summary>
+    /// 写入书签树（Catalog /Outlines）。无书签时调用无副作用，Catalog 不产生空 /Outlines。
+    /// </summary>
+    public void SetOutlines(IReadOnlyList<PdfOutlineItem> roots)
+    {
+        if (roots is null || roots.Count == 0) return;
+        var rootRef = _outlineRootRef ??= Add(new PdfDictionary().Set("Type", "Outlines"));
+
+        // 先为每个节点分配对象号并记录字典，再统一串联 First/Last/Prev/Next，
+        // 避免 XObject / 字典顺序影响兄弟链的正确性。
+        var dicts = new Dictionary<int, PdfDictionary>();
+        var groups = new Dictionary<int, List<PdfReference>>();
+
+        int AddNode(PdfOutlineItem item, int parentNumber)
+        {
+            var reference = Add(new PdfDictionary());
+            var dict = new PdfDictionary()
+                .Set("Title", PdfString.FromText(item.Title))
+                .Set("Parent", new PdfReference(parentNumber));
+            if (item.Destination is not null) dict.Set("Dest", item.Destination);
+            dicts[reference.ObjectNumber] = dict;
+
+            if (!groups.TryGetValue(parentNumber, out var group))
+                groups[parentNumber] = group = new List<PdfReference>();
+            group.Add(reference);
+
+            int descendants = 0;
+            foreach (var child in item.Children)
+                descendants += AddNode(child, reference.ObjectNumber);
+            if (descendants > 0)
+                dict.Set("Count", item.Expanded ? descendants : -descendants);
+            return 1 + descendants;
+        }
+
+        int total = 0;
+        foreach (var root in roots) total += AddNode(root, rootRef.ObjectNumber);
+
+        foreach (var (parentNumber, group) in groups)
+        {
+            if (parentNumber == rootRef.ObjectNumber)
+            {
+                Replace(rootRef, new PdfDictionary()
+                    .Set("Type", "Outlines")
+                    .Set("First", group[0])
+                    .Set("Last", group[^1])
+                    .Set("Count", total));
+            }
+            else if (dicts.TryGetValue(parentNumber, out var parentDict))
+            {
+                parentDict.Set("First", group[0]).Set("Last", group[^1]);
+            }
+
+            for (int i = 0; i < group.Count; i++)
+            {
+                var dict = dicts[group[i].ObjectNumber];
+                if (i > 0) dict.Set("Prev", group[i - 1]);
+                if (i < group.Count - 1) dict.Set("Next", group[i + 1]);
+            }
+        }
+
+        foreach (var (number, dict) in dicts)
+            Replace(new PdfReference(number), dict);
+    }
+
+    /// <summary>
+    /// 嵌入附件（Catalog /Names /EmbeddedFiles）。附件字节以原始流写入（不经 Flate 压缩），
+    /// 与 PDFBox PDEmbeddedFile 的默认行为一致。
+    /// </summary>
+    public void AddEmbeddedFile(string name, byte[] data, string? mimeType = null)
+    {
+        var stream = new PdfStream(data ?? Array.Empty<byte>());
+        stream.Dictionary.Set("Type", "EmbeddedFile")
+            .Set("Params", new PdfDictionary().Set("Size", data?.Length ?? 0));
+        if (!string.IsNullOrWhiteSpace(mimeType))
+            stream.Dictionary.Set("Subtype", new PdfName(mimeType!));
+        var streamRef = Add(stream);
+
+        var spec = new PdfDictionary()
+            .Set("Type", "Filespec")
+            .Set("F", new PdfString(name ?? string.Empty))
+            .Set("UF", PdfString.FromText(name ?? string.Empty))
+            .Set("EF", new PdfDictionary().Set("F", streamRef).Set("UF", streamRef));
+        var specRef = Add(spec);
+
+        _embeddedNames.Add(new PdfString(name ?? string.Empty)).Add(specRef);
     }
 
     /// <summary>序列化整个文档。</summary>
@@ -113,6 +226,7 @@ public sealed class PdfDocument
         var trailer = new PdfDictionary()
             .Set("Size", _objects.Count + 1)
             .Set("Root", _catalogRef!);
+        if (_infoRef is not null) trailer.Set("Info", _infoRef);
         trailer.WriteTo(xref);
         xref.Append($"\nstartxref\n{xrefOffset}\n%%EOF\n");
         WriteText(xref.ToString());
@@ -148,6 +262,11 @@ public sealed class PdfDocument
         var catalog = new PdfDictionary()
             .Set("Type", "Catalog")
             .Set("Pages", _pagesRef);
+        if (_outlineRootRef is not null)
+            catalog.Set("Outlines", _outlineRootRef).Set("PageMode", new PdfName("UseOutlines"));
+        if (_embeddedNames.Count > 0)
+            catalog.Set("Names", new PdfDictionary().Set("EmbeddedFiles",
+                new PdfDictionary().Set("Names", _embeddedNames)));
         _catalogRef = Add(catalog);
     }
 }

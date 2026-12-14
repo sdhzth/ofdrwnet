@@ -102,4 +102,14 @@ public class ConverterOptions
     /// </para>
     /// </summary>
     public bool PdfParallelImagePreencode { get; set; } = true;
+
+    /// <summary>
+    /// 原生 PDF 导出时是否写入文档级结构信息（Info 元数据 / 书签大纲 / 嵌入附件）。默认 <c>true</c>。
+    /// <para>
+    /// 对齐 Java ofdrw 2.5.4 <c>PdfStructureWriter.writeAll()</c>：OFD DocInfo → PDF /Info，
+    /// Outlines → /Outlines（含 Goto 目标），Attachments → /Names /EmbeddedFiles。
+    /// 无相应 OFD 数据时仍写入 /Producer（与 Java 一致），不产生空的书签树/名树。
+    /// </para>
+    /// </summary>
+    public bool PdfDocumentStructure { get; set; } = true;
 }

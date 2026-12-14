@@ -88,6 +88,25 @@ public sealed class PdfString : PdfObject
         }
         return new PdfString(ms.ToArray());
     }
+
+    /// <summary>
+    /// 以 PDF 规范的 UTF-16BE（BOM FE FF）文本串构造。
+    /// <para>Info 字典标题/作者、书签标题、附件 Unicode 名等含中文的字段必须用此形式，
+    /// 直接用 <see cref="PdfString(string)"/> 会把中文按 UTF-8 字节写出，PDF 阅读器解码成乱码。</para>
+    /// </summary>
+    public static PdfString FromText(string text)
+    {
+        text ??= string.Empty;
+        var bytes = new byte[2 + text.Length * 2];
+        bytes[0] = 0xFE; bytes[1] = 0xFF;
+        for (int i = 0; i < text.Length; i++)
+        {
+            ushort c = text[i];
+            bytes[2 + i * 2] = (byte)(c >> 8);
+            bytes[2 + i * 2 + 1] = (byte)c;
+        }
+        return new PdfString(bytes);
+    }
     internal override void WriteTo(StringBuilder sb)
     {
         sb.Append('(');
@@ -128,6 +147,7 @@ public sealed class PdfArray : PdfObject
 {
     private readonly List<PdfObject> _items = new();
     public PdfArray(params PdfObject[] items) => _items.AddRange(items);
+    public int Count => _items.Count;
     public PdfArray Add(PdfObject item) { _items.Add(item); return this; }
     public PdfArray Add(int value) => Add(new PdfNumber(value));
     public PdfArray Add(double value) => Add(new PdfNumber(value));

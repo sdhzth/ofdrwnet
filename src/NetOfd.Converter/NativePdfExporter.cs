@@ -100,6 +100,11 @@ public sealed class NativePdfExporter : IDisposable
             foreach (var p in _doc.Pages) fonts.RegisterToPage(p);
         }
 
+        // 文档级结构（对齐 Java 2.5.4 PdfStructureWriter.writeAll）：
+        // Info 元数据 / 书签大纲 / 嵌入附件。必须在所有页就绪、Save 生成 Catalog 之前写入。
+        if (Options.PdfDocumentStructure)
+            NativePdfStructureWriter.Write(_doc, _reader, target);
+
         byte[] pdf = _doc.Save();
         output.Write(pdf, 0, pdf.Length);
     }
