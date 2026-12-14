@@ -21,7 +21,12 @@ public sealed class NativePdfExporter : IDisposable
     private bool _exported;
 
     /// <summary>渲染配置（导出前可调整）。</summary>
-    public ConverterOptions Options { get; } = new() { PPM = 72.0 / 25.4 };
+    /// <remarks>
+    /// 原生 PDF 导出器默认 <see cref="ConverterOptions.PdfTextAsPath"/> = false（真文字 + ToUnicode，可提取/可搜索），
+    /// 与 Skia 后端默认 true（字形轮廓）不同：原生路径用 CID+Tj+子集字体，
+    /// 文字可提取且体积/速度均优于轮廓化。设为 true 时文字展开为矢量路径（不可提取）。
+    /// </remarks>
+    public ConverterOptions Options { get; } = new() { PPM = 72.0 / 25.4, PdfTextAsPath = false };
 
     public NativePdfExporter(string ofdPath) : this(new OFDReader(ofdPath), true) { }
     public NativePdfExporter(Stream ofdInput) : this(new OFDReader(ofdInput), true) { }
@@ -75,9 +80,13 @@ public sealed class NativePdfExporter : IDisposable
             pdfPage.AddContent(canvas.ToBytes());
         }
 
-        // 字体对象必须在所有页面文字收集完后生成（子集化需要全集字形）
-        fonts.FinalizeAll();
-        foreach (var p in _doc.Pages) fonts.RegisterToPage(p);
+        // 字体对象必须在所有页面文字收集完后生成（子集化需要全集字形）。
+        // text-as-path 模式文字已展开为矢量轮廓，不嵌入字体（体积/结构更干净）。
+        if (!Options.PdfTextAsPath)
+        {
+            fonts.FinalizeAll();
+            foreach (var p in _doc.Pages) fonts.RegisterToPage(p);
+        }
 
         byte[] pdf = _doc.Save();
         output.Write(pdf, 0, pdf.Length);

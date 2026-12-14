@@ -86,6 +86,47 @@ public class ResourceManage
     /// </summary>
     private List<ResFile> ResFiles => _resFiles ??= EnumerateResFiles();
 
+    /// <summary>
+    /// 只枚举公共/文档资源（不含页面资源）。字体/多媒体/颜色空间绝大多数定义在此；
+    /// 逐页 PageRes 需解析全部页 Content.xml（308 页 OFD 实测 4.5s），
+    /// 仅当上述资源池找不到目标 ID 时才按需回退到全量枚举。
+    /// </summary>
+    private List<ResFile> CommonResFiles => _commonResFiles ??= EnumerateCommonResFiles();
+    private List<ResFile>? _commonResFiles;
+
+    private List<ResFile> EnumerateCommonResFiles()
+    {
+        var result = new List<ResFile>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var commonData = _document.CommonData;
+        if (commonData is not null)
+        {
+            foreach (var loc in commonData.PublicResList)
+                AddResFile(result, seen, DocPkgPath, loc.Value);
+            foreach (var loc in commonData.DocumentResList)
+                AddResFile(result, seen, DocPkgPath, loc.Value);
+        }
+        return result;
+    }
+
+    /// <summary>字节级查找 ASCII 标记（大小写不敏感），用于 XML 便宜预筛。</summary>
+    private static bool ContainsAscii(byte[] data, string token)
+    {
+        if (data.Length < token.Length) return false;
+        byte first = (byte)char.ToLowerInvariant(token[0]);
+        int j = 0;
+        foreach (byte b in data)
+        {
+            byte lower = b >= 'A' && b <= 'Z' ? (byte)(b + 32) : b;
+            if (lower == (byte)char.ToLowerInvariant(token[j]))
+            {
+                if (++j == token.Length) return true;
+            }
+            else j = lower == first ? 1 : 0;
+        }
+        return false;
+    }
+
     private List<ResFile> EnumerateResFiles()
     {
         var result = new List<ResFile>();
@@ -113,18 +154,25 @@ public class ResourceManage
                 var (container, fileName) = ResolveInPackage(contentPath);
                 if (container is null) continue;
 
+                // 先按原始字节快速筛选：绝大多数页没有 PageRes，
+                // 避免 308 次 XElement.Load（实测 4.1s，占全量字体表构建的绝大部分）。
+                byte[]? raw = container.GetRaw(fileName);
+                if (raw is null || raw.Length == 0) continue;
+                if (!ContainsAscii(raw, "PageRes")) continue;
+
                 XElement? contentEl;
                 try { contentEl = container.GetFile(fileName); }
                 catch { continue; }
                 if (contentEl is null) continue;
 
-                PageObject pageObj;
-                try { pageObj = new PageObject(contentEl); }
-                catch { continue; }
+                XNamespace ofdNs = contentEl.Name.Namespace;
+                var pageResLocs = contentEl.Elements(ofdNs + "PageRes")
+                    .Select(e => e.Value).Where(v => !string.IsNullOrWhiteSpace(v)).ToList();
+                if (pageResLocs.Count == 0) continue;
 
                 string pageDir = DirOfPath(contentPath);
-                foreach (var resLoc in pageObj.PageResList)
-                    AddResFile(result, seen, pageDir, resLoc.Value);
+                foreach (var loc in pageResLocs)
+                    AddResFile(result, seen, pageDir, loc);
             }
         }
 
@@ -180,45 +228,89 @@ public class ResourceManage
 
     // ── 字体资源 ─────────────────────────────────────────────
 
-    /// <summary>获取所有字体（ID → CT_Font）</summary>
+    private bool _fontMapIncludesPageRes;
+
+    /// <summary>获取所有字体（ID → CT_Font）。含页面资源，按需构建一次。</summary>
     public Dictionary<long, CT_Font> GetFontMap()
     {
-        if (_fontMap is not null) return _fontMap;
-
-        _fontMap = new Dictionary<long, CT_Font>();
-        foreach (var resFile in ResFiles)
+        if (_fontMap is null)
         {
-            foreach (var font in resFile.Res.GetFonts())
-            {
-                _fontMap[font.ID.Value] = font;
-            }
+            _fontMap = new Dictionary<long, CT_Font>();
+            AddFonts(_fontMap, CommonResFiles);
         }
-
+        if (!_fontMapIncludesPageRes)
+        {
+            // 页面资源按需补充：跳过已处理的公共/文档资源文件对象，只解析 PageRes 部分。
+            // 直接走 ResFiles 会重复构建，但仅在确有页面级字体时才发生（罕见）。
+            foreach (var resFile in ResFiles)
+            {
+                if (CommonResFiles.Contains(resFile)) continue;
+                AddFonts(_fontMap, new[] { resFile });
+            }
+            _fontMapIncludesPageRes = true;
+        }
         return _fontMap;
     }
 
-    /// <summary>按 ID 获取字体</summary>
+    private static void AddFonts(Dictionary<long, CT_Font> map, IEnumerable<ResFile> files)
+    {
+        foreach (var resFile in files)
+            foreach (var font in resFile.Res.GetFonts())
+                map[font.ID.Value] = font;
+    }
+
+    /// <summary>
+    /// 按 ID 获取字体：先查公共/文档资源（几乎全部命中），未命中才懒构建含逐页 PageRes 的全量字体表。
+    /// </summary>
     public CT_Font? GetFont(long id)
     {
-        GetFontMap().TryGetValue(id, out var font);
-        return font;
+        if (_fontMap is not null)
+        {
+            var hit = _fontMap.GetValueOrDefault(id);
+            if (hit is not null || _fontMapIncludesPageRes) return hit;
+        }
+        else
+        {
+            _fontMap = new Dictionary<long, CT_Font>();
+            AddFonts(_fontMap, CommonResFiles);
+            var hit = _fontMap.GetValueOrDefault(id);
+            if (hit is not null) return hit;
+        }
+        // 公共/文档资源未命中：可能定义在页面级 PageRes，触发一次全量解析
+        return GetFontMap().GetValueOrDefault(id);
     }
 
     // ── 图像资源 ─────────────────────────────────────────────
 
-    /// <summary>获取所有多媒体资源（ID → CT_MultiMedia）</summary>
+    private bool _multiMediaMapIncludesPageRes;
+
+    /// <summary>获取所有多媒体资源（ID → CT_MultiMedia）。公共/文档资源优先，页面资源按需补充。</summary>
     public Dictionary<long, CT_MultiMedia> GetMultiMediaMap()
     {
-        if (_multiMediaMap is not null) return _multiMediaMap;
+        if (_multiMediaMap is null)
+        {
+            _multiMediaMap = new Dictionary<long, CT_MultiMedia>();
+            AddMultiMedia(_multiMediaMap, CommonResFiles);
+        }
+        if (!_multiMediaMapIncludesPageRes)
+        {
+            foreach (var resFile in ResFiles)
+            {
+                if (CommonResFiles.Contains(resFile)) continue;
+                AddMultiMedia(_multiMediaMap, new[] { resFile });
+            }
+            _multiMediaMapIncludesPageRes = true;
+        }
+        return _multiMediaMap;
+    }
 
-        _multiMediaMap = new Dictionary<long, CT_MultiMedia>();
-        foreach (var resFile in ResFiles)
+    private void AddMultiMedia(Dictionary<long, CT_MultiMedia> map, IEnumerable<ResFile> files)
+    {
+        foreach (var resFile in files)
         {
             foreach (var mm in resFile.Res.GetMultiMedias())
             {
-                _multiMediaMap[mm.ID.Value] = mm;
-
-                // 记录媒体文件的解析路径（供 GetImageData 取字节）
+                map[mm.ID.Value] = mm;
                 if (mm.MediaFile is not null)
                 {
                     string primary = ResolveResFilePath(resFile.DirPath, resFile.BaseLoc, mm.MediaFile.Value);
@@ -228,8 +320,6 @@ public class ResourceManage
                 }
             }
         }
-
-        return _multiMediaMap;
     }
 
     /// <summary>按 ID 获取多媒体资源</summary>
@@ -277,22 +367,33 @@ public class ResourceManage
 
     // ── 颜色空间资源 ─────────────────────────────────────────
 
-    /// <summary>获取所有颜色空间（ID → CT_ColorSpace）</summary>
+    private bool _colorSpaceMapIncludesPageRes;
+
+    /// <summary>获取所有颜色空间（ID → CT_ColorSpace）。公共/文档资源优先，页面资源按需补充。</summary>
     public Dictionary<long, CT_ColorSpace> GetColorSpaceMap()
     {
-        if (_colorSpaceMap is not null) return _colorSpaceMap;
-
-        _colorSpaceMap = new Dictionary<long, CT_ColorSpace>();
-        foreach (var resFile in ResFiles)
+        if (_colorSpaceMap is null)
         {
-            foreach (var cs in resFile.Res.GetColorSpaces())
-            {
-                if (cs.ID is not null)
-                    _colorSpaceMap[(long)cs.ID] = cs;
-            }
+            _colorSpaceMap = new Dictionary<long, CT_ColorSpace>();
+            AddColorSpaces(_colorSpaceMap, CommonResFiles);
         }
-
+        if (!_colorSpaceMapIncludesPageRes)
+        {
+            foreach (var resFile in ResFiles)
+            {
+                if (CommonResFiles.Contains(resFile)) continue;
+                AddColorSpaces(_colorSpaceMap, new[] { resFile });
+            }
+            _colorSpaceMapIncludesPageRes = true;
+        }
         return _colorSpaceMap;
+    }
+
+    private static void AddColorSpaces(Dictionary<long, CT_ColorSpace> map, IEnumerable<ResFile> files)
+    {
+        foreach (var resFile in files)
+            foreach (var cs in resFile.Res.GetColorSpaces())
+                if (cs.ID is not null) map[(long)cs.ID] = cs;
     }
 
     /// <summary>
@@ -307,22 +408,33 @@ public class ResourceManage
 
     // ── 绘制参数资源（DrawParam：透明度 / 可见性 / 混合模式）──
 
-    /// <summary>获取所有绘制参数（ID → CT_DrawParam）</summary>
+    private bool _drawParamMapIncludesPageRes;
+
+    /// <summary>获取所有绘制参数（ID → CT_DrawParam）。公共/文档资源优先，页面资源按需补充。</summary>
     public Dictionary<long, CT_DrawParam> GetDrawParamMap()
     {
-        if (_drawParamMap is not null) return _drawParamMap;
-
-        _drawParamMap = new Dictionary<long, CT_DrawParam>();
-        foreach (var resFile in ResFiles)
+        if (_drawParamMap is null)
         {
-            foreach (var dp in resFile.Res.GetDrawParams())
-            {
-                if (long.TryParse(dp.Id, out var id))
-                    _drawParamMap[id] = dp;
-            }
+            _drawParamMap = new Dictionary<long, CT_DrawParam>();
+            AddDrawParams(_drawParamMap, CommonResFiles);
         }
-
+        if (!_drawParamMapIncludesPageRes)
+        {
+            foreach (var resFile in ResFiles)
+            {
+                if (CommonResFiles.Contains(resFile)) continue;
+                AddDrawParams(_drawParamMap, new[] { resFile });
+            }
+            _drawParamMapIncludesPageRes = true;
+        }
         return _drawParamMap;
+    }
+
+    private static void AddDrawParams(Dictionary<long, CT_DrawParam> map, IEnumerable<ResFile> files)
+    {
+        foreach (var resFile in files)
+            foreach (var dp in resFile.Res.GetDrawParams())
+                if (long.TryParse(dp.Id, out var id)) map[id] = dp;
     }
 
     /// <summary>
@@ -344,21 +456,32 @@ public class ResourceManage
 
     // ── 矢量图像资源（CompositeGraphicUnit：复合对象引用）─────
 
-    /// <summary>获取所有矢量图像资源（ID → CT_VectorG）</summary>
+    private bool _compositeMapIncludesPageRes;
+
+    private static void AddComposites(Dictionary<long, CT_VectorG> map, IEnumerable<ResFile> files)
+    {
+        foreach (var resFile in files)
+            foreach (var vg in resFile.Res.GetCompositeGraphicUnits())
+                if (vg.ID is not null) map[(long)vg.ID] = vg;
+    }
+
+    /// <summary>获取所有矢量图像资源（ID → CT_VectorG）。公共/文档资源优先，页面资源按需补充。</summary>
     public Dictionary<long, CT_VectorG> GetCompositeGraphicUnitMap()
     {
-        if (_compositeMap is not null) return _compositeMap;
-
-        _compositeMap = new Dictionary<long, CT_VectorG>();
-        foreach (var resFile in ResFiles)
+        if (_compositeMap is null)
         {
-            foreach (var vg in resFile.Res.GetCompositeGraphicUnits())
-            {
-                if (vg.ID is not null)
-                    _compositeMap[(long)vg.ID] = vg;
-            }
+            _compositeMap = new Dictionary<long, CT_VectorG>();
+            AddComposites(_compositeMap, CommonResFiles);
         }
-
+        if (!_compositeMapIncludesPageRes)
+        {
+            foreach (var resFile in ResFiles)
+            {
+                if (CommonResFiles.Contains(resFile)) continue;
+                AddComposites(_compositeMap, new[] { resFile });
+            }
+            _compositeMapIncludesPageRes = true;
+        }
         return _compositeMap;
     }
 

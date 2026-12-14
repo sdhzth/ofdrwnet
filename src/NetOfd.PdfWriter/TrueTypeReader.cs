@@ -267,6 +267,118 @@ public sealed class TrueTypeReader
         return (a, b > a ? b : a);
     }
 
+    /// <summary>字形轮廓的一个点（字体单位，原点左下）。onCurve=false 为二次贝塞尔控制点。</summary>
+    public readonly record struct OutlinePoint(int X, int Y, bool OnCurve);
+
+    /// <summary>
+    /// 读取字形轮廓（简单字形 + 递归展开复合字形）。返回若干闭合 contour；
+    /// 空数组表示空格/未定义字形。用于 text-as-path（文字转 PDF 矢量路径）。
+    /// </summary>
+    public List<List<OutlinePoint>> GetGlyphContours(int gid)
+    {
+        var result = new List<List<OutlinePoint>>();
+        if (gid <= 0 || gid >= NumGlyphs) return result;
+        if (!_tables.ContainsKey("glyf")) return result;
+        var (start, end) = GetGlyfRange(gid);
+        if (end - start < 10) return result;
+        var glyf = _tables["glyf"];
+        int p = glyf.Offset + start;
+        int numberOfContours = ReadI16(p);
+        if (numberOfContours >= 0)
+        {
+            ReadSimpleGlyph(p, numberOfContours, result);
+            return result;
+        }
+        // 复合字形：逐组件读取，应用其平移/缩放/2×2 变换后合并轮廓
+        p += 10;
+        int guard = 0;
+        while (p + 4 <= glyf.Offset + end && guard++ < 64)
+        {
+            int flags = ReadU16(p);
+            int componentGid = ReadU16(p + 2);
+            p += 4;
+            int arg1, arg2;
+            if ((flags & 0x0001) != 0) { arg1 = ReadI16(p); arg2 = ReadI16(p + 2); p += 4; }
+            else { arg1 = (sbyte)_data[p]; arg2 = (sbyte)_data[p + 1]; p += 2; }
+            double a = 1, b = 0, c = 0, d = 1;
+            if ((flags & 0x0008) != 0) { a = d = ReadI16(p) / 16384.0; p += 2; }
+            else if ((flags & 0x0040) != 0) { a = ReadI16(p) / 16384.0; d = ReadI16(p + 2) / 16384.0; p += 4; }
+            else if ((flags & 0x0080) != 0)
+            { a = ReadI16(p) / 16384.0; b = ReadI16(p + 2) / 16384.0; c = ReadI16(p + 4) / 16384.0; d = ReadI16(p + 6) / 16384.0; p += 8; }
+
+            double dx = arg1, dy = arg2;
+            if ((flags & 0x0002) == 0)
+            {
+                // ARGS_ARE_XY_VALUES 未设置：args 为顶点编号对，按组件/父轮廓点计算偏移
+                var parent = result.Count > 0 ? result[^1] : new List<OutlinePoint>();
+                var child = GetGlyphContours(componentGid);
+                if (child.Count > 0 && child[0].Count > arg2 && parent.Count > arg1)
+                {
+                    dx = parent[arg1].X - child[0][arg2].X;
+                    dy = parent[arg1].Y - child[0][arg2].Y;
+                }
+            }
+            foreach (var contour in GetGlyphContours(componentGid))
+            {
+                var transformed = new List<OutlinePoint>(contour.Count);
+                foreach (var pt in contour)
+                    transformed.Add(new OutlinePoint(
+                        (int)Math.Round(a * pt.X + c * pt.Y + dx),
+                        (int)Math.Round(b * pt.X + d * pt.Y + dy), pt.OnCurve));
+                result.Add(transformed);
+            }
+            if ((flags & 0x0020) == 0) break; // MORE_COMPONENTS
+        }
+        return result;
+    }
+
+    private void ReadSimpleGlyph(int glyphStart, int numberOfContours, List<List<OutlinePoint>> result)
+    {
+        int p = glyphStart + 10;
+        var ends = new int[numberOfContours];
+        for (int i = 0; i < numberOfContours; i++) { ends[i] = ReadU16(p); p += 2; }
+        int totalPoints = numberOfContours > 0 ? ends[^1] + 1 : 0;
+        int instructionLength = ReadU16(p); p += 2 + instructionLength;
+        var xs = new int[totalPoints];
+        var ys = new int[totalPoints];
+        var flags = new byte[totalPoints];
+        for (int i = 0; i < totalPoints;)
+        {
+            byte f = _data[p++];
+            flags[i++] = f;
+            if ((f & 0x08) != 0) { int r = _data[p++]; while (r-- > 0 && i < totalPoints) flags[i++] = f; }
+        }
+        int x = 0;
+        for (int i = 0; i < totalPoints; i++)
+        {
+            int delta = (flags[i] & 0x02) != 0
+                ? ((flags[i] & 0x10) != 0 ? _data[p++] : -(int)_data[p++])
+                : (flags[i] & 0x10) != 0 ? 0 : ReadI16(ref p);
+            x += delta;
+            xs[i] = x;
+        }
+        int y = 0;
+        for (int i = 0; i < totalPoints; i++)
+        {
+            int delta = (flags[i] & 0x04) != 0
+                ? ((flags[i] & 0x20) != 0 ? _data[p++] : -(int)_data[p++])
+                : (flags[i] & 0x20) != 0 ? 0 : ReadI16(ref p);
+            y += delta;
+            ys[i] = y;
+        }
+        int from = 0;
+        foreach (int end in ends)
+        {
+            var contour = new List<OutlinePoint>(end - from + 1);
+            for (int i = from; i <= end; i++)
+                contour.Add(new OutlinePoint(xs[i], ys[i], (flags[i] & 0x01) != 0));
+            result.Add(contour);
+            from = end + 1;
+        }
+    }
+
+    private int ReadI16(ref int p) { int v = ReadI16(p); p += 2; return v; }
+
     /// <summary>取字形的 advance width（原始 hmtx 字体单位，需除以 UnitsPerEm 换算）。</summary>
     public int GetAdvanceWidth(int gid)
     {

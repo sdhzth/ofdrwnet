@@ -174,6 +174,14 @@ public static class OwnPdfRenderer
         int readDir = text.ReadDirection;
         bool vertical = readDir == 90 || readDir == 270;
 
+        // 原生 text-as-path：文字展开为字形轮廓矢量路径（不嵌入字体、不可提取文字），
+        // 与 Skia 后端 SvgTextAsPath/PdfTextAsPath 语义一致。逐字形走 WYSIWYG 定位。
+        if (opts.PdfTextAsPath)
+        {
+            DrawTextOutline(canvas, text, fontRes, fillColor, opts, vertical, readDir, emMm, emPt);
+            return;
+        }
+
         // 颜色
         var c = canvas.Content;
         c.Save();
@@ -248,6 +256,145 @@ public static class OwnPdfRenderer
             }
         }
         finally { c.EndText(); c.Restore(); }
+    }
+
+    /// <summary>
+    /// text-as-path：逐字形读取 TrueType glyf 轮廓，转成 PDF 矢量路径填充。
+    /// 不嵌入字体、不生成 ToUnicode → 文字不可提取，但视觉与光栅渲染完全一致且文件更小。
+    /// </summary>
+    private static void DrawTextOutline(NativePdfCanvas canvas, CTText text,
+        PdfFontResource fontRes, (double r, double g, double b) fillColor,
+        ConverterOptions opts, bool vertical, int readDir, double emMm, double emPt)
+    {
+        var content = canvas.Content;
+        var reader = fontRes.Reader;
+        double unit = emPt / reader.UnitsPerEm; // 字体单位 → PDF pt
+        content.Save();
+        content.SetFillColor(fillColor.r, fillColor.g, fillColor.b);
+        try
+        {
+            foreach (var tc in text.GetTextCodes())
+            {
+                var s = (tc.Text ?? "").Replace("\r", "").Replace("\n", "");
+                if (s.Length == 0) continue;
+                var dx = DeltaTool.GetDelta(tc.DeltaX, s.Length);
+                var dy = DeltaTool.GetDelta(tc.DeltaY, s.Length);
+                int n = s.Length;
+                double? width = tc.Width;
+                bool justified = width.HasValue && width.Value > 0 && n > 1;
+                double curX = tc.X, curY = tc.Y;
+                for (int i = 0; i < n; i++)
+                {
+                    double gx = curX, gy = curY;
+                    if (vertical)
+                    {
+                        int vSign = readDir == 270 ? -1 : 1;
+                        double step = justified ? width!.Value / (n - 1) : emMm;
+                        gx = tc.X + (i < dx.Count ? dx[i] : (dx.Count > 0 ? dx[^1] : 0)) + emMm / 2;
+                        gy = tc.Y + vSign * i * step + (i < dy.Count ? dy[i] : (dy.Count > 0 ? dy[^1] : 0)) + emMm / 2;
+                    }
+                    else if (justified)
+                    {
+                        double step = width!.Value / (n - 1);
+                        gx = tc.X + (readDir == 180 ? -step * i : step * i);
+                        gy = tc.Y;
+                        for (int k = 0; k < i && dy.Count > 0; k++)
+                            gy += k < dy.Count ? dy[k] : dy[^1];
+                    }
+                    else
+                    {
+                        if (dy.Count > 0) curY += i < dy.Count ? dy[i] : dy[^1];
+                        if (i < dx.Count || dx.Count > 0)
+                        {
+                            double adv = i < dx.Count ? dx[i] : dx[^1];
+                            curX += readDir == 180 ? -adv : adv;
+                        }
+                        else curX += emMm * 0.5;
+                    }
+                    if (!reader.TryGetGlyph(s[i], out int gid)) continue;
+                    var contours = reader.GetGlyphContours(gid);
+                    if (contours.Count == 0) continue;
+                    var (px, py) = canvas.ToPdf(gx, gy);
+                    EmitContours(content, contours, px, py, unit, true);
+                }
+            }
+        }
+        finally { content.Restore(); }
+    }
+
+    /// <summary>
+    /// 把 TrueType 轮廓写成 PDF 路径。TrueType 二次贝塞尔离线点 → PDF Q；
+    /// 起止点不一致时补隐式在线点（TrueType contour 的最后一个点为隐含终点）。
+    /// </summary>
+    private static void EmitContours(PdfContentStream content,
+        List<List<TrueTypeReader.OutlinePoint>> contours, double px, double py,
+        double unit, bool fill)
+    {
+        content.Save();
+        content.Concat(1, 0, 0, 1, px, py);
+        foreach (var contour in contours)
+        {
+            if (contour.Count == 0) continue;
+            // 找到第一个 onCurve 点作为起点
+            int start = contour.FindIndex(p => p.OnCurve);
+            if (start < 0)
+            {
+                // 全部离线点：取首尾中点作为隐式起点
+                var a = contour[0];
+                var b = contour[^1];
+                start = 0;
+                var synthetic = new TrueTypeReader.OutlinePoint((a.X + b.X) / 2, (a.Y + b.Y) / 2, true);
+                content.MoveTo(synthetic.X * unit, synthetic.Y * unit);
+                var curPoint = synthetic;
+                for (int k = 0; k < contour.Count; k++)
+                {
+                    var ctrl = contour[k];
+                    var after = contour[(k + 1) % contour.Count];
+                    var end = after.OnCurve
+                        ? after
+                        : new TrueTypeReader.OutlinePoint((ctrl.X + after.X) / 2, (ctrl.Y + after.Y) / 2, true);
+                    content.CurveTo(
+                        curPoint.X * unit + (2.0 / 3) * (ctrl.X - curPoint.X) * unit,
+                        curPoint.Y * unit + (2.0 / 3) * (ctrl.Y - curPoint.Y) * unit,
+                        end.X * unit + (2.0 / 3) * (ctrl.X - end.X) * unit,
+                        end.Y * unit + (2.0 / 3) * (ctrl.Y - end.Y) * unit,
+                        end.X * unit, end.Y * unit);
+                    curPoint = end;
+                }
+                content.ClosePath();
+                continue;
+            }
+            var first = contour[start];
+            content.MoveTo(first.X * unit, first.Y * unit);
+            var last = first;
+            for (int k = 1; k <= contour.Count; k++)
+            {
+                var cur = contour[(start + k) % contour.Count];
+                if (cur.OnCurve)
+                {
+                    content.LineTo(cur.X * unit, cur.Y * unit);
+                    last = cur;
+                }
+                else
+                {
+                    var next = contour[(start + k + 1) % contour.Count];
+                    var end = next.OnCurve
+                        ? next
+                        : new TrueTypeReader.OutlinePoint((cur.X + next.X) / 2, (cur.Y + next.Y) / 2, true);
+                    content.CurveTo(
+                        last.X * unit + (2.0 / 3) * (cur.X - last.X) * unit,
+                        last.Y * unit + (2.0 / 3) * (cur.Y - last.Y) * unit,
+                        end.X * unit + (2.0 / 3) * (next.X - end.X) * unit,
+                        end.Y * unit + (2.0 / 3) * (next.Y - end.Y) * unit,
+                        end.X * unit, end.Y * unit);
+                    last = end;
+                    k++; // 跳过已消费的 next
+                }
+            }
+            content.ClosePath();
+        }
+        if (fill) content.Fill();
+        content.Restore();
     }
 
     /// <summary>
