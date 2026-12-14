@@ -89,6 +89,26 @@ internal static class OwnPdfImageRenderer
             using var bitmap = SKBitmap.Decode(picture);
             if (bitmap is null || bitmap.Width <= 0 || bitmap.Height <= 0) return;
 
+            // 照片类 PNG/JPEGless 图：重编码为 JPEG（DCTDecode）。
+            // 背景：地理/扫描类文档把照片存成 PNG（73MB 级），RGBA+Flate 后 PDF 体积爆炸
+            // （实测 84MB OFD → 74.9MB PDF，其中 imgRGBA 68.5MB）；JPEG 质量 85 仅为其 1/5~1/10。
+            if (IsPhotographic(bitmap))
+            {
+                using var image = SKImage.FromBitmap(bitmap);
+                using var encoded = image.Encode(SKEncodedImageFormat.Jpeg, 85);
+                byte[] jpeg = encoded.ToArray();
+                string jhash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(jpeg))[..24];
+                if (!canvas.ImageCache.TryGetValue(jhash, out var jcached))
+                {
+                    var jref = PdfImageFactory.CreateJpeg(canvas.Document, jpeg, bitmap.Width, bitmap.Height);
+                    jcached = (jref, "Im" + jhash);
+                    canvas.ImageCache[jhash] = jcached;
+                }
+                canvas.Page.AddResource("XObject", jcached.Name, jcached.Reference);
+                DrawImageXObject(canvas, jcached.Name, x, y, w, h);
+                return;
+            }
+
             // 非 JPEG 图像统一转成 RGBA8888：用 GCHandle 固定目标数组，ReadPixels 到目标 Pixmap
             var info = new SKImageInfo(bitmap.Width, bitmap.Height, SKColorType.Rgba8888, SKAlphaType.Unpremul);
             int rowBytes = info.RowBytes;
@@ -104,6 +124,36 @@ internal static class OwnPdfImageRenderer
             RenderInto(canvas, rgba, bitmap.Width, bitmap.Height, x, y, w, h);
         }
         catch { /* 图像解码失败跳过 */ }
+    }
+
+    /// <summary>
+    /// 判定是否照片类图像（适合 JPEG 有损编码）。
+    /// <para>条件：无有效透明像素（JPEG 无法携带 alpha）、尺寸 ≥ 64px、采样网格上
+    /// 量化颜色数 ≥ 256。图标/图表/截图类扁平图像保持 RGBA 无损路径。</para>
+    /// </summary>
+    internal static bool IsPhotographic(SKBitmap bitmap)
+    {
+        if (bitmap.Width < 64 || bitmap.Height < 64) return false;
+
+        int step = Math.Max(1, Math.Min(bitmap.Width, bitmap.Height) / 64);
+        var colors = new HashSet<int>();
+        int minY = bitmap.RowBytes / bitmap.Info.BytesPerPixel > 0 ? 0 : 0; // 逐像素访问经 PeekPixels
+        using var pixmap = bitmap.PeekPixels();
+        if (pixmap is null) return false;
+        bool opaque = true;
+        for (int y = 0; y < bitmap.Height; y += step)
+        {
+            for (int x = 0; x < bitmap.Width; x += step)
+            {
+                var c = pixmap.GetPixelColor(x, y);
+                if (c.Alpha < 250) opaque = false;
+                // 每通道量化到 5 位，抑制 JPEG/滤波噪声造成的伪多色
+                colors.Add((c.Red >> 3 << 10) | (c.Green >> 3 << 5) | (c.Blue >> 3));
+                if (colors.Count >= 256 && opaque) return true;
+                if (!opaque) return false;
+            }
+        }
+        return false;
     }
 
     private static void RenderInto(NativePdfCanvas canvas, byte[] rgba,

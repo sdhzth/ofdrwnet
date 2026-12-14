@@ -96,20 +96,43 @@ public sealed class PdfFontManager
                 .Set("Subtype", "CIDFontType2")
                 .Set("BaseFont", font.BaseFontName)
                 .Set("CIDSystemInfo", new PdfDictionary()
-                    .Set("Registry", "Adobe")
-                    .Set("Ordering", "Identity")
+                    // PDF 规范要求 Registry/Ordering 是字符串而非名字对象；
+                    // 写成 /Adobe 会让 pdfminer/pdfplumber 崩溃（PSLiteral.decode）→ 提取 0 字符
+                    .Set("Registry", (PdfObject)new PdfString("Adobe"))
+                    .Set("Ordering", (PdfObject)new PdfString("Identity"))
                     .Set("Supplement", 0))
                 .Set("FontDescriptor", descriptorRef)
                 .Set("DW", 1000);
-            // /W [c [w1 ...wn] c1 c2 w ...]：PDF 规范要求 CID 与宽度数组平铺，
-            // 不能写成 [[cid [w]] ...]（PdfPig 会报 ArrayToken 解析失败）。
+            // /W 数组：连续同宽 CID 合并为区间 `c1 c2 w`，其余为 `c [w]`。
+            // PDF 规范要求 CID 与宽度数组平铺，不能写成 [[cid [w]] ...]（PdfPig 会报 ArrayToken 解析失败）。
+            // 逐 CID 写法会让 pdfminer/pdfplumber 的宽度解析退化到近 O(n²)（数万 CID 时解析达分钟级）。
+            // 宽度必须是 1/1000 em：hmtx 是原始字体单位（宋体 upem=256 → 全宽应写 1000 而非 256）。
             var widths = new PdfArray();
-            foreach (int gid in font.UsedGlyphs.OrderBy(g => g))
+            var ordered = font.UsedGlyphs.OrderBy(g => g).ToList();
+            double Advance1000(int g) => font.Reader.GetAdvanceWidth1000(g);
+            int i = 0;
+            while (i < ordered.Count)
             {
-                widths.Add(new PdfNumber(gid));
-                widths.Add(new PdfArray(new PdfObject[] { new PdfNumber(font.Reader.GetAdvanceWidth(gid)) }));
+                int start = ordered[i];
+                double w0 = Advance1000(start);
+                int j = i + 1;
+                while (j < ordered.Count && ordered[j] == ordered[j - 1] + 1 &&
+                       Math.Abs(Advance1000(ordered[j]) - w0) < 0.5)
+                    j++;
+                if (j - i >= 2)
+                {
+                    widths.Add(new PdfNumber(start));
+                    widths.Add(new PdfNumber(ordered[j - 1]));
+                    widths.Add(new PdfNumber(Math.Round(w0, 1)));
+                }
+                else
+                {
+                    widths.Add(new PdfNumber(start));
+                    widths.Add(new PdfArray(new PdfObject[] { new PdfNumber(Math.Round(w0, 1)) }));
+                }
+                i = j;
             }
-            if (font.UsedGlyphs.Count > 0) cidFont.Set("W", widths);
+            if (ordered.Count > 0) cidFont.Set("W", widths);
             // CIDToGIDMap /Identity 可省略（默认值），显式写出更稳健
             cidFont.Set("CIDToGIDMap", "Identity");
             var cidFontRef = _doc.Add(cidFont);

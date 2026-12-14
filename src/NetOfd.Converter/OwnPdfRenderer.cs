@@ -165,7 +165,12 @@ public static class OwnPdfRenderer
 
         var fillColor = OwnPdfColorUtil.ToRgb((CT_Color?)(text.TextColor ?? dp?.FillColor), resMgt);
         double emMm = text.Size * opts.TextSizeScale;
-        double emPt = emMm * canvas.PPM;
+        // 字号必须乘画布当前矩阵的线性缩放（图元 CTM/复合对象 CTM）：
+        // 字形位置经 ToPdf 全矩阵变换（含 CTM 缩放），字号不同步缩放会导致
+        // 位置正确而字形微小（实测地理常识 OFD：Size=0.353mm、CTM 缩放 6 → 应为 6pt，
+        // 不乘则渲染成 1pt 微缩文字）。对齐 Java TextRendererImpl 的
+        // fontSizePt = mmToPt(Size) × elementScale × containerScale 规则。
+        double emPt = emMm * canvas.PPM * canvas.GetScale();
         int readDir = text.ReadDirection;
         bool vertical = readDir == 90 || readDir == 270;
 
@@ -208,6 +213,7 @@ public static class OwnPdfRenderer
                     double step = justified ? width!.Value / (n - 1) : 0;
                     bool yStack = !justified && dx.Count == 0 && dy.Count > 0;
                     double curX = x, curY = y;
+                    var batch = new List<(double px, double py, PdfFontResource res, string fontName, int gid)>();
                     for (int i = 0; i < n; i++)
                     {
                         double gx = curX, gy = curY;
@@ -218,7 +224,12 @@ public static class OwnPdfRenderer
                             for (int k = 0; k < i && dy.Count > 0; k++)
                                 gy += k < dy.Count ? dy[k] : dy[^1];
                         }
-                        DrawGlyph(canvas, fontRes, content[i], gx, gy, emPt, bold, italic, 0, false);
+                        if (TryResolveGlyph(canvas, fontRes, content[i],
+                                out var gRes, out var gFont, out int gGid))
+                        {
+                            var (px, py) = canvas.ToPdf(gx, gy);
+                            batch.Add((px, py, gRes, gFont, gGid));
+                        }
                         if (!justified)
                         {
                             if (!yStack)
@@ -229,36 +240,94 @@ public static class OwnPdfRenderer
                             if (dy.Count > 0) curY += i < dy.Count ? dy[i] : dy[^1];
                         }
                     }
+                    // 同字体、同基线的连续字形合并为一条 TJ：内容流缩小 ~10 倍，
+                    // 且提取器（pdfminer/pdfplumber/pdftotext）按文本行重组而非逐字符框，
+                    // 提取速度从分钟级降到亚秒级。
+                    DrawRunBatch(canvas, batch, emPt);
                 }
             }
         }
         finally { c.EndText(); c.Restore(); }
     }
 
-    /// <summary>绘制单个字形：把 OFD 坐标转为 PDF 绝对坐标，按 CID 写出。</summary>
+    /// <summary>
+    /// 解析字符 → 字形：主字体缺失时 Latin-1 补充符号（¥/©等）回退 Arial。
+    /// 命中即登记 ToUnicode；找不到返回 false（调用方跳过该字符）。
+    /// </summary>
+    private static bool TryResolveGlyph(NativePdfCanvas canvas, PdfFontResource fontRes, char ch,
+        out PdfFontResource res, out string fontName, out int gid)
+    {
+        res = fontRes;
+        fontName = fontRes.ResourceName;
+        if (fontRes.Reader.TryGetGlyph(ch, out gid))
+        {
+            canvas.Fonts.UseGlyph(fontRes, gid, ch);
+            return true;
+        }
+        // Latin-1 补充符号（¥/©等）在主字体缺失时回退 Arial——只影响当前字符。
+        if (ch >= 0xA0 && ch <= 0xFF)
+        {
+            var fallback = OwnPdfFontRegistry.GetArial(canvas.Fonts);
+            if (fallback is not null && fallback.Reader.TryGetGlyph(ch, out int agid))
+            {
+                res = fallback;
+                fontName = fallback.ResourceName;
+                canvas.Fonts.UseGlyph(fallback, agid, ch);
+                gid = agid;
+                return true;
+            }
+        }
+        gid = -1;
+        return false;
+    }
+
+    /// <summary>
+    /// 批量绘制横向字形：同字体、同基线、x 单调前进的连续字形合并为一条 TJ 指令，
+    /// 字距偏差（期望步进 − 字体自然步进）用 TJ 数值修正（1/1000 em 口径）。
+    /// 换字体/换行/回退（RTL）时拆分新段，各自 SetTextMatrix 定位——渲染结果与逐字形 Tm 一致。
+    /// </summary>
+    private static void DrawRunBatch(NativePdfCanvas canvas,
+        List<(double px, double py, PdfFontResource res, string fontName, int gid)> glyphs, double emPt)
+    {
+        if (glyphs.Count == 0) return;
+        var content = canvas.Content;
+        int start = 0;
+        while (start < glyphs.Count)
+        {
+            string fontName = glyphs[start].fontName;
+            int end = start + 1;
+            while (end < glyphs.Count
+                   && glyphs[end].fontName == fontName
+                   && Math.Abs(glyphs[end].py - glyphs[start].py) < 0.01
+                   && glyphs[end].px > glyphs[end - 1].px)
+                end++;
+
+            content.SetFont(fontName, emPt);
+            content.SetTextMatrix(1, 0, 0, 1, glyphs[start].px, glyphs[start].py);
+            var runs = new List<(int cid, double adjust1000)>(end - start);
+            for (int k = start; k < end; k++)
+            {
+                double adjust = 0;
+                if (k + 1 < end)
+                {
+                    // 期望步进（OFD 布局）与字体自然步进的差，TJ 数值补偿（正数缩小间距）。
+                    // ShowCidsWithAdjustments 内部取负写出：位移 = 自然宽 + adjust。
+                    double desired = glyphs[k + 1].px - glyphs[k].px;
+                    double natural = glyphs[k].res.Reader.GetAdvanceWidth1000(glyphs[k].gid) / 1000.0 * emPt;
+                    adjust = (desired - natural) * 1000.0 / emPt;
+                }
+                runs.Add((glyphs[k].gid, adjust));
+            }
+            content.ShowCidsWithAdjustments(runs);
+            start = end;
+        }
+    }
+
+    /// <summary>绘制单个字形（竖排/旋转/居中锚点等特殊场景）：按 CID 写出。</summary>
     private static void DrawGlyph(NativePdfCanvas canvas, PdfFontResource fontRes, char ch,
         double x, double y, double emPt, bool bold, bool italic, int charDir, bool centered)
     {
-        var reader = fontRes.Reader;
-        string fontName = fontRes.ResourceName;
-        if (!reader.TryGetGlyph(ch, out int gid))
-        {
-            // Latin-1 补充符号（¥/©等）在主字体缺失时回退 Arial——只影响当前字符，
-            // 画完必须切回主字体，否则后续数字的 GID 会在 Arial 下被误解（金额变乱码）。
-            if (ch >= 0xA0 && ch <= 0xFF)
-            {
-                var fallback = OwnPdfFontRegistry.GetArial(canvas.Fonts);
-                if (fallback is not null && fallback.Reader.TryGetGlyph(ch, out int agid))
-                {
-                    reader = fallback.Reader;
-                    gid = agid;
-                    fontName = fallback.ResourceName;
-                    canvas.Fonts.UseGlyph(fallback, gid, ch);
-                }
-            }
-            if (gid < 0 || !reader.TryGetGlyph(ch, out _)) return;
-        }
-        else canvas.Fonts.UseGlyph(fontRes, gid, ch);
+        if (!TryResolveGlyph(canvas, fontRes, ch, out _, out string fontName, out int gid)) return;
 
         var (px, py) = canvas.ToPdf(x, y);
         // Tf 已设置字号 emPt，Tm 只承担旋转/平移（缩放保持 1），否则字号被乘两次。

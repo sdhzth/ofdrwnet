@@ -267,7 +267,7 @@ public sealed class TrueTypeReader
         return (a, b > a ? b : a);
     }
 
-    /// <summary>取字形的 advance width（1/1000 em 口径），hmtx 不足时沿用最后一个值。</summary>
+    /// <summary>取字形的 advance width（原始 hmtx 字体单位，需除以 UnitsPerEm 换算）。</summary>
     public int GetAdvanceWidth(int gid)
     {
         var hhea = GetTable("hhea");
@@ -277,6 +277,13 @@ public sealed class TrueTypeReader
         if (numberOfMetrics > 0) return ReadU16(hmtx.Offset + (numberOfMetrics - 1) * 4);
         return UnitsPerEm / 2;
     }
+
+    /// <summary>
+    /// 取字形的 advance width（1/1000 em 口径，PDF /W 与 TJ 字距均用此单位）。
+    /// <para>hmtx 存的是原始字体单位（宋体 upem=256、多数现代字体 2048），
+    /// 直接写入 PDF 会让字宽差 4~2 倍——提取器按 /W 计算字符边界全部错位。</para>
+    /// </summary>
+    public double GetAdvanceWidth1000(int gid) => GetAdvanceWidth(gid) * 1000.0 / UnitsPerEm;
 
     /// <summary>取字形的左偏侧 (lsb)。</summary>
     public int GetLeftSideBearing(int gid)
