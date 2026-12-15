@@ -79,6 +79,13 @@ public class ResourceLocator
     /// </summary>
     public STLoc GetAbsTo(STLoc loc) => new(ToAbsolutePath(loc));
 
+    /// <summary>
+    /// 解析路径到「最终文件所在容器 + 文件名」。
+    /// <para>供页面并行预热使用：调用方先串行解析全部页的容器（填充 DirCache，保证线程安全），
+    /// 再并行对各容器调用 <see cref="VirtualContainer.LoadFileNoCache"/> 解析 XML。</para>
+    /// </summary>
+    public VirtualContainer? ResolveToFile(STLoc loc, out string fileName) => ResolveContainer(loc, out fileName);
+
     // 解析路径定位到最终文件所在的容器
     private VirtualContainer? ResolveContainer(STLoc loc, out string fileName)
     {

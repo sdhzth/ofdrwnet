@@ -35,6 +35,12 @@ public class OFDReader : IDisposable
     private ResourceLocator? _rl;
     private bool _disposed;
 
+    // ── 页面 XML 并行预热缓存（P0 性能）────────────────────────
+    // GetPage 每次 _rl.Get(pageNode.BaseLoc) 会触发 XElement.Load(Content.xml)，308 页串行约 2.2s。
+    // 预热阶段先串行解析容器层级（填 DirCache，线程安全），再并行 LoadFileNoCache，
+    // 结果存此并发字典；GetPage 命中即用，字节与串行解析完全一致。
+    private System.Collections.Concurrent.ConcurrentDictionary<int, XElement>? _pageElementCache;
+
     // ── 构造 ─────────────────────────────────────────────────
 
     /// <summary>从文件路径打开 OFD</summary>
@@ -247,12 +253,59 @@ public class OFDReader : IDisposable
 
     // ── 页面访问 ─────────────────────────────────────────────
 
+    /// <summary>
+    /// 并行预热全部页面内容 XML（可选，用于 OFD→PDF 导出提速）。
+    /// <para>
+    /// 首次导出时 308 页 Content.xml 需串行 XElement.Load（实测 ~2.2s）。本方法先把
+    /// 「BaseLoc → 容器 + 文件名」的解析串行做完（填充 DirCache，保证后续无竞态），再用
+    /// Parallel.ForEach 并行解析 XML 到 <see cref="_pageElementCache"/>；GetPage 命中即用。
+    /// 纯解析不触碰非线程安全的容器缓存，产物字节与串行路径完全一致。
+    /// </para>
+    /// <para>幂等：重复调用无副作用；返回结果 = 成功预热的页数。</para>
+    /// </summary>
+    public int WarmUpPageXml(int maxDegreeOfParallelism = -1)
+    {
+        var pages = _document?.Pages?.GetPages();
+        if (pages is null || _rl is null) return 0;
+        if (_pageElementCache is not null) return _pageElementCache.Count;
+
+        // ① 串行解析所有页的容器与文件名（此时可能写 DirCache → 必须单线程）
+        var targets = new List<(int Index, VirtualContainer Container, string FileName)>();
+        for (int i = 0; i < pages.Count; i++)
+        {
+            var baseLoc = pages[i].BaseLoc;
+            if (baseLoc is null) continue;
+            var container = _rl.ResolveToFile(baseLoc, out string fileName);
+            if (container is null || fileName.Length == 0) continue;
+            targets.Add((i, container, fileName));
+        }
+
+        // ② 并行纯磁盘解析（LoadFileNoCache 不碰共享缓存），结果存并发字典
+        var cache = new System.Collections.Concurrent.ConcurrentDictionary<int, XElement>();
+        Parallel.ForEach(targets,
+            new ParallelOptions { MaxDegreeOfParallelism = maxDegreeOfParallelism },
+            t =>
+            {
+                XElement? el = null;
+                try { el = t.Container.LoadFileNoCache(t.FileName); }
+                catch (System.Xml.XmlException) { /* 损坏页忽略，GetPage 走原路径 */ }
+                catch(IOException) { /* 同上 */ }
+                if (el is not null) cache[t.Index] = el;
+            });
+        _pageElementCache = cache;
+        return cache.Count;
+    }
+
     /// <summary>获取指定页码（0-based）的 Page 对象</summary>
     public PageObject? GetPage(int pageIndex)
     {
         var pages = _document?.Pages?.GetPages();
         if (pages is null || pageIndex < 0 || pageIndex >= pages.Count)
             return null;
+
+        // 预热缓存命中：直接用已解析的 XElement（与 _rl.Get 产物字节一致）
+        if (_pageElementCache is not null && _pageElementCache.TryGetValue(pageIndex, out var warmed))
+            return new PageObject(warmed);
 
         var pageNode = pages[pageIndex];
         if (pageNode.BaseLoc is null) return null;

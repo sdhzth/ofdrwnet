@@ -114,4 +114,14 @@ public class ConverterOptions
     /// </para>
     /// </summary>
     public bool PdfDocumentStructure { get; set; } = true;
+
+    /// <summary>
+    /// 导出前是否并行预热页面 Content.xml（默认 <c>true</c>）。
+    /// <para>
+    /// 首次解析 308 页 XML 串行约 2.2s；预热用 Parallel.ForEach 并行解析到独立缓存，
+    /// 导出时 GetPage 命中即用。纯解析不触碰容器非线程安全缓存，产物字节完全一致。
+    /// 页数少（&lt; 8 页）时自动跳过，无额外开销。设为 false 回退串行解析。
+    /// </para>
+    /// </summary>
+    public bool PdfParallelPageWarmup { get; set; } = true;
 }

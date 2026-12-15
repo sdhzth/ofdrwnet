@@ -54,6 +54,19 @@ public class VirtualContainer : IDisposable
         FileCache[fileName] = element;
     }
 
+    /// <summary>
+    /// 仅从磁盘解析 XML 文件，不读写 FileCache。
+    /// <para>供并行预热使用：FileCache 是非线程安全的 Dictionary，多线程直接调用 GetFile
+    /// 会有竞态；预热线程各自解析出 XElement 后由调用方存入自己的并发字典，导出阶段
+    /// GetPage 命中预热缓存即可，不触碰容器缓存，保证线程安全与字节一致。</para>
+    /// </summary>
+    public XElement? LoadFileNoCache(string fileName)
+    {
+        if (PhysicalPath is null) return null;
+        string filePath = Path.Combine(PhysicalPath, fileName);
+        return File.Exists(filePath) ? XElement.Load(filePath) : null;
+    }
+
     /// <summary>获取 XML 文件（优先缓存，其次从磁盘读取）</summary>
     public XElement? GetFile(string fileName)
     {

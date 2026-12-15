@@ -45,6 +45,10 @@ public sealed class NativePdfExporter : IDisposable
         _exported = true;
 
         var pageCount = _reader.GetPageCount();
+        // P0：并行预热页面 XML（仅页数较多时；产物与串行解析字节一致）。
+        // 放在 GetPage 之前，导出循环的 GetPage 命中预热缓存，省去串行 XElement.Load。
+        if (Options.PdfParallelPageWarmup && pageCount >= 8)
+            _reader.WarmUpPageXml();
         var target = indexes is null || indexes.Length == 0
             ? Enumerable.Range(0, pageCount).ToArray()
             : indexes.Where(i => i >= 0 && i < pageCount).Distinct().ToArray();
