@@ -1,8 +1,14 @@
 using System.Globalization;
+using System.Xml.Linq;
+using NetOfd.Core;
 using NetOfd.Core.Action;
+using NetOfd.Core.Action.ActionType;
 using NetOfd.Core.Action.ActionType.ActionGoto;
+using NetOfd.Core.Annotation.PageAnnot;
 using NetOfd.Core.BasicStructure.Outlines;
 using NetOfd.Core.BasicStructure.OFD;
+using NetOfd.Core.BasicType;
+using NetOfd.Core.Graph.Tight;
 using NetOfd.PdfWriter;
 using NetOfd.Reader;
 
@@ -10,11 +16,9 @@ namespace NetOfd.Converter;
 
 /// <summary>
 /// 原生 PDF 文档级结构写入：对齐 Java ofdrw 2.5.4 <c>PdfStructureWriter.writeAll()</c> 的
-/// 三个可自包含部分——文档信息（/Info）、书签大纲（/Outlines）、嵌入附件（/Names /EmbeddedFiles）。
-/// <para>
-/// 交互注释（OFD Actions → PDF /Link）与结构树标记（/StructTreeRoot）依赖更完整的动作/外观映射，
-/// 本轮不做；页面内容（含注释外观）已由 <see cref="OwnPdfRenderer"/> 重绘。
-/// </para>
+/// 五项——文档信息（/Info）、书签大纲（/Outlines）、交互链接注释（/Annots /Link）、
+/// 嵌入附件（/Names /EmbeddedFiles）、打开动作（/OpenAction）。
+/// <para>水印/图章类注释的外观已由页面内容流重绘，不写出无 /AP 的注释对象（与 Java 决策一致）。</para>
 /// </summary>
 internal static class NativePdfStructureWriter
 {
@@ -29,9 +33,257 @@ internal static class NativePdfStructureWriter
         ArgumentNullException.ThrowIfNull(doc);
         ArgumentNullException.ThrowIfNull(reader);
 
+        var ctx = new Context(doc, reader, exported);
         WriteInfo(doc, reader);
-        WriteOutlines(doc, reader, exported);
-        WriteAttachments(doc, reader);
+        ctx.CollectBookmarkTargets();
+        ctx.WriteOutlines();
+        ctx.WriteAttachments();
+        ctx.WriteAnnotations();
+        ctx.WriteOpenAction();
+    }
+
+    private sealed class Context
+    {
+        private readonly PdfDocument _doc;
+        private readonly OFDReader _reader;
+        private readonly double[] _heights = [];
+        private readonly Dictionary<string, int> _pageById = new(StringComparer.Ordinal);
+        /// <summary>书签名 → PDF 目标数组（Goto/Bookmark 前向引用）。</summary>
+        private readonly Dictionary<string, PdfArray> _bookmarkTargets = new(StringComparer.Ordinal);
+        /// <summary>附件 ID / 名称 → Filespec 引用（GotoA 动作）。</summary>
+        private readonly Dictionary<string, PdfReference> _attachmentSpecs = new(StringComparer.Ordinal);
+
+        public Context(PdfDocument doc, OFDReader reader, IReadOnlyList<int> exported)
+        {
+            _doc = doc;
+            _reader = reader;
+            _heights = new double[exported.Count];
+            for (int i = 0; i < exported.Count; i++)
+            {
+                var id = reader.GetPageObjectId(exported[i] + 1)?.Value.ToString();
+                if (id is not null) _pageById[id] = i;
+                _heights[i] = PageSizeUtil.GetPageSize(reader, exported[i]).Height;
+            }
+        }
+
+        /// <summary>第一遍收集所有书签的标题 → 目标，供 Goto/Bookmark 前向引用。</summary>
+        public void CollectBookmarkTargets()
+        {
+            var elements = _reader.GetDocument()?.Outlines?.GetOutlineElems();
+            if (elements is null) return;
+            void Walk(IEnumerable<CT_OutlineElem> list)
+            {
+                foreach (var elem in list)
+                {
+                    var dest = ResolveDest(elem);
+                    if (!string.IsNullOrWhiteSpace(elem.Title) && dest is not null)
+                        _bookmarkTargets[elem.Title!] = dest;
+                    Walk(elem.GetOutlineElems());
+                }
+            }
+            Walk(elements);
+        }
+
+        public void WriteOutlines()
+        {
+            var elements = _reader.GetDocument()?.Outlines?.GetOutlineElems();
+            if (elements is null || elements.Count == 0) return;
+            var roots = new List<PdfOutlineItem>(elements.Count);
+            foreach (var elem in elements) roots.Add(BuildItem(elem));
+            _doc.SetOutlines(roots);
+        }
+
+        private PdfOutlineItem BuildItem(CT_OutlineElem elem)
+        {
+            var item = new PdfOutlineItem(elem.Title ?? string.Empty)
+            {
+                Expanded = elem.Expanded,
+                Destination = ResolveDest(elem)
+            };
+            foreach (var child in elem.GetOutlineElems()) item.AddChild(BuildItem(child));
+            return item;
+        }
+
+        private PdfArray? ResolveDest(CT_OutlineElem elem)
+        {
+            var action = elem.Actions?.GetActions()
+                .Select(a => a.GetAction())
+                .OfType<Goto>()
+                .FirstOrDefault();
+            return action is null ? null : ResolveGoto(action.GetTarget());
+        }
+
+        private PdfArray? ResolveGoto(IOFDGotoTarget? target) => target switch
+        {
+            CT_Dest dest => BuildDest(dest),
+            Bookmark bookmark when bookmark.BookmarkName is { } name =>
+                _bookmarkTargets.TryGetValue(name, out var t) ? t : null,
+            _ => null
+        };
+
+        private PdfArray? BuildDest(CT_Dest dest)
+        {
+            var pageId = dest.PageID?.Value.ToString();
+            if (pageId is null || !_pageById.TryGetValue(pageId, out int index) ||
+                index < 0 || index >= _heights.Length)
+                return null; // 目标页未导出时跳过，与 Java 一致
+
+            PdfObject? X(string name)
+            {
+                var v = Attribute(dest.Element, name);
+                return v is null ? PdfNull.Instance : new PdfNumber(v.Value * MmToPt);
+            }
+            // OFD Top 自页顶向下，PDF /XYZ /FitH /FitR 的 Y 自页底向上。
+            PdfObject? Y(string name)
+            {
+                var v = Attribute(dest.Element, name);
+                return v is null ? PdfNull.Instance
+                    : new PdfNumber((_heights[index] - v.Value) * MmToPt);
+            }
+            var page = _doc.PageReference(index);
+            return dest.Type switch
+            {
+                DestType.Fit => new PdfArray().Add(page).Add("Fit"),
+                DestType.FitH => new PdfArray().Add(page).Add("FitH").Add(Y("Top")!),
+                DestType.FitV => new PdfArray().Add(page).Add("FitV").Add(X("Left")!),
+                DestType.FitR => new PdfArray().Add(page).Add("FitR")
+                    .Add(X("Left")!).Add(Y("Bottom")!).Add(X("Right")!).Add(Y("Top")!),
+                _ => new PdfArray().Add(page).Add("XYZ").Add(X("Left")!).Add(Y("Top")!)
+                    .Add(Attribute(dest.Element, "Zoom") is { } z ? new PdfNumber(z) : PdfNull.Instance)
+            };
+        }
+
+        private static double? Attribute(XElement element, string name)
+        {
+            var value = element.Attribute(name)?.Value;
+            return double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var number)
+                ? number : null;
+        }
+
+        public void WriteAttachments()
+        {
+            foreach (var attachment in _reader.GetAttachmentList())
+            {
+                if (string.IsNullOrWhiteSpace(attachment.Name)) continue;
+                var bytes = _reader.GetAttachmentFile(attachment.Name);
+                if (bytes is null) continue;
+                var spec = _doc.AddEmbeddedFile(attachment.Name, bytes, MimeType(attachment.Format));
+                if (!string.IsNullOrWhiteSpace(attachment.ID)) _attachmentSpecs[attachment.ID] = spec;
+                _attachmentSpecs[attachment.Name] = spec;
+            }
+        }
+
+        /// <summary>
+        /// 写入交互链接注释：每页的 Link 注释 + Goto/URI/GotoA 动作。
+        /// 对齐 Java AnnotationMapper + PdfStructureWriter.toPdfAnnotation 的语义：
+        /// 只有 Link 类型生成 /Link 注释，静态外观类（Path/Stamp/Watermark/Highlight）由页面内容流绘制。
+        /// </summary>
+        public void WriteAnnotations()
+        {
+            foreach (var entity in _reader.GetAnnotationEntities())
+            {
+                if (!_pageById.TryGetValue(entity.PageId, out int pageIndex)) continue;
+                foreach (var annot in entity.Annots)
+                {
+                    if (annot.Visible == false) continue;
+                    if (annot.Type != AnnotType.Link) continue;
+                    var boundary = BoundaryOf(annot);
+                    if (boundary is null || boundary.Width <= 0 || boundary.Height <= 0) continue;
+                    var action = MapAction(annot);
+                    if (action is null) continue;
+
+                    double x0 = boundary.TopLeftX * MmToPt;
+                    double urx = (boundary.TopLeftX + boundary.Width) * MmToPt;
+                    double ury = (_heights[pageIndex] - boundary.TopLeftY) * MmToPt;
+                    double lly = (_heights[pageIndex] - boundary.TopLeftY - boundary.Height) * MmToPt;
+                    _doc.AddLinkAnnotation(pageIndex, new[] { x0, lly, urx, ury }, action);
+                }
+            }
+        }
+
+        /// <summary>注释热区：优先 Appearance.Boundary，否则取动作区域的包围盒。</summary>
+        private static STBox? BoundaryOf(Annot annot)
+        {
+            if (annot.Appearance?.Boundary is { } b) return b;
+            var actionsEl = annot.Element.Element(OFDElement.OfdNs + "Actions")
+                ?? annot.Element.Elements().FirstOrDefault(e => e.Name.LocalName == "Actions");
+            if (actionsEl is null) return null;
+            foreach (var actionEl in actionsEl.Elements().Where(e => e.Name.LocalName == "Action"))
+            {
+                var region = actionEl.Elements().FirstOrDefault(e => e.Name.LocalName == "Region");
+                if (region is null) continue;
+                foreach (var areaEl in region.Elements().Where(e => e.Name.LocalName == "Area"))
+                {
+                    var box = BoundaryOf(new CT_Area(areaEl));
+                    if (box is not null) return box;
+                }
+            }
+            return null;
+        }
+
+        private static STBox? BoundaryOf(CT_Area area)
+        {
+            if (area.Start is not { } start) return null;
+            double minX = start.X, maxX = start.X, minY = start.Y, maxY = start.Y;
+            void Add(double x, double y)
+            {
+                minX = Math.Min(minX, x); maxX = Math.Max(maxX, x);
+                minY = Math.Min(minY, y); maxY = Math.Max(maxY, y);
+            }
+            foreach (var cmd in area.GetCommands())
+            {
+                var v = cmd.OperandValues;
+                for (int i = 0; i + 1 < v.Length; i += 2) Add(v[i], v[i + 1]);
+            }
+            return new STBox(minX, minY, maxX - minX, maxY - minY);
+        }
+
+        /// <summary>注释动作 → PDF /A 字典。Sound/Movie 不支持，跳过。</summary>
+        private PdfDictionary? MapAction(Annot annot)
+        {
+            var actionsEl = annot.Element.Element(OFDElement.OfdNs + "Actions")
+                ?? annot.Element.Elements().FirstOrDefault(e => e.Name.LocalName == "Actions");
+            if (actionsEl is null) return null;
+            foreach (var ctAction in actionsEl.Elements().Where(e => e.Name.LocalName == "Action"))
+            {
+                var action = new CT_Action(ctAction).GetAction();
+                switch (action)
+                {
+                    case URI uri when !string.IsNullOrWhiteSpace(uri.UriValue):
+                        return PdfDocument.UriAction(uri.UriValue!);
+                    case GotoA gotoA when !string.IsNullOrWhiteSpace(gotoA.AttachID):
+                        return _attachmentSpecs.TryGetValue(gotoA.AttachID!, out var spec)
+                            ? PdfDocument.LaunchAction(spec) : null;
+                    case Goto gotoAction:
+                        var dest = ResolveGoto(gotoAction.GetTarget());
+                        return dest is null ? null : PdfDocument.GoToAction(dest);
+                    default:
+                        continue;
+                }
+            }
+            return null;
+        }
+
+        /// <summary>文档级打开动作（Document/Actions 的第一个可映射动作）。</summary>
+        public void WriteOpenAction()
+        {
+            var actions = _reader.GetDocument()?.Actions;
+            if (actions is null) return;
+            foreach (var ctAction in actions.GetActions())
+            {
+                switch (ctAction.GetAction())
+                {
+                    case Goto gotoAction:
+                        var dest = ResolveGoto(gotoAction.GetTarget());
+                        if (dest is not null) { _doc.SetOpenAction(dest); return; }
+                        break;
+                    case URI uri when !string.IsNullOrWhiteSpace(uri.UriValue):
+                        _doc.SetOpenAction(PdfDocument.UriAction(uri.UriValue!));
+                        return;
+                    // Sound/Movie 不支持（Java 决策 18）
+                }
+            }
+        }
     }
 
     private static void WriteInfo(PdfDocument doc, OFDReader reader)
@@ -46,14 +298,12 @@ internal static class NativePdfStructureWriter
             var keywords = meta.GetKeywords()?.GetKeywords();
             if (keywords is { Count: > 0 })
                 info.Set("Keywords", PdfString.FromText(string.Join(", ", keywords)));
-
             string? creator = meta.Creator;
             if (!string.IsNullOrWhiteSpace(meta.CreatorVersion))
                 creator = string.IsNullOrWhiteSpace(creator)
                     ? meta.CreatorVersion
                     : creator + " " + meta.CreatorVersion;
             SetText(info, "Creator", creator);
-
             SetDate(info, "CreationDate", meta.CreationDate);
             SetDate(info, "ModDate", meta.ModDate);
         }
@@ -72,125 +322,6 @@ internal static class NativePdfStructureWriter
         if (!DateTime.TryParse(value, CultureInfo.InvariantCulture, DateTimeStyles.None, out var dt)) return;
         // PDF 日期：D:YYYYMMDDHHmmSS；无时区后缀时阅读器按本地时间解释（与 PDFBox 写入一致）。
         dict.Set(key, new PdfString("D:" + dt.ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture)));
-    }
-
-    private static void WriteOutlines(PdfDocument doc, OFDReader reader, IReadOnlyList<int> exported)
-    {
-        var elements = reader.GetDocument()?.Outlines?.GetOutlineElems();
-        if (elements is null || elements.Count == 0) return;
-
-        var pageById = new Dictionary<string, int>(StringComparer.Ordinal);
-        var heights = new double[exported.Count];
-        for (int i = 0; i < exported.Count; i++)
-        {
-            var id = reader.GetPageObjectId(exported[i] + 1)?.Value.ToString();
-            if (id is not null) pageById[id] = i;
-            heights[i] = PageSizeUtil.GetPageSize(reader, exported[i]).Height;
-        }
-
-        // 第一遍收集“标题 → 目标”，供 Goto/Bookmark 的前向引用使用（对齐 Java OutlineMapper）。
-        var bookmarkTargets = new Dictionary<string, PdfArray>(StringComparer.Ordinal);
-        void CollectTargets(IEnumerable<CT_OutlineElem> list)
-        {
-            foreach (var elem in list)
-            {
-                var dest = ResolveDest(doc, elem, pageById, heights, bookmarkTargets);
-                if (!string.IsNullOrWhiteSpace(elem.Title) && dest is not null)
-                    bookmarkTargets[elem.Title!] = dest;
-                CollectTargets(elem.GetOutlineElems());
-            }
-        }
-        CollectTargets(elements);
-
-        var roots = new List<PdfOutlineItem>(elements.Count);
-        foreach (var elem in elements)
-            roots.Add(BuildItem(doc, elem, pageById, heights, bookmarkTargets));
-        doc.SetOutlines(roots);
-    }
-
-    private static PdfOutlineItem BuildItem(
-        PdfDocument doc, CT_OutlineElem elem, Dictionary<string, int> pageById, double[] heights,
-        Dictionary<string, PdfArray> bookmarkTargets)
-    {
-        var item = new PdfOutlineItem(elem.Title ?? string.Empty)
-        {
-            Expanded = elem.Expanded,
-            Destination = ResolveDest(doc, elem, pageById, heights, bookmarkTargets)
-        };
-        foreach (var child in elem.GetOutlineElems())
-            item.AddChild(BuildItem(doc, child, pageById, heights, bookmarkTargets));
-        return item;
-    }
-
-    private static PdfArray? ResolveDest(
-        PdfDocument doc, CT_OutlineElem elem, Dictionary<string, int> pageById, double[] heights,
-        Dictionary<string, PdfArray> bookmarkTargets)
-    {
-        var action = elem.Actions?.GetActions()
-            .Select(a => a.GetAction())
-            .OfType<Goto>()
-            .FirstOrDefault();
-        if (action is null) return null;
-
-        switch (action.GetTarget())
-        {
-            case CT_Dest dest:
-                return BuildDest(doc, dest, pageById, heights);
-            case Bookmark bookmark when bookmark.BookmarkName is { } name:
-                return bookmarkTargets.TryGetValue(name, out var target) ? target : null;
-            default:
-                return null;
-        }
-    }
-
-    private static PdfArray? BuildDest(PdfDocument doc, CT_Dest dest, Dictionary<string, int> pageById, double[] heights)
-    {
-        var pageId = dest.PageID?.Value.ToString();
-        if (pageId is null || !pageById.TryGetValue(pageId, out int index) || index < 0 || index >= heights.Count())
-            return null; // 目标页未导出（页子集导出）时跳过书签目标，与 Java 一致
-
-        PdfObject? X(string name)
-        {
-            var v = Attribute(dest, name);
-            return v is null ? PdfNull.Instance : new PdfNumber(v.Value * MmToPt);
-        }
-
-        // OFD 的 Top 从页面顶端向下量，PDF /XYZ /FitH /FitR 的 Y 从底端向上量。
-        PdfObject? Y(string name)
-        {
-            var v = Attribute(dest, name);
-            return v is null ? PdfNull.Instance : new PdfNumber((heights[index] - v.Value) * MmToPt);
-        }
-
-        var page = doc.PageReference(index);
-        return dest.Type switch
-        {
-            DestType.Fit => new PdfArray().Add(page).Add("Fit"),
-            DestType.FitH => new PdfArray().Add(page).Add("FitH").Add(Y("Top")!),
-            DestType.FitV => new PdfArray().Add(page).Add("FitV").Add(X("Left")!),
-            DestType.FitR => new PdfArray().Add(page).Add("FitR")
-                .Add(X("Left")!).Add(Y("Bottom")!).Add(X("Right")!).Add(Y("Top")!),
-            _ => new PdfArray().Add(page).Add("XYZ").Add(X("Left")!).Add(Y("Top")!)
-                .Add(Attribute(dest, "Zoom") is { } z ? new PdfNumber(z) : PdfNull.Instance)
-        };
-    }
-
-    private static double? Attribute(CT_Dest dest, string name)
-    {
-        var value = dest.Element.Attribute(name)?.Value;
-        return double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var number)
-            ? number : null;
-    }
-
-    private static void WriteAttachments(PdfDocument doc, OFDReader reader)
-    {
-        foreach (var attachment in reader.GetAttachmentList())
-        {
-            if (string.IsNullOrWhiteSpace(attachment.Name)) continue;
-            var bytes = reader.GetAttachmentFile(attachment.Name);
-            if (bytes is null) continue;
-            doc.AddEmbeddedFile(attachment.Name, bytes, MimeType(attachment.Format));
-        }
     }
 
     private static string MimeType(string? format) => format?.Trim().ToUpperInvariant() switch

@@ -45,7 +45,8 @@ public class CT_Action : OFDElement
     /// <summary>【必选】获取动作（可能为 null）</summary>
     public IOFDAction? GetAction()
     {
-        var child = _el.Elements().FirstOrDefault();
+        // Region 是非动作子元素（动作触发区域），不能当作动作本身——按标准独立于动作元素。
+        var child = _el.Elements().FirstOrDefault(e => e.Name.LocalName != "Region");
         return child is null ? null : ActionType.OFDAction.GetInstance(child);
     }
 }

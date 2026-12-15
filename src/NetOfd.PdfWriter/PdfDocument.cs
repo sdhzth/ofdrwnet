@@ -37,6 +37,9 @@ public sealed class PdfDocument
     /// <summary>嵌入文件名树条目（Catalog /Names /EmbeddedFiles /Names）。</summary>
     private readonly PdfArray _embeddedNames = new();
 
+    /// <summary>文档级打开动作（Catalog /OpenAction）。</summary>
+    private PdfObject? _openAction;
+
     public IReadOnlyList<PdfPage> Pages => _pages;
 
     /// <summary>取已导出页的间接引用，供书签 /Dest、链接目标等结构对象使用。</summary>
@@ -155,7 +158,7 @@ public sealed class PdfDocument
     /// 嵌入附件（Catalog /Names /EmbeddedFiles）。附件字节以原始流写入（不经 Flate 压缩），
     /// 与 PDFBox PDEmbeddedFile 的默认行为一致。
     /// </summary>
-    public void AddEmbeddedFile(string name, byte[] data, string? mimeType = null)
+    public PdfReference AddEmbeddedFile(string name, byte[] data, string? mimeType = null)
     {
         var stream = new PdfStream(data ?? Array.Empty<byte>());
         stream.Dictionary.Set("Type", "EmbeddedFile")
@@ -172,7 +175,45 @@ public sealed class PdfDocument
         var specRef = Add(spec);
 
         _embeddedNames.Add(new PdfString(name ?? string.Empty)).Add(specRef);
+        return specRef;
     }
+
+    /// <summary>
+    /// 设置文档级打开动作（Catalog /OpenAction）：目标数组（页引用 + Dest）或 URI 动作字典。
+    /// 仅写入一次，重复调用覆盖。
+    /// </summary>
+    public void SetOpenAction(PdfObject action) => _openAction = action;
+
+    /// <summary>
+    /// 写入页面交互链接注释（/Annots → /Subtype /Link → /A）。
+    /// <paramref name="rect"/> 为 PDF 页面坐标 [llx, lly, urx, ury]，单位 pt。
+    /// <paramref name="action"/> 为 /A 的值（GoTo 动作字典或 URI 动作字典）。
+    /// </summary>
+    public void AddLinkAnnotation(int pageIndex, double[] rect, PdfDictionary action)
+    {
+        if (pageIndex < 0 || pageIndex >= _pages.Count) throw new ArgumentOutOfRangeException(nameof(pageIndex));
+        if (rect is null || rect.Length != 4) throw new ArgumentException("链接注释矩形必须为 4 个数值", nameof(rect));
+        var annot = new PdfDictionary()
+            .Set("Type", "Annot")
+            .Set("Subtype", "Link")
+            .Set("Rect", new PdfArray(rect.Select(r => (PdfObject)new PdfNumber(r)).ToArray()))
+            .Set("Border", new PdfArray(new PdfNumber(0), new PdfNumber(0), new PdfNumber(0)))
+            .Set("A", action);
+        var reference = Add(annot);
+        _pages[pageIndex].AddAnnotation(reference);
+    }
+
+    /// <summary>GoTo 动作字典（/S /GoTo + /D 目标数组）。</summary>
+    public static PdfDictionary GoToAction(PdfArray destination) =>
+        new PdfDictionary().Set("S", "GoTo").Set("D", destination);
+
+    /// <summary>URI 动作字典（/S /URI + /URI）。</summary>
+    public static PdfDictionary UriAction(string uri) =>
+        new PdfDictionary().Set("S", "URI").Set("URI", new PdfString(uri ?? string.Empty));
+
+    /// <summary>Launch 动作字典（/S /Launch + /F 文件说明），用于 GotoA 附件跳转。</summary>
+    public static PdfDictionary LaunchAction(PdfReference fileSpec) =>
+        new PdfDictionary().Set("S", "Launch").Set("F", fileSpec);
 
     /// <summary>序列化整个文档。</summary>
     public byte[] Save()
@@ -267,6 +308,7 @@ public sealed class PdfDocument
         if (_embeddedNames.Count > 0)
             catalog.Set("Names", new PdfDictionary().Set("EmbeddedFiles",
                 new PdfDictionary().Set("Names", _embeddedNames)));
+        if (_openAction is not null) catalog.Set("OpenAction", _openAction);
         _catalogRef = Add(catalog);
     }
 }
@@ -277,6 +319,7 @@ public sealed class PdfPage
     private readonly PdfDocument _doc;
     private readonly PdfDictionary _resources = new();
     private readonly List<PdfReference> _contentStreams = new();
+    private readonly List<PdfReference> _annotations = new();
     private readonly double _widthPt, _heightPt;
 
     internal PdfReference Reference { get; }
@@ -310,6 +353,8 @@ public sealed class PdfPage
         dict.Set(name, reference);
     }
 
+    internal void AddAnnotation(PdfReference reference) => _annotations.Add(reference);
+
     internal void FinalizePage(PdfReference parentRef)
     {
         var contents = new PdfArray();
@@ -321,6 +366,7 @@ public sealed class PdfPage
                 new PdfNumber(_widthPt), new PdfNumber(_heightPt)))
             .Set("Resources", _resources);
         if (_contentStreams.Count > 0) dict.Set("Contents", contents);
+        if (_annotations.Count > 0) dict.Set("Annots", new PdfArray(_annotations.ToArray()));
         _doc.Replace(Reference, dict);
     }
 }

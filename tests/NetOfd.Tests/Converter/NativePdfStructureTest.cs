@@ -59,6 +59,17 @@ public class NativePdfStructureTest
             </ofd:Outlines>
             """;
         documentXml = documentXml.Replace("</ofd:Document>", outlines + "</ofd:Document>");
+
+        // 文档级打开动作（Goto 到首书签）+ 注释入口
+        string documentActions = $"""
+            <ofd:Actions>
+              <ofd:Action Event="DO"><ofd:Goto><ofd:Bookmark Name="第一章 入院记录"/></ofd:Goto></ofd:Action>
+            </ofd:Actions>
+            """;
+        documentXml = documentXml.Replace("<ofd:Outlines", documentActions + "<ofd:Outlines");
+        string annotationsLoc = "<ofd:Annotations>Annots/Annotations.xml</ofd:Annotations>";
+        if (!documentXml.Contains("<ofd:Annotations"))
+            documentXml = documentXml.Replace("</ofd:Document>", annotationsLoc + "</ofd:Document>");
         if (!documentXml.Contains("<ofd:Attachments"))
             documentXml = documentXml.Replace("</ofd:Document>",
                 "<ofd:Attachments>/Doc_0/Attachments.xml</ofd:Attachments></ofd:Document>");
@@ -85,6 +96,33 @@ public class NativePdfStructureTest
             </ofd:Attachments>
             """;
 
+        string annotationsXml = $"""
+            <?xml version="1.0" encoding="UTF-8"?>
+            <ofd:Annotations xmlns:ofd="{OfdNs}">
+              <ofd:Page PageID="{pageId}"><ofd:FileLoc>Annots/Page_0.xml</ofd:FileLoc></ofd:Page>
+            </ofd:Annotations>
+            """;
+        // Link 注释：一条 URI 动作（外观热区），一条 Goto 动作（热区仅由动作 Region 给出）。
+        string pageAnnotXml = $"""
+            <?xml version="1.0" encoding="UTF-8"?>
+            <ofd:PageAnnot xmlns:ofd="{OfdNs}">
+              <ofd:Annot ID="93" Type="Link" Creator="NetOfd" LastModDate="2026-12-15">
+                <ofd:Appearance Boundary="5 5 20 10"/>
+                <ofd:Actions>
+                  <ofd:Action Event="DO"><ofd:URI URI="https://example.com/ofd"/></ofd:Action>
+                </ofd:Actions>
+              </ofd:Annot>
+              <ofd:Annot ID="94" Type="Link" Creator="NetOfd" LastModDate="2026-12-15">
+                <ofd:Actions>
+                  <ofd:Action Event="DO">
+                    <ofd:Goto><ofd:Bookmark Name="第一章 入院记录"/></ofd:Goto>
+                    <ofd:Region><ofd:Area Start="100 10"><ofd:Line Point1="120 10"/><ofd:Line Point1="120 25"/></ofd:Area></ofd:Region>
+                  </ofd:Action>
+                </ofd:Actions>
+              </ofd:Annot>
+            </ofd:PageAnnot>
+            """;
+
         return Rewrite(original, new Dictionary<string, byte[]>
         {
             ["Doc_0/Document.xml"] = Encoding.UTF8.GetBytes(documentXml),
@@ -92,7 +130,9 @@ public class NativePdfStructureTest
         }, new Dictionary<string, byte[]>
         {
             ["Doc_0/Attachments.xml"] = Encoding.UTF8.GetBytes(attachments),
-            ["Doc_0/Attachs/Attach_1.txt"] = Encoding.ASCII.GetBytes("attachment payload")
+            ["Doc_0/Attachs/Attach_1.txt"] = Encoding.ASCII.GetBytes("attachment payload"),
+            ["Doc_0/Annots/Annotations.xml"] = Encoding.UTF8.GetBytes(annotationsXml),
+            ["Doc_0/Annots/Page_0.xml"] = Encoding.UTF8.GetBytes(pageAnnotXml)
         });
     }
 
@@ -162,6 +202,27 @@ public class NativePdfStructureTest
         Assert.Contains("/Filespec", raw);
         Assert.Contains("/EmbeddedFile", raw);
         Assert.Contains("/Params", raw);                   // /Size
+        Assert.Contains("/OpenAction", raw);                // 文档级打开动作
+        Assert.Contains("/Annots", raw);                      // 页面交互注释
+        Assert.Contains("/Subtype /Link", raw);
+        Assert.Contains("/URI", raw);
+        Assert.Contains("/S /GoTo", raw);
+    }
+
+    [Fact]
+    public void LinkAnnotations_And_OpenAction_UseCorrectCoordinates()
+    {
+        byte[] pdf = Export(BuildStructuredOfd());
+        string raw = Encoding.ASCII.GetString(pdf);
+
+        // URI 链接注释热区：OFD Boundary "5 5 20 10"mm → PDF [14.173, 799.370, 70.866, 827.717]pt
+        // （A4 高 297mm：ury=(297-5)×2.8346，lly=(297-5-10)×2.8346）
+        Assert.Contains("/Rect [14.173228 799.370079 70.866142 827.716535]", raw);
+        // Region 热区（Start 100 10 → Line 120 25）包围盒换算：[100,10]-[120,25]mm
+        Assert.Contains("/Rect [283.464567 771.023622 340.15748 813.543307]", raw);
+        // 文档级 OpenAction 走书签前向引用：Top=20mm → (297−20)×2.8346=785.19685pt
+        Assert.Contains("/OpenAction [", raw);
+        Assert.Contains("/XYZ 28.346457 785.19685 1.5", raw);
     }
 
     [Fact]
@@ -169,14 +230,14 @@ public class NativePdfStructureTest
     {
         byte[] pdf = Export(BuildStructuredOfd());
         string raw = Encoding.ASCII.GetString(pdf);
-        // 两条书签目标应按标题前向引用落到同一 Dest 数组；PDF 中恰好出现两次 /XYZ
+        // 两条书签 + 文档级 OpenAction + Goto 链接注释共享同一 Dest；PDF 中恰好出现四次 /XYZ
         int xyzCount = 0, index = 0;
         while ((index = raw.IndexOf("/XYZ", index, StringComparison.Ordinal)) >= 0)
         {
             xyzCount++;
             index += 4;
         }
-        Assert.Equal(2, xyzCount);
+        Assert.Equal(4, xyzCount);
     }
 
     [Fact]
@@ -190,6 +251,8 @@ public class NativePdfStructureTest
         Assert.DoesNotContain("/Outlines", raw);
         Assert.DoesNotContain("/EmbeddedFiles", raw);
         Assert.DoesNotContain("/Info", raw);
+        Assert.DoesNotContain("/OpenAction", raw);
+        Assert.DoesNotContain("/Annots", raw);
     }
 
     [Fact]
