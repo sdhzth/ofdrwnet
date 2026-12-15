@@ -124,4 +124,17 @@ public class ConverterOptions
     /// </para>
     /// </summary>
     public bool PdfParallelPageWarmup { get; set; } = true;
+
+    /// <summary>
+    /// SVG 输出时图片是否直通 OFD 原始字节。默认 <c>true</c>。
+    /// <para>
+    /// SkiaSharp 的 <see cref="SkiaSharp.SKSvgCanvas"/> 在 <c>DrawBitmap</c> 时会把图片
+    /// <b>重新编码为 PNG 并以 base64 内嵌</b>：实测 1.26MB 的 JPEG 被撑成 5.7MB 的 PNG，
+    /// 单页 SVG 达 5.8MB，编码耗时/内存占用随之暴涨。开启后渲染器改用 1×1 透明占位图
+    /// 维持几何变换与 defs/use 结构，导出时再按绘制顺序把每个 &lt;image&gt; 的 href
+    /// 替换为 OFD 包内的原始图片字节（JPEG/PNG 直通，不重编码）。
+    /// 产物视觉等价、体积与耗时大幅下降。设为 false 回退旧的重编码行为。
+    /// </para>
+    /// </summary>
+    public bool SvgImagePassthrough { get; set; } = true;
 }

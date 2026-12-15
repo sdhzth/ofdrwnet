@@ -28,6 +28,21 @@ public static class OfdPageRenderer
     private static readonly AsyncLocal<bool> _textAsPath = new();
     internal static bool PreferTextAsPath => _textAsPath.Value;
 
+    // ── SVG 图片直通录模型（AsyncLocal 保证并行渲染安全）──────────
+    // SKSvgCanvas 会把 DrawBitmap 的图片重编码为 PNG base64（1.26MB JPEG → 5.7MB PNG），
+    // 慢且吃内存。SVG 输出时改画同尺寸空白占位图（几何 defs/use 完全一致），
+    // 同时按绘制顺序录下原始图片字节/格式，MakePage 结束后把 SVG 中每个
+    // <image> 的 href 替换为原始字节（见 OfdSvgMaker.ReplaceImageHrefs）。
+    private static readonly AsyncLocal<List<(string Format, byte[] Data)>?> _svgImageRecords = new();
+    internal static List<(string Format, byte[] Data)>? SvgImageRecords => _svgImageRecords.Value;
+    internal static void BeginSvgImageRecords() => _svgImageRecords.Value = new List<(string, byte[])>();
+    internal static List<(string Format, byte[] Data)>? EndSvgImageRecords()
+    {
+        var records = _svgImageRecords.Value;
+        _svgImageRecords.Value = null;
+        return records;
+    }
+
     // ── 字形路径缓存：SVG 输出用。key = (字体对象, 字号, glyphId)；
     // GetGlyphPath 返回的路径已应用字号缩放（实测 size 翻倍边界 2.0x），
     // 因此字号必须参与 key。字体对象以引用相等参与 key（OfdFontCache/EmbeddedFonts
@@ -112,6 +127,7 @@ public static class OfdPageRenderer
 
         var prevSvg = _textAsPath.Value;
         _textAsPath.Value = (svgCanvas && opts.SvgTextAsPath) || (pdfCanvas && opts.PdfTextAsPath);
+        if (svgCanvas && opts.SvgImagePassthrough) BeginSvgImageRecords();
         try
         {
             RenderToCore(canvas, page, resMgt, opts, annots, templates, stamps, tplCache);
@@ -1394,9 +1410,31 @@ public static class OfdPageRenderer
         }, (resMgt, multimedia));
         if (bmp is null || bmp.Width == 0 || bmp.Height == 0) return;
 
+        // SVG 直通：用同尺寸全透明位图占位（几何 defs/use 与真实位图完全一致），
+        // 原始字节交给 OfdSvgMaker 在导出时替换 href，避免 Skia 的 PNG 重编码。
+        SKBitmap? drawBmp = bmp;
+        SKBitmap? placeholder = null;
+        if (SvgImageRecords is { } records)
+        {
+            byte[]? raw;
+            try { raw = resMgt.GetImageData(multimedia); }
+            catch { raw = null; }
+            if (raw is not null && raw.Length > 0)
+            {
+                // SKSvgCanvas 对每次 DrawBitmap 都生成独立 <image> defs（即使图片字节相同），
+                // 因此这里也必须每次建一个占位位图并按顺序记录，保证 defs/use 数量一一对应。
+                placeholder = new SKBitmap(bmp.Width, bmp.Height);
+                placeholder.Erase(SKColors.Transparent);
+                drawBmp = placeholder;
+                records.Add((NormalizeSvgImageFormat(multimedia.Format, raw), raw));
+            }
+        }
+
         // 原实现每次绘制 new SKPaint 却从不 Dispose（native 资源泄漏）；
         // 局部 using 修复泄漏，不跨调用共享 native 对象，像素行为不变。
         using var alphaPaint = MakeAlphaPaint(effAlpha);
+        try
+        {
         if (hasCtm)
         {
             // OFD 标准：图像数据先归一化到单位正方形 (0,0)-(1,1)，再由 CTM 映射到容器坐标系。
@@ -1406,9 +1444,9 @@ public static class OfdPageRenderer
             // 图像位置/缩放全错。对齐 Java AWTMaker.writeImage 的 scale(1/w, 1/h) 处理。
             canvas.Save();
             var norm = SKMatrix.Concat(canvas.TotalMatrix,
-                SKMatrix.CreateScale(1f / bmp.Width, 1f / bmp.Height));
+                SKMatrix.CreateScale(1f / drawBmp.Width, 1f / drawBmp.Height));
             canvas.SetMatrix(norm);
-            canvas.DrawBitmap(bmp, 0, 0, alphaPaint);
+            canvas.DrawBitmap(drawBmp, 0, 0, alphaPaint);
             canvas.Restore();
         }
         else
@@ -1417,8 +1455,35 @@ public static class OfdPageRenderer
             // 比 Java 直接画成 1×1 像素更符合预期。
             float w = boundary is not null ? (float)boundary.Width : bmp.Width;
             float h = boundary is not null ? (float)boundary.Height : bmp.Height;
-            canvas.DrawBitmap(bmp, new SKRect(0, 0, w, h), alphaPaint);
+            canvas.DrawBitmap(drawBmp, new SKRect(0, 0, w, h), alphaPaint);
         }
+        }
+        finally
+        {
+            placeholder?.Dispose();
+        }
+    }
+
+    /// <summary>把 OFD 的 Format 属性归一化为 SVG data URI 的 MIME 类型。</summary>
+    private static string NormalizeSvgImageFormat(string? format, byte[] raw)
+    {
+        // 魔数兜底（Format 缺失/不规范时仍产出可显示的 SVG）
+        if (raw.Length >= 3 && raw[0] == 0xFF && raw[1] == 0xD8 && raw[2] == 0xFF) return "jpeg";
+        if (raw.Length >= 8 && raw[0] == 0x89 && raw[1] == 0x50 && raw[2] == 0x4E && raw[3] == 0x47)
+            return "png";
+        if (raw.Length >= 6 && (raw[0] == 0x47 && raw[1] == 0x49 && raw[2] == 0x46)) return "gif";
+        if (raw.Length >= 12 && raw[0] == 0x52 && raw[1] == 0x49 && raw[2] == 0x46 && raw[3] == 0x46)
+            return raw[8] == 0x57 && raw[9] == 0x45 && raw[10] == 0x42 && raw[11] == 0x50 ? "webp" : "gif";
+        var f = (format ?? "").Trim().ToLowerInvariant();
+        return f switch
+        {
+            "jpg" or "jpeg" => "jpeg",
+            "png" => "png",
+            "gif" => "gif",
+            "bmp" => "bmp",
+            "webp" => "webp",
+            _ => "png", // 未知格式仍用 PNG MIME；字节原样嵌入，多数查看器按魔数识别
+        };
     }
 
     // ── 辅助 ────────────────────────────────────────────────

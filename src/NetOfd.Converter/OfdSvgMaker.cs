@@ -2,6 +2,7 @@ using NetOfd.Reader;
 using NetOfd.Reader.Model;
 using SkiaSharp;
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace NetOfd.Converter;
 
@@ -111,7 +112,46 @@ public class OfdSvgMaker : IDisposable
                 _annots, ResolveTemplates(page), stamps, svgCanvas: true);
         }
 
-        return Encoding.UTF8.GetString(ms.ToArray());
+        string svg = Encoding.UTF8.GetString(ms.ToArray());
+        if (Options.SvgImagePassthrough && OfdPageRenderer.EndSvgImageRecords() is { } records)
+            svg = ReplaceImageHrefs(svg, records);
+        return svg;
+    }
+
+    /// <summary>
+    /// 把 SKSvgCanvas 生成的全透明占位 &lt;image&gt; 的 data URI 替换为 OFD 原始图片字节。
+    /// <para>
+    /// 占位与真实位图同尺寸，defs/use 的几何完全一致；替换只改 href 文本，
+    /// 因此产物与"Skia 重编码"方案的画面几何/像素一致，但体积/耗时大幅下降。
+    /// </para>
+    /// </summary>
+    private static string ReplaceImageHrefs(
+        string svg,
+        List<(string Format, byte[] Data)> records)
+    {
+        if (records.Count == 0) return svg;
+
+        // SKSvgCanvas 每次 DrawBitmap 生成一个 <image> defs，顺序与绘制调用一致；
+        // 渲染器按同一顺序记录原始字节，因此按出现顺序一一替换即可。
+        // 用 IndexOf + StringBuilder 手工定位，避免 Regex.Replace 超长 replacement 的坑。
+        const string oldPrefix = "data:image/png;base64,";
+        var sb = new StringBuilder(svg.Length);
+        int pos = 0, idx = 0;
+        while (idx < records.Count)
+        {
+            int start = svg.IndexOf(oldPrefix, pos, StringComparison.Ordinal);
+            if (start < 0) break;
+            int end = svg.IndexOf('"', start + oldPrefix.Length);
+            if (end < 0) break;
+            var rec = records[idx++];
+            sb.Append(svg, pos, start - pos);
+            sb.Append("data:image/").Append(rec.Format).Append(";base64,")
+              .Append(Convert.ToBase64String(rec.Data));
+            pos = end;
+        }
+        if (idx == 0) return svg;
+        sb.Append(svg, pos, svg.Length - pos);
+        return sb.ToString();
     }
 
     private List<AnnotionEntity>? _annots;

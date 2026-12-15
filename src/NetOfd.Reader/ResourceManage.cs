@@ -38,7 +38,12 @@ public class ResourceManage
     private Dictionary<long, CT_MultiMedia>? _multiMediaMap;
     private Dictionary<long, CT_ColorSpace>? _colorSpaceMap;
     private Dictionary<long, CT_DrawParam>? _drawParamMap;
+    /// <summary>绘制参数继承链解析缓存（对齐 Java GraphicsStateResolver.chainCache）。</summary>
+    private System.Collections.Concurrent.ConcurrentDictionary<long, DrawParamResolution>? _drawParamResolvedCache;
     private Dictionary<long, CT_VectorG>? _compositeMap;
+
+    /// <summary>解析结果包装：使 ConcurrentDictionary 可缓存"未找到"(null)结果。</summary>
+    private readonly record struct DrawParamResolution(CT_DrawParam? Value);
 
     /// <summary>已枚举的资源文件清单（惰性构建，一次）</summary>
     private List<ResFile>? _resFiles;
@@ -452,7 +457,14 @@ public class ResourceManage
     /// 返回的合并结果不写入资源池。
     /// </summary>
     public CT_DrawParam? GetDrawParamResolved(STRefID? id)
-        => DrawParamResolver.Resolve(GetDrawParamMap().Values, id);
+    {
+        if (id is null) return null;
+        long key = (long)id;
+        _drawParamResolvedCache ??= new System.Collections.Concurrent.ConcurrentDictionary<long, DrawParamResolution>();
+        // 同一 reader 内资源池稳定；缓存完整继承链结果，避免每个图元重复重建字典。
+        return _drawParamResolvedCache.GetOrAdd(key, k =>
+            new DrawParamResolution(DrawParamResolver.Resolve(GetDrawParamMap().Values, new STRefID(k)))).Value;
+    }
 
     // ── 矢量图像资源（CompositeGraphicUnit：复合对象引用）─────
 
