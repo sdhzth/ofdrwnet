@@ -4,6 +4,19 @@ using System.IO.Compression;
 
 namespace NetOfd.Converter;
 
+/// <summary>PNG 颜色模式（图像导出 FastPng 路径）。</summary>
+public enum PngColorMode
+{
+    /// <summary>Skia RGBA8 编码（默认，最快；含 alpha 通道）。</summary>
+    Rgba,
+    /// <summary>
+    /// 纯托管 24 位真彩色（color type 2，无 alpha），体积比 RGBA8 小 40–60%，
+    /// 跨平台零 native 依赖；仅当整页不透明时生效，否则自动回退 Rgba。编码约慢 2×。
+    /// 对齐 Java TYPE_INT_RGB + ImageIO.write 与 ofdgo KnownOpaque。
+    /// </summary>
+    TrueColor,
+}
+
 /// <summary>PNG 行滤波策略（图像导出 FastPng 路径）。</summary>
 public enum PngFilterStrategy
 {
@@ -89,6 +102,14 @@ public class ImageExporter : IDisposable
     /// 像素<b>逐像素完全一致</b>；文字页体积略小、照片页涨 24–34%，总体积约 +16%。</para>
     /// </summary>
     public PngFilterStrategy PngFilter { get; set; } = PngFilterStrategy.Speed;
+
+    /// <summary>
+    /// PNG 颜色模式，默认 <see cref="PngColorMode.Rgba"/>（Skia 原生，最快）。
+    /// <para>设为 <see cref="PngColorMode.TrueColor"/> 时，对<b>完全不透明</b>的页面使用纯托管
+    /// 24 位真彩色编码（无 alpha、体积约小 40–60%）；检测到任何透明像素则自动回退 Rgba 路径。
+    /// 该选项独立于 <see cref="FastPng"/>，对 PNG 输出始终生效。</para>
+    /// </summary>
+    public PngColorMode PngColor { get; set; } = PngColorMode.Rgba;
 
     /// <summary>
     /// 从文件路径创建导出器。
@@ -241,7 +262,14 @@ public class ImageExporter : IDisposable
     {
         var format = ToImageFormat(_imageType);
         byte[] encoded;
-        if (format == SKEncodedImageFormat.Png && FastPng)
+        if (format == SKEncodedImageFormat.Png && PngColor == PngColorMode.TrueColor
+            && TrueColorPngEncoder.IsOpaque(bitmap))
+        {
+            // 纯托管 24 位真彩色：无 alpha 通道、体积更小，跨平台零 native 依赖。
+            // 仅在整页不透明时启用，否则回退下方 Skia 路径以保留透明信息。
+            encoded = TrueColorPngEncoder.Encode(bitmap);
+        }
+        else if (format == SKEncodedImageFormat.Png && FastPng)
         {
             using var pix = bitmap.PeekPixels();
             var pngOpts = PngFilter == PngFilterStrategy.Speed
