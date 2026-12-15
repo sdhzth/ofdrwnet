@@ -26,6 +26,31 @@ public class KeywordExtractor
 {
     private readonly OFDReader _reader;
 
+    // 页级 TextCode 索引缓存（对齐 ofdgo ofdgo_search.go）：同一 reader 反复检索时，
+    // 避免每页 Content.xml 图层与 DeltaX/DeltaY 的重复解析。按 reader 弱引用持有，随其回收。
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<OFDReader, PageIndex> s_index = new();
+    private static volatile bool s_useIndexCache;
+
+    /// <summary>
+    /// 是否启用页级文本索引缓存（进程级开关，默认 false 保持原行为）。
+    /// 开启后同一 <see cref="OFDReader"/> 的多次检索复用已解析的每页 TextCode 上下文，显著提升重复搜索性能。
+    /// 文档内容若在 reader 生命周期内被修改，需调用 <see cref="ClearIndexCache(OFDReader?)"/>。
+    /// </summary>
+    public static bool UseIndexCache { get => s_useIndexCache; set => s_useIndexCache = value; }
+
+    /// <summary>清除索引缓存；传入 reader 则只清该文档，null 清全部。</summary>
+    public static void ClearIndexCache(OFDReader? reader = null)
+    {
+        if (reader is null) s_index.Clear();
+        else s_index.Remove(reader);
+    }
+
+    private sealed class PageIndex
+    {
+        public readonly System.Collections.Concurrent.ConcurrentDictionary<int, List<CodeCtx>> Pages = new();
+        public long Hits, Misses;
+    }
+
     public KeywordExtractor(OFDReader reader)
     {
         _reader = reader ?? throw new ArgumentNullException(nameof(reader));
@@ -65,27 +90,29 @@ public class KeywordExtractor
         }
 
         // 1) 收集全部 TextCode 上下文（页序 → 层序[正文 + 模板] → TextCode 序，对齐 Java）
+        //    开启索引缓存时逐页复用已解析结果（只读快照，主循环不修改 ctxs 内容）
+        PageIndex? index = s_useIndexCache ? s_index.GetValue(reader, _ => new PageIndex()) : null;
         var ctxs = new List<CodeCtx>();
         for (int page = 1; page <= pageCount; page++)
         {
             if (pageFilter is not null && !pageFilter.Contains(page)) continue;
 
-            var po = reader.GetPageByNum(page);
-            var layers = new List<CTLayer>();
-            var content = po.Content;
-            if (content is not null) layers.AddRange(content.GetLayers());
-
-            // 模板页层（Java 顺序：正文层之后追加各模板引用层）
-            foreach (var tpl in po.GetTemplates())
+            List<CodeCtx>? pageCtxs = null;
+            if (index is not null && index.Pages.TryGetValue(page, out var cached))
             {
-                if (tpl.TemplateID is null) continue;
-                var entity = reader.GetTemplate(tpl.TemplateID.Value.ToString());
-                var tplContent = entity?.Page.Content;
-                if (tplContent is not null) layers.AddRange(tplContent.GetLayers());
+                pageCtxs = cached;
+                Interlocked.Increment(ref index.Hits);
             }
-
-            foreach (var layer in layers)
-                Collect(ctxs, layer, page);
+            if (pageCtxs is null)
+            {
+                pageCtxs = CollectPage(reader, page);
+                if (index is not null)
+                {
+                    index.Pages[page] = pageCtxs;
+                    Interlocked.Increment(ref index.Misses);
+                }
+            }
+            ctxs.AddRange(pageCtxs);
         }
 
         // 2) 主循环：完整包含 / 前缀断词 / 后缀断词三类匹配（对齐 Java 逐 TextCode 检索）
@@ -426,6 +453,25 @@ public class KeywordExtractor
             maxY = Math.Max(maxY, b.TopLeftY + b.Height);
         }
         return new STBox(minX, minY, maxX - minX, maxY - minY);
+    }
+
+    /// <summary>收集单页（正文 + 模板）全部 TextCode 上下文，供索引缓存复用。</summary>
+    private static List<CodeCtx> CollectPage(OFDReader reader, int page)
+    {
+        var sink = new List<CodeCtx>();
+        var po = reader.GetPageByNum(page);
+        var layers = new List<CTLayer>();
+        var content = po.Content;
+        if (content is not null) layers.AddRange(content.GetLayers());
+        foreach (var tpl in po.GetTemplates())
+        {
+            if (tpl.TemplateID is null) continue;
+            var entity = reader.GetTemplate(tpl.TemplateID.Value.ToString());
+            var tplContent = entity?.Page.Content;
+            if (tplContent is not null) layers.AddRange(tplContent.GetLayers());
+        }
+        foreach (var layer in layers) Collect(sink, layer, page);
+        return sink;
     }
 
     /// <summary>收集图层中的 TextCode 上下文（GetGraphicObjects 已递归展开嵌套 PageBlock，保文档序）。</summary>

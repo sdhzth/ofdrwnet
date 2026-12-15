@@ -112,6 +112,13 @@ public class ImageExporter : IDisposable
     public PngColorMode PngColor { get; set; } = PngColorMode.Rgba;
 
     /// <summary>
+    /// 已编码页面字节缓存（可选，对齐 ofdgo render_cache 的"缓存最终产物"策略）。
+    /// 命中后整页渲染 + 编码全部跳过，直接写文件；同一文档按不同参数重复导出时收益最大。
+    /// <para>默认 null（不缓存）。缓存实例可跨 ImageExporter 共享（key 含全部影响字节的参数）。</para>
+    /// </summary>
+    public EncodedPageCache? EncodedCache { get; set; }
+
+    /// <summary>
     /// 从文件路径创建导出器。
     /// </summary>
     /// <param name="ofdPath">OFD 文件路径</param>
@@ -171,13 +178,20 @@ public class ImageExporter : IDisposable
         var result = new List<string>();
         foreach (var idx in list)
         {
+            string path = Path.Combine(_outDir, $"{idx}.{_imageType}");
+            // 缓存命中：整页渲染 + 编码全部跳过
+            if (TryCachedBytes(idx) is { } cached)
+            {
+                File.WriteAllBytes(path, cached);
+                result.Add(path);
+                continue;
+            }
             var bitmap = _maker.MakePage(idx, _opts);
             if (bitmap is null) continue;
 
-            string path = Path.Combine(_outDir, $"{idx}.{_imageType}");
             try
             {
-                SaveImage(bitmap, path);
+                File.WriteAllBytes(path, EncodeAndCache(bitmap, idx));
                 result.Add(path);
             }
             finally
@@ -211,19 +225,19 @@ public class ImageExporter : IDisposable
                 semaphore.Wait();
                 try
                 {
-                    // 共享预热完成的渲染器：reader 与注释列表均已填充，并行阶段所有访问只读。
-                    var bitmap = _maker.MakePage(idx, _opts);
-                    if (bitmap is null) return;
                     string path = Path.Combine(_outDir, $"{idx}.{_imageType}");
-                    try
+                    // 缓存命中：整页渲染 + 编码全部跳过
+                    if (TryCachedBytes(idx) is { } cached)
                     {
-                        SaveImage(bitmap, path);
+                        File.WriteAllBytes(path, cached);
                         results[idx] = path;
+                        return;
                     }
-                    finally
-                    {
-                        bitmap.Dispose();
-                    }
+                    // 共享预热完成的渲染器：reader 与注释列表均已填充，并行阶段所有访问只读。
+                    using var bitmap = _maker.MakePage(idx, _opts);
+                    if (bitmap is null) return;
+                    File.WriteAllBytes(path, EncodeAndCache(bitmap, idx));
+                    results[idx] = path;
                 }
                 finally
                 {
@@ -258,7 +272,15 @@ public class ImageExporter : IDisposable
         GC.SuppressFinalize(this);
     }
 
-    private void SaveImage(SKBitmap bitmap, string path)
+    /// <summary>编码缓存键（含所有影响最终字节的参数）。</summary>
+    private EncodedPageKey CacheKey(int idx) => new(
+        idx, _imageType, _opts.PPM, FastPng, PngFilter, PngColor,
+        _opts.PdfTextAsPath, _opts.SvgTextAsPath, _opts.SvgImagePassthrough);
+
+    private byte[]? TryCachedBytes(int idx)
+        => EncodedCache?.TryGet(CacheKey(idx));
+
+    private byte[] EncodeAndCache(SKBitmap bitmap, int idx)
     {
         var format = ToImageFormat(_imageType);
         byte[] encoded;
@@ -290,7 +312,8 @@ public class ImageExporter : IDisposable
         byte[] withMeta = ImageMetadata.WithDpi(encoded, format, _opts.PPM);
         if (format == SKEncodedImageFormat.Png)
             withMeta = ImageMetadata.WithSoftwareTag(withMeta, "NetOfd/1.x (ofdrw-net port)");
-        File.WriteAllBytes(path, withMeta);
+        EncodedCache?.Put(CacheKey(idx), withMeta);
+        return withMeta;
     }
 
     private static string NormalizeType(string type)

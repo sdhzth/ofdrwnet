@@ -18,6 +18,15 @@ public class OfdImageMaker : IDisposable
     private List<AnnotionEntity>? _annots;
     private bool _disposed;
 
+    /// <summary>
+    /// 页级位图缓存（可选）。设置后 <see cref="MakePage"/> 对相同页码 + 相同渲染参数复用已渲染位图，
+    /// 省去整页图元解析与绘制。返回值为副本，调用方可安全 Dispose。
+    /// <para>默认 null（不缓存）。可用 <c>new RenderCache()</c> 开启，默认 256MB 预算 / 最多 64 页。
+    /// 注意：位图拷贝成本接近重渲染，普通页收益有限；若是重复导出场景，应改用
+    /// <see cref="ImageExporter.EncodedCache"/>（缓存最终编码字节，收益更大）。</para>
+    /// </summary>
+    public RenderCache? Cache { get; set; }
+
     public OfdImageMaker(string ofdPath)
     {
         _reader = new OFDReader(ofdPath);
@@ -82,6 +91,10 @@ public class OfdImageMaker : IDisposable
     public SKBitmap? MakePage(int pageIndex, ConverterOptions? opts = null)
     {
         opts ??= new ConverterOptions();
+        RenderCacheKey key = new(pageIndex, opts.PPM, opts.TextSizeScale, (uint)opts.Background, opts.AntiAlias);
+        if (Cache is { } cache && cache.TryGet(key) is { } hit)
+            return hit;
+
         var page = _reader.GetPage(pageIndex);
         if (page is null) return null;
 
@@ -93,7 +106,10 @@ public class OfdImageMaker : IDisposable
         // 页面内容文件根节点通常不带 ID，须经 GetPageObjectId（1-based）获取。
         var pageId = _reader.GetPageObjectId(pageIndex + 1)?.Value.ToString();
         var stamps = StampExtractor.ExtractForPage(_reader, pageId);
-        return OfdPageRenderer.Render(page, _reader.GetResourceManager(), w, h, opts, _annots, ResolveTemplates(page), stamps);
+        var bitmap = OfdPageRenderer.Render(page, _reader.GetResourceManager(), w, h, opts, _annots, ResolveTemplates(page), stamps);
+        if (Cache is { } outCache && bitmap is not null)
+            outCache.Put(key, bitmap);
+        return bitmap;
     }
 
     /// <summary>

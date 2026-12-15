@@ -43,6 +43,13 @@ public class ContentExtractor
     private readonly OFDReader _reader;
     private readonly IExtractorFilter? _filter;
 
+    /// <summary>
+    /// 可选的页文本缓存。设置后 <see cref="GetPageContent"/> 对<b>无过滤器</b>的页面复用已抽取文本；
+    /// 带 <see cref="IExtractorFilter"/> 时结果可能被改写，自动绕过缓存。
+    /// <para>默认 null（不缓存）。同一个 <see cref="OFDReader"/> 的多个抽取器可共享一个缓存实例。</para>
+    /// </summary>
+    public PageTextCache? Cache { get; set; }
+
     /// <summary>构造文字抽取器</summary>
     /// <param name="reader">OFD 解析器</param>
     public ContentExtractor(OFDReader reader) : this(reader, null)
@@ -71,12 +78,23 @@ public class ContentExtractor
     /// <param name="skipBlank">是否丢弃 null/纯空白片段；Java 默认不过滤，此处默认 true</param>
     public List<string> GetPageContent(int pageNum, bool skipBlank = true)
     {
+        // 缓存仅对无过滤器的默认抽取生效；skipBlank 参与缓存键语义——用带标记的 key 区分
+        var cache = Cache;
+        bool cacheable = cache is not null && _filter is null;
+        int cacheKey = pageNum * 2 + (skipBlank ? 1 : 0);
+        if (cacheable && cache!.TryGet(cacheKey) is { } hit) return hit;
+
         var res = new List<string>();
         var content = RequirePage(pageNum).Content;
-        if (content is null) return res;
+        if (content is null)
+        {
+            if (cacheable) cache!.Put(cacheKey, res);
+            return res;
+        }
 
         foreach (var layer in content.GetLayersInZOrder())
             CollectText(layer, res, skipBlank);
+        if (cacheable) cache!.Put(cacheKey, res);
         return res;
     }
 
