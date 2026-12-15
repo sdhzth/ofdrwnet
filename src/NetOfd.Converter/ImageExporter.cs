@@ -258,8 +258,11 @@ public class ImageExporter : IDisposable
             if (data2 is null) throw new InvalidOperationException("图像编码失败");
             encoded = data2.ToArray();
         }
-        // 写入 DPI 元数据（PNG pHYs / JPEG JFIF APP0），仅改元数据、不动像素
-        File.WriteAllBytes(path, ImageMetadata.WithDpi(encoded, format, _opts.PPM));
+        // 写入元数据（仅改元数据、不动像素）：PNG pHYs + Software tEXt；JPEG JFIF APP0
+        byte[] withMeta = ImageMetadata.WithDpi(encoded, format, _opts.PPM);
+        if (format == SKEncodedImageFormat.Png)
+            withMeta = ImageMetadata.WithSoftwareTag(withMeta, "NetOfd/1.x (ofdrw-net port)");
+        File.WriteAllBytes(path, withMeta);
     }
 
     private static string NormalizeType(string type)

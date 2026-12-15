@@ -73,6 +73,39 @@ internal static class ImageMetadata
         return result;
     }
 
+    /// <summary>
+    /// 为 PNG 写入标准 <c>tEXt</c> 文本块（keyword=Software，value=生成器标识），
+    /// 对齐 ofdgo 的 ofdPNGTextChunks。块插入在 IHDR 之后、IDAT 之前，像素不变。
+    /// </summary>
+    public static byte[] WithSoftwareTag(byte[] png, string value)
+    {
+        if (png.Length < 33 || !png.AsSpan(0, 8).SequenceEqual(PngSignature)) return png;
+        if (!png.AsSpan(12, 4).SequenceEqual("IHDR"u8)) return png;
+        if (string.IsNullOrWhiteSpace(value)) return png;
+        if (FindPngChunk(png, "tEXt"u8) >= 0) return png; // 已有文本块则不重复写
+
+        // tEXt 数据：keyword \0 value（均为 Latin-1/ASCII）；Software 固定 ASCII
+        byte[] valueBytes = System.Text.Encoding.ASCII.GetBytes(value);
+        int dataLen = "Software"u8.Length + 1 + valueBytes.Length;
+        int chunkLen = 12 + dataLen; // 4 len + 4 type + data + 4 crc
+        // 插在 IDAT 之前（pHYs 之后），保持 pHYs 紧跟 IHDR 的既有布局
+        int insertAt = FindPngChunk(png, "IDAT"u8);
+        if (insertAt < 0) insertAt = 33 + 12 + 9; // 兜底：pHYs 之后
+        int typeStart = insertAt - 4; // IDAT 长度字段起点
+        var result = new byte[png.Length + chunkLen];
+        png.AsSpan(0, typeStart).CopyTo(result);
+        int p = typeStart;
+        BinaryPrimitives.WriteInt32BigEndian(result.AsSpan(p, 4), dataLen); p += 4;
+        "tEXt"u8.CopyTo(result.AsSpan(p, 4)); p += 4;
+        "Software"u8.CopyTo(result.AsSpan(p, "Software"u8.Length)); p += "Software"u8.Length;
+        result[p++] = 0;
+        valueBytes.CopyTo(result.AsSpan(p)); p += valueBytes.Length;
+        uint crc = Crc32(result.AsSpan(typeStart + 4, 4 + dataLen)); // type + data
+        BinaryPrimitives.WriteUInt32BigEndian(result.AsSpan(p, 4), crc);
+        png.AsSpan(typeStart).CopyTo(result.AsSpan(typeStart + chunkLen));
+        return result;
+    }
+
     /// <summary>定位 PNG 块类型起始偏移（跳过 4 字节长度），不存在返回 -1。</summary>
     private static int FindPngChunk(byte[] png, ReadOnlySpan<byte> type)
     {
