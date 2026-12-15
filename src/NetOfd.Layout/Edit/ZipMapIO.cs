@@ -112,30 +112,37 @@ internal static class ZipMapIO
         }
     }
 
-    public static void WriteZip(string path, Dictionary<string, byte[]> map)
+    public static void WriteZip(string path, Dictionary<string, byte[]> map, CompressionOptions? compression = null)
     {
         if (File.Exists(path)) File.Delete(path);
         using var za = ZipFile.Open(path, ZipArchiveMode.Create);
-        foreach (var kv in map)
-            WriteEntry(za, kv.Key, kv.Value);
+        WriteEntries(za, map, compression);
     }
 
-    public static byte[] WriteZipToBytes(Dictionary<string, byte[]> map)
+    public static byte[] WriteZipToBytes(Dictionary<string, byte[]> map, CompressionOptions? compression = null)
     {
         using var ms = new MemoryStream();
         using (var za = new ZipArchive(ms, ZipArchiveMode.Create, true))
         {
-            foreach (var kv in map)
-                WriteEntry(za, kv.Key, kv.Value);
+            WriteEntries(za, map, compression);
         }
         return ms.ToArray();
     }
 
-    private static void WriteEntry(ZipArchive za, string name, byte[] content)
+    private static void WriteEntries(ZipArchive za, Dictionary<string, byte[]> map, CompressionOptions? compression)
     {
-        var e = za.CreateEntry(name);
-        using var s = e.Open();
-        s.Write(content, 0, content.Length);
+        var opt = compression ?? CompressionOptions.Unchanged;
+        foreach (var kv in map)
+        {
+            byte[] content = kv.Value;
+            // 仅有损模式重编码图片；无损模式图片字节原样，仅提升 ZIP 级别（不引入任何额外损失）
+            if (opt.Mode == OfdCompressionMode.Lossy)
+                content = ImageCompressor.TryRecompress(kv.Key, kv.Value, opt) ?? kv.Value;
+            var e = za.CreateEntry(kv.Key, opt.Mode == OfdCompressionMode.Unchanged
+                ? System.IO.Compression.CompressionLevel.Optimal : opt.ZipLevel);
+            using var s = e.Open();
+            s.Write(content, 0, content.Length);
+        }
     }
 
     private static byte[] ReadAll(Stream s)

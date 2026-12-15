@@ -167,8 +167,15 @@ public sealed class OfdEditSession : IDisposable
     /// <summary>写回为 OFD 字节。会话仍可继续使用（继续编辑后再次 Save）。</summary>
     public byte[] Save() => ZipMapIO.WriteZipToBytes(_map);
 
+    /// <summary>写回为 OFD 字节，按 <paramref name="compression"/> 对图片与 ZIP 做输出压缩。</summary>
+    public byte[] Save(CompressionOptions compression) => ZipMapIO.WriteZipToBytes(_map, compression);
+
     /// <summary>写回至指定路径。</summary>
     public void Save(string outputPath) => ZipMapIO.WriteZip(outputPath, _map);
+
+    /// <summary>写回至指定路径，按 <paramref name="compression"/> 做输出压缩。</summary>
+    public void Save(string outputPath, CompressionOptions compression)
+        => ZipMapIO.WriteZip(outputPath, _map, compression);
 
     // ── 内部 ─────────────────────────────────────────────────────
 
