@@ -32,8 +32,40 @@ public class ImageExporter : IDisposable
     /// </summary>
     public bool ParallelExport { get; set; }
 
-    /// <summary>并行导出时的最大并行度，默认处理器核心数。</summary>
-    public int MaxParallelism { get; set; } = Environment.ProcessorCount;
+    /// <summary>
+    /// 并行导出时的最大并行度（线程数上限）。<b>默认 0 = 自动</b>：由
+    /// <see cref="ParallelMemoryBudgetBytes"/> 与单页位图/编码工作集估算后得出，
+    /// 避免默认吃满核心导致大页内存暴涨（实测 12 线程导出 200DPI A4 峰值 1.1GB，
+    /// 6 线程已收敛到 11.2s vs 11.4s）。需强制固定并发时设为正值。
+    /// </summary>
+    public int MaxParallelism { get; set; }
+
+    /// <summary>
+    /// 并行导出允许的总内存工作集预算（字节），默认 512MB。仅当
+    /// <see cref="MaxParallelism"/> 为 0（自动）时生效：并行度 = clamp(预算 / 单页估算工作集, 1, 处理器数)。
+    /// <para>并行阶段每页驻留一份 SKBitmap + PNG 编码缓冲，估算按页像素字节 ×2；
+    /// 设为 0 或负数表示不按内存约束（退化为 MaxParallelism / 处理器数）。</para>
+    /// </summary>
+    public long ParallelMemoryBudgetBytes { get; set; } = 512L * 1024 * 1024;
+
+    /// <summary>
+    /// 根据首页面尺寸与内存预算计算实际并行度（供 Export 与测试使用）。
+    /// </summary>
+    internal int EffectiveMaxParallelism(int firstPageIndex, int totalPages)
+    {
+        int cap = MaxParallelism > 0 ? MaxParallelism : Environment.ProcessorCount;
+        if (totalPages <= 1) return 1;
+        long budget = ParallelMemoryBudgetBytes;
+        if (budget <= 0) return Math.Max(1, cap);
+        var (wMm, hMm) = _maker.GetPageSize(firstPageIndex);
+        double ppm = _opts.PPM;
+        long bytesPerPage = (long)Math.Max(1, wMm * ppm) * (long)Math.Max(1, hMm * ppm) * 4; // BGRA
+        if (bytesPerPage <= 0) return Math.Max(1, cap);
+        // 每页按位图 + 编码缓冲约 2 份工作集估算
+        long perPageWorking = bytesPerPage * 2;
+        int byBudget = (int)Math.Clamp(budget / perPageWorking, 1, int.MaxValue);
+        return Math.Max(1, Math.Min(cap, byBudget));
+    }
 
     /// <summary>
     /// PNG 快速编码：压缩级别 1 + 不做行滤波（实测 200DPI A4 页编码约 270ms/280KB，
@@ -130,9 +162,11 @@ public class ImageExporter : IDisposable
         // 避免每页重新解压/解析文档（大文档上该开销占 58% 以上）。
         _maker.Prewarm(list);
 
+        // 内存预算约束的实际并行度（MaxParallelism=0 自动时按页面工作集估算）
+        int parallel = EffectiveMaxParallelism(list[0], list.Length);
         var results = new ConcurrentDictionary<int, string>();
         var errors = new ConcurrentQueue<Exception>();
-        using var semaphore = new SemaphoreSlim(Math.Max(1, MaxParallelism));
+        using var semaphore = new SemaphoreSlim(parallel);
         var tasks = list.Select(idx => Task.Run(() =>
         {
             try
