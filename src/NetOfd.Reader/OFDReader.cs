@@ -26,9 +26,11 @@ namespace NetOfd.Reader;
 /// string text = reader.GetPageText(0);
 /// </code>
 /// </summary>
-public class OFDReader : IDisposable
+public partial class OFDReader : IDisposable
 {
     private readonly OFDDir _ofdDir;
+    /// <summary>当前 DocBody 在 OFD.xml 中的序号（便捷 DocInfo/Versions 查询用）。</summary>
+    private int _docIndex;
     private DocDir? _docDir;
     private Document? _document;
     private ResourceManage? _resMgt;
@@ -80,6 +82,7 @@ public class OFDReader : IDisposable
         // 初始化资源定位器与资源管理器
         _rl = new ResourceLocator(_ofdDir, _docDir);
         _resMgt = new ResourceManage(_docDir, _document);
+        _docIndex = 0;
     }
 
     // ── 基本信息 ─────────────────────────────────────────────
@@ -149,6 +152,7 @@ public class OFDReader : IDisposable
             ?? throw new BadOFDException($"找不到 {docDirName}/Document.xml");
         _rl = new ResourceLocator(_ofdDir, _docDir);
         _resMgt = new ResourceManage(_docDir, _document);
+        _docIndex = docIndex;
         return _document;
     }
 
@@ -164,6 +168,7 @@ public class OFDReader : IDisposable
         var oldDocument = _document;
         var oldRl = _rl;
         var oldResMgt = _resMgt;
+        var oldDocIndex = _docIndex;
         try
         {
             return CdDoc(docIndex);
@@ -174,6 +179,7 @@ public class OFDReader : IDisposable
             _document = oldDocument;
             _rl = oldRl;
             _resMgt = oldResMgt;
+            _docIndex = oldDocIndex;
         }
     }
 

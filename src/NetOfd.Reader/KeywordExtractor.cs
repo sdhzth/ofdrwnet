@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.RegularExpressions;
 using NetOfd.Core.BasicStructure.PageObj;
 using NetOfd.Core.BasicStructure.PageObj.Layer;
 using NetOfd.Core.BasicType;
@@ -162,6 +163,170 @@ public class KeywordExtractor
     public List<KeywordPosition> FindKeyword(string keyword, int[] pages)
         => GetKeywordPositionList(_reader, keyword, pages);
 
+    // ── 增强搜索（SearchOptions）─────────────────────────────────
+
+    /// <summary>按选项查找关键字（全部页）。</summary>
+    public List<KeywordPosition> FindKeywordWithOptions(string keyword, SearchOptions options)
+        => FindKeywordWithOptions(_reader ?? throw new ArgumentNullException(nameof(_reader)), keyword, options, null);
+
+    /// <summary>按选项查找关键字（指定页，页码从 1 开始）。</summary>
+    public List<KeywordPosition> FindKeywordWithOptions(string keyword, SearchOptions options, int[] pages)
+        => FindKeywordWithOptions(_reader ?? throw new ArgumentNullException(nameof(_reader)), keyword, options, pages);
+
+    /// <summary>按选项查找关键字（全部页，静态入口）。</summary>
+    public static List<KeywordPosition> FindKeywordWithOptions(OFDReader reader, string keyword, SearchOptions options)
+        => FindKeywordWithOptions(reader, keyword, options, null);
+
+    /// <summary>
+    /// 按选项查找关键字（静态入口，页码从 1 开始）。
+    /// <para>增强项（正则 / 忽略大小写 / 全词）作用于单个 TextCode 内；
+    /// 跨 TextCode 断词沿用原有精确逻辑，仅在「区分大小写 + 非正则 + 非全词 + CrossLine=true」时追加。</para>
+    /// </summary>
+    public static List<KeywordPosition> FindKeywordWithOptions(
+        OFDReader reader, string keyword, SearchOptions options, int[]? pages)
+    {
+        if (reader is null) throw new ArgumentNullException(nameof(reader));
+        var result = new List<KeywordPosition>();
+        options ??= new SearchOptions();
+        if (string.IsNullOrWhiteSpace(keyword)) return result;
+
+        int pageCount = reader.GetPageCount();
+        HashSet<int>? pageFilter = null;
+        if (pages is { Length: > 0 })
+        {
+            foreach (int p in pages)
+                if (p < 1 || p > pageCount)
+                    throw new ArgumentException($"页码不正确，支持范围[1-{pageCount}]", nameof(pages));
+            pageFilter = new HashSet<int>(pages);
+        }
+
+        var ctxs = CollectContexts(reader, pageCount, pageFilter);
+        var seen = new HashSet<(int, double, double, double, double)>();
+
+        if (options.Regex)
+        {
+            var regexOptions = RegexOptions.CultureInvariant
+                | (options.CaseSensitive ? RegexOptions.None : RegexOptions.IgnoreCase);
+            var regex = new Regex(keyword, regexOptions, options.RegexTimeout);
+            foreach (var ctx in ctxs)
+            {
+                string content = ctx.Code.Text ?? string.Empty;
+                if (content.Length == 0) continue;
+                foreach (Match match in regex.Matches(content))
+                {
+                    if (match.Length == 0) continue;
+                    if (options.WholeWord && !IsWholeWord(content, match.Index, match.Length)) continue;
+                    AddMatchAt(match.Value, ctx, match.Index, match.Length, result, seen);
+                }
+            }
+            return result;
+        }
+
+        var comparison = options.CaseSensitive
+            ? StringComparison.Ordinal
+            : StringComparison.OrdinalIgnoreCase;
+        for (int i = 0; i < ctxs.Count; i++)
+        {
+            var ctx = ctxs[i];
+            string content = ctx.Code.Text ?? string.Empty;
+            if (content.Length == 0) continue;
+
+            int idx = content.IndexOf(keyword, comparison);
+            while (idx >= 0)
+            {
+                if (!options.WholeWord || IsWholeWord(content, idx, keyword.Length))
+                    AddMatchAt(keyword, ctx, idx, keyword.Length, result, seen);
+                idx = content.IndexOf(keyword, idx + keyword.Length, comparison);
+            }
+        }
+
+        // 断词拼接：只沿用原精确逻辑，避免大小写/全词语义在拼接文本上产生歧义
+        if (options.CrossLine && options.CaseSensitive && !options.WholeWord)
+        {
+            for (int i = 0; i < ctxs.Count; i++)
+            {
+                var ctx = ctxs[i];
+                string content = ctx.Code.Text ?? string.Empty;
+                if (content.Length == 0 || content.IndexOf(keyword, StringComparison.Ordinal) >= 0) continue;
+                if (keyword.StartsWith(content, StringComparison.Ordinal) && i != ctxs.Count - 1)
+                    AddPrefixBreakTextCodeList(keyword, ctxs, i, result, seen);
+                else
+                {
+                    int startIndex = CheckPostfixMatch(content, keyword);
+                    if (startIndex >= 0)
+                        AddPostfixBreakTextCodeList(keyword, ctxs, i, startIndex, result, seen);
+                }
+            }
+        }
+        return result;
+    }
+
+    /// <summary>按 TextCode 内匹配索引与长度计算外接框（供增强搜索使用）。</summary>
+    private static void AddMatchAt(
+        string matchedText, CodeCtx ctx, int index, int length,
+        List<KeywordPosition> result, HashSet<(int, double, double, double, double)> seen)
+    {
+        var text = ctx.Text;
+        if (text.Boundary is null || length <= 0) return;
+        string content = ctx.Code.Text ?? string.Empty;
+        if (index < 0 || index + length > content.Length) return;
+
+        double height = text.Size;
+        var dx = DeltaTool.GetDelta(ctx.Code.DeltaX, content.Length);
+        var dy = DeltaTool.GetDelta(ctx.Code.DeltaY, content.Length);
+        var ctm = text.CTM;
+        KeywordPosition position = ctm is { Count: >= 6 }
+            ? GetCtmKeywordPosition(ctx, index, height, ctm, dx, dy, length)
+            : GetKeywordPosition(ctx, index, height, dx, dy, length);
+        position.Keyword = matchedText;
+        var b = position.Box;
+        var key = (position.Page, Round(b.TopLeftX), Round(b.TopLeftY), Round(b.Width), Round(b.Height));
+        if (seen.Add(key)) result.Add(position);
+    }
+    private static double Round(double v) => Math.Round(v, 4);
+
+    /// <summary>
+    /// 全词边界：命中片段前后均非 ASCII 单词字符（字母/数字/下划线）才算全词。
+    /// <para>仅按 ASCII 判定，避免中文/CJK 被误当作单词内部导致全词搜索在中文文档恒不命中。</para>
+    /// </summary>
+    private static bool IsWholeWord(string content, int start, int length)
+    {
+        static bool IsWord(char c)
+            => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+        if (start > 0 && IsWord(content[start - 1])) return false;
+        int end = start + length;
+        if (end < content.Length && IsWord(content[end])) return false;
+        return true;
+    }
+
+    /// <summary>复用索引缓存的单页上下文收集（不改动原 GetKeywordPositionList 流程）。</summary>
+    private static List<CodeCtx> CollectContexts(OFDReader reader, int pageCount, HashSet<int>? pageFilter)
+    {
+        PageIndex? index = s_useIndexCache ? s_index.GetValue(reader, _ => new PageIndex()) : null;
+        var ctxs = new List<CodeCtx>();
+        for (int page = 1; page <= pageCount; page++)
+        {
+            if (pageFilter is not null && !pageFilter.Contains(page)) continue;
+            List<CodeCtx>? pageCtxs = null;
+            if (index is not null && index.Pages.TryGetValue(page, out var cached))
+            {
+                pageCtxs = cached;
+                Interlocked.Increment(ref index.Hits);
+            }
+            if (pageCtxs is null)
+            {
+                pageCtxs = CollectPage(reader, page);
+                if (index is not null)
+                {
+                    index.Pages[page] = pageCtxs;
+                    Interlocked.Increment(ref index.Misses);
+                }
+            }
+            ctxs.AddRange(pageCtxs);
+        }
+        return ctxs;
+    }
+
     // ── 匹配与合并（对齐 Java 内部方法）─────────────────────────
 
     /// <summary>内容整段包含关键字：计算每处出现的外接矩形。</summary>
@@ -195,6 +360,11 @@ public class KeywordExtractor
     /// <summary>前缀断词：内容是关键字前缀，尝试与后续同页 TextCode 拼接。</summary>
     private static void AddPrefixBreakTextCodeList(
         string keyword, List<CodeCtx> all, int textCodeIndex, List<KeywordPosition> result)
+        => AddPrefixBreakTextCodeList(keyword, all, textCodeIndex, result, null);
+
+    private static void AddPrefixBreakTextCodeList(
+        string keyword, List<CodeCtx> all, int textCodeIndex, List<KeywordPosition> result,
+        HashSet<(int, double, double, double, double)>? seen)
     {
         var ctx = all[textCodeIndex];
         var merge = new List<CodeCtx> { ctx };
@@ -203,12 +373,17 @@ public class KeywordExtractor
         var builder = new StringBuilder();
         foreach (var c in merge) builder.Append(c.Code.Text);
         if (builder.ToString().IndexOf(keyword, StringComparison.Ordinal) >= 0)
-            MergeKeywordPosition(keyword, 0, merge, result);
+            MergeKeywordPosition(keyword, 0, merge, result, seen);
     }
 
     /// <summary>后缀断词：内容尾部与关键字头重合（startIndex 起），尝试与后续拼接。</summary>
     private static void AddPostfixBreakTextCodeList(
         string keyword, List<CodeCtx> all, int textCodeIndex, int startIndex, List<KeywordPosition> result)
+        => AddPostfixBreakTextCodeList(keyword, all, textCodeIndex, startIndex, result, null);
+
+    private static void AddPostfixBreakTextCodeList(
+        string keyword, List<CodeCtx> all, int textCodeIndex, int startIndex, List<KeywordPosition> result,
+        HashSet<(int, double, double, double, double)>? seen)
     {
         var ctx = all[textCodeIndex];
         string tail = (ctx.Code.Text ?? string.Empty)[startIndex..];
@@ -218,7 +393,7 @@ public class KeywordExtractor
         var builder = new StringBuilder();
         foreach (var c in merge) builder.Append(c.Code.Text);
         if (builder.ToString().IndexOf(keyword, StringComparison.Ordinal) >= 0)
-            MergeKeywordPosition(keyword, startIndex, merge, result);
+            MergeKeywordPosition(keyword, startIndex, merge, result, seen);
     }
 
     /// <summary>从下一个 TextCode 起同页自然顺序拼接，直到覆盖关键字或不可能命中。</summary>
@@ -335,6 +510,11 @@ public class KeywordExtractor
     /// <summary>合并跨 TextCode 命中的各段外接框为一个总框（对齐 Java mergeKeywordPosition）。</summary>
     private static void MergeKeywordPosition(
         string keyword, int firstStartIndex, List<CodeCtx> merge, List<KeywordPosition> result)
+        => MergeKeywordPosition(keyword, firstStartIndex, merge, result, null);
+
+    private static void MergeKeywordPosition(
+        string keyword, int firstStartIndex, List<CodeCtx> merge, List<KeywordPosition> result,
+        HashSet<(int, double, double, double, double)>? seen)
     {
         var boxList = new List<STBox>();
         int page = 0, totalLength = 0, keywordLength = keyword.Length;
@@ -406,7 +586,14 @@ public class KeywordExtractor
 
         if (boxList.Count > 0)
         {
-            result.Add(new KeywordPosition { Page = page, Box = MergeBox(boxList), Keyword = keyword });
+            var pos = new KeywordPosition { Page = page, Box = MergeBox(boxList), Keyword = keyword };
+            if (seen is null) result.Add(pos);
+            else
+            {
+                var b = pos.Box;
+                var key = (pos.Page, Round(b.TopLeftX), Round(b.TopLeftY), Round(b.Width), Round(b.Height));
+                if (seen.Add(key)) result.Add(pos);
+            }
         }
     }
 
