@@ -87,6 +87,8 @@ public sealed class GraphicLevelCompiler : IGraphicPageCompilerBackend
                 }
             }
         }
+        if (Environment.GetEnvironmentVariable("NETOFD_DIAG") == "1")
+            Console.Error.WriteLine($"[DIAG-RET] fonts={_fonts?.Name ?? "null"} cmds={commands.Count}");
         return new RasterPage
         {
             Width = src.WidthMm, Height = src.HeightMm, Dpi = options.Dpi,
