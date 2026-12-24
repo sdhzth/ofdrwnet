@@ -244,6 +244,8 @@ public sealed class GraphicLevelCompiler : IGraphicPageCompilerBackend
             {
                 if (string.IsNullOrEmpty(code.Text)) continue;
                 var run = _fonts.Shape(new FontKey(family, style), code.Text, sizeMm);
+                if (Environment.GetEnvironmentVariable("NETOFD_DIAG") == "1")
+                    Console.Error.WriteLine($"[DIAG] family={family} style={style} text={code.Text} run={(run is null ? "null" : run.Glyphs.Sum(g => g.Segments.Count).ToString())} size={sizeMm}");
                 if (run is null) return false; // 后端不支持：回退整页位图，保证正确
                 double penX = code.X;
                 double penY = code.Y;
