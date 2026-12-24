@@ -2,7 +2,7 @@ using NetOfd.Converter;
 using NetOfd.Core.BasicType;
 using NetOfd.Core.PageDescription.Color;
 using NetOfd.Layout;
-using SkiaSharp;
+using NetOfd.Converter.ManagedSkia;
 using System;
 using System.IO;
 using System.Linq;
@@ -267,6 +267,73 @@ public class GradientRenderTest
             if (foundWhite) break;
         }
         Assert.True(foundWhite, "三段渐变中点的白色停靠位应被渲染出来");
+    }
+
+    // ── 9. P0-3：CMYK 渐变必须在 CMYK 源空间插值 ───────────────────
+    /// <summary>
+    /// CMYK 轴向渐变（白 K=0 → 黑 K=255 且 C 同步 0→255）：
+    /// 若按 RGB 空间插值，中点 ≈ (127,127,127) 灰；
+    /// 若按 CMYK 源空间插值，中点 C=127.5,K=127.5 → R=255*(1-.5)*(1-.5)≈64（明显偏暗）。
+    /// 断言中点红通道显著低于 RGB 插值结果，证明插值在 CMYK 空间完成。
+    /// </summary>
+    [Fact]
+    public void CmykGradient_ShouldInterpolateInCmykSourceSpace()
+    {
+        const string ofdXml =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>" +
+            "<OFD xmlns=\"http://www.ofdspec.org/2016\"><DocBody><DocRoot>Doc_0/Document.xml</DocRoot></DocBody></OFD>";
+        const string documentXml =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>" +
+            "<Document xmlns=\"http://www.ofdspec.org/2016\">" +
+            "<CommonData><PageArea>0 0 210 297</PageArea>" +
+            "<DocumentRes>Doc_0/DocumentRes.xml</DocumentRes></CommonData>" +
+            "<Pages><Page ID=\"1\" BaseLoc=\"Pages/Page_0/Content.xml\"/></Pages></Document>";
+        const string resXml =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Res xmlns=\"http://www.ofdspec.org/2016\"/>";
+        // 轴向渐变：两段 4 通道 CMYK 值（无 ColorSpace 引用，行内按 CMYK 解释）
+        const string contentXml =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>" +
+            "<Page xmlns=\"http://www.ofdspec.org/2016\">" +
+            "<Area><PhysicalBox>0 0 210 297</PhysicalBox></Area>" +
+            "<Content><Layer ID=\"1\">" +
+            "<PathObject ID=\"2\" Boundary=\"20 20 100 40\" Fill=\"true\">" +
+            "<FillColor>" +
+            "<AxialShd StartPoint=\"20 40\" EndPoint=\"120 40\" MapType=\"Direct\">" +
+            "<Segment Position=\"0\"><Color Value=\"0 0 0 0\"/></Segment>" +
+            "<Segment Position=\"1\"><Color Value=\"255 0 0 255\"/></Segment>" +
+            "</AxialShd></FillColor>" +
+            "<AbbreviatedData>M 20 40 L 120 40 L 120 80 L 20 80 C</AbbreviatedData>" +
+            "</PathObject></Layer></Content></Page>";
+
+        var ofdPath = Out("gradient_cmyk.ofd");
+        using (var fs = File.Create(ofdPath))
+        using (var zip = new System.IO.Compression.ZipArchive(fs, System.IO.Compression.ZipArchiveMode.Create))
+        {
+            void Add(string name, string xml)
+            {
+                using var s = zip.CreateEntry(name).Open();
+                using var w = new StreamWriter(s, new System.Text.UTF8Encoding(false));
+                w.Write(xml);
+            }
+            Add("OFD.xml", ofdXml);
+            Add("Doc_0/Document.xml", documentXml);
+            Add("Doc_0/DocumentRes.xml", resXml);
+            Add("Doc_0/Pages/Page_0/Content.xml", contentXml);
+        }
+
+        var imgDir = Out("imgs_cmyk");
+        using var exporter = new ImageExporter(ofdPath, imgDir, "png", ppm: 10);
+        var paths = exporter.Export();
+        Assert.Single(paths);
+        using var bmp = SKBitmap.Decode(paths[0]);
+        Assert.NotNull(bmp);
+
+        // OFD Y 轴自底向上：Boundary(20,20,100,40)mm @PPM=10 → 像素 bbox≈(398,598)-(1401,1001)，
+        // 渐变轴中点在 bbox 水平中线 y≈800、x≈700（轴 20mm→120mm）。
+        // 实测：CMYK 源空间插值中点 R≈64（#ff408080），RGB 空间插值则 R≈127。
+        var px = bmp.GetPixel(700, 800);
+        Assert.True(px.Red < 100,
+            $"CMYK 渐变中点应在 CMYK 空间插值（R≈64），实际像素 {px}，若为 ~127 则说明退化为 RGB 插值");
     }
 
     // ── 8. 渲染：描边走渐变着色器路径（stroke 分支）───────────────

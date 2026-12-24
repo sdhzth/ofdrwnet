@@ -9,9 +9,24 @@ namespace NetOfd.Layout.Element.Canvas;
 /// 用途：<see cref="DrawContext.CreatePattern(string,string)"/> 需要按 Java 语义
 /// 用像素尺寸换算底纹单元的毫米尺寸，而 Layout 模块不引入任何图像解码库。</para>
 /// </summary>
-internal static class ImageSizeProbe
+public static class ImageSizeProbe
 {
     /// <summary>尝试读取图片像素宽高；无法识别返回 null。</summary>
+    /// <summary>从内存字节探测图片像素宽高；无法识别返回 null。</summary>
+    public static (int Width, int Height)? TryGetPixelSize(byte[] data)
+    {
+        if (data is null) return null;
+        try
+        {
+            using var ms = new MemoryStream(data, writable: false);
+            return TryGetPixelSize(ms);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     public static (int Width, int Height)? TryGetPixelSize(string filePath)
     {
         try
@@ -47,10 +62,53 @@ internal static class ImageSizeProbe
             return (w, Math.Abs(h));
         }
 
-        // JPEG: FFD8，需扫描段直到 SOF0/1/2
-        if (head[0] == 0xFF && head[1] == 0xD8)
-            return ProbeJpeg(s);
+        // WebP: "RIFF"...."WEBP"，再按 chunk 区分 VP8 / VP8L / VP8X。
+        if (head[0] == 'R' && head[1] == 'I' && head[2] == 'F' && head[3] == 'F'
+            && got >= 16 && head[8] == 'W' && head[9] == 'E' && head[10] == 'B' && head[11] == 'P')
+            return ProbeWebP(s, head, got);
 
+        // JPEG: FFD8，需扫描段直到 SOF0/1/2。
+        // 注意：上面已消费 head.Length 字节，段数据从偏移 2 开始，
+        // 必须把流回退到 2，否则 SOF 之前的段被跳过会导致探测失败。
+        if (head[0] == 0xFF && head[1] == 0xD8)
+        {
+            if (s.CanSeek) s.Seek(Math.Min(2, got) - got, SeekOrigin.Current);
+            return ProbeJpeg(s);
+        }
+
+        return null;
+    }
+
+    /// <summary>WebP 尺寸探测：VP8(有损) / VP8L(无损) / VP8X(扩展)，只读文件头。</summary>
+    private static (int Width, int Height)? ProbeWebP(Stream s, Span<byte> head, int got)
+    {
+        Span<byte> chunk = stackalloc byte[16];
+        if (s.CanSeek) s.Seek(-got + 12, SeekOrigin.Current); // 回到 "WEBP" 之后
+        int n = ReadUpTo(s, chunk);
+        if (n < 10) return null;
+        if (chunk[0] == 'V' && chunk[1] == 'P' && chunk[2] == '8' && chunk[3] == 'L')
+        {
+            // VP8L: 4 字节 payload，低 14 位 = w-1，次 14 位 = h-1
+            uint bits = (uint)(chunk[8] | chunk[9] << 8 | chunk[10] << 16 | chunk[11] << 24);
+            int w = (int)(bits & 0x3FFF) + 1;
+            int h = (int)((bits >> 14) & 0x3FFF) + 1;
+            return (w, h);
+        }
+        if (chunk[0] == 'V' && chunk[1] == 'P' && chunk[2] == '8' && chunk[3] == 'X')
+        {
+            // VP8X: 10 字节 payload，canvas w-1/h-1 各 24 位小端 @4/@7
+            int w = (chunk[4] | chunk[5] << 8 | chunk[6] << 16) + 1;
+            int h = (chunk[7] | chunk[8] << 8 | chunk[9] << 16) + 1;
+            return (w, h);
+        }
+        if (chunk[0] == 'V' && chunk[1] == 'P' && chunk[2] == '8' && chunk[3] == ' ')
+        {
+            // VP8: 3 字节帧头 + 同步码 9d 01 2a，随后 w/h 各 14 位小端
+            if (n < 16 || chunk[6] != 0x9D || chunk[7] != 0x01 || chunk[8] != 0x2A) return null;
+            int w = chunk[9] | (chunk[10] & 0x3F) << 8;
+            int h = (chunk[10] >> 6) | chunk[11] << 2 | (chunk[12] & 0x0F) << 10;
+            return (w, h);
+        }
         return null;
     }
 
@@ -80,11 +138,14 @@ internal static class ImageSizeProbe
             int segLen = (hi << 8) | lo;
             if (segLen < 2) return null;
 
-            // SOF0/1/2: 高度在段数据偏移 1 处（跳过 1 字节精度），宽度偏移 3
-            if (marker is 0xC0 or 0xC1 or 0xC2)
+            // SOF0/1/2/3/5/6/7/9/10/11/13/14/15: 高度在段数据偏移 1 处（跳过 1 字节精度），宽度偏移 3
+            if (marker is 0xC0 or 0xC1 or 0xC2 or 0xC3 or 0xC5 or 0xC6 or 0xC7
+                          or 0xC9 or 0xCA or 0xCB or 0xCD or 0xCE or 0xCF)
             {
                 var data = new byte[8];
-                int n = ReadUpTo(s, data, segLen - 2);
+                // 只读前 5 字节（precision + 高 + 宽）即可；原写法把 max 设为
+                // segLen-2（常 > 8）会在 ReadUpTo 的切片处越界，被外层 catch 吞成“无法识别”。
+                int n = ReadUpTo(s, data, Math.Min(data.Length, segLen - 2));
                 if (n < 5) return null;
                 int height = (data[1] << 8) | data[2];
                 int width = (data[3] << 8) | data[4];

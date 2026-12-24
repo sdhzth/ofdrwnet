@@ -7,6 +7,8 @@ namespace NetOfd.Font;
 public static class EnvFont
 {
     private static Dictionary<string, string>? _fontMap;
+    private static readonly Dictionary<string, string> _userMappings =
+        new(StringComparer.OrdinalIgnoreCase);
     private static readonly object _lock = new();
 
     /// <summary>获取系统字体目录列表</summary>
@@ -60,9 +62,40 @@ public static class EnvFont
                     }
                 }
             }
+            // 显式映射优先级最高（对齐 Java EnvFont.setMapping 覆盖 fMap）
+            foreach (var (name, path) in _userMappings) map[name] = path;
             _fontMap = map;
         }
         return _fontMap;
+    }
+
+    /// <summary>
+    /// 注册字体名→字体文件路径的显式映射（对齐 Java EnvFont.setMapping）。
+    /// 用户映射优先级高于系统扫描结果，且在 ClearCache 后依然保留。
+    /// </summary>
+    public static void SetMapping(string name, string filePath)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return;
+        if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+            throw new FileNotFoundException("字体文件不存在", filePath);
+        lock (_lock) { _userMappings[name.ToLowerInvariant()] = filePath; _fontMap = null; }
+    }
+
+    /// <summary>
+    /// 从目录加载字体（对齐 Java EnvFont.load(Path)）：扫描 .ttf/.otf/.ttc，
+    /// 以文件名（去扩展名）注册映射；已存在的显式映射不被覆盖。
+    /// </summary>
+    public static void Load(string directory)
+    {
+        if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory)) return;
+        foreach (var file in Directory.EnumerateFiles(directory, "*.*", SearchOption.AllDirectories))
+        {
+            string ext = Path.GetExtension(file).ToLowerInvariant();
+            if (ext is not (".ttf" or ".otf" or ".ttc" or ".woff" or ".woff2")) continue;
+            string name = Path.GetFileNameWithoutExtension(file);
+            if (string.IsNullOrEmpty(name)) continue;
+            lock (_lock) { _userMappings.TryAdd(name.ToLowerInvariant(), file); _fontMap = null; }
+        }
     }
 
     /// <summary>按名称查找系统字体路径</summary>

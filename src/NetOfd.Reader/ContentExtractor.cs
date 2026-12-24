@@ -254,6 +254,123 @@ public class ContentExtractor
         }
     }
 
+    /// <summary>
+    /// 按几何相邻性提取页面文本行（P1-R2）：相邻 TextCode 之间依据基线方向、
+    /// 字高与空间距离插入换行/空格，还原段落结构。保留 <see cref="ExtractPageText(PageObject)"/>
+    /// 的旧语义（纯拼接），本方法供纯文本导出器使用。
+    /// <para>对应 ofdgo <c>textRunSeparator</c> + <c>PageText.writeTo</c>。</para>
+    /// </summary>
+    /// <param name="page">页对象</param>
+    /// <param name="options">布局判定选项，null 用默认值</param>
+    public static string ExtractPageLines(PageObject? page, TextLayoutOptions? options = null)
+    {
+        options ??= TextLayoutOptions.Default;
+        var content = page?.Content;
+        if (content is null) return string.Empty;
+
+        var sb = new System.Text.StringBuilder();
+        RunGeometry? prev = null;
+        string prevText = string.Empty;
+
+        foreach (var layer in content.GetLayersInZOrder())
+        {
+            foreach (var obj in layer.GetGraphicObjects())
+            {
+                if (obj is not CTText textObj) continue;
+                foreach (var code in textObj.GetTextCodes())
+                {
+                    string? s = code.Text;
+                    if (s is null) continue;
+                    if (options.SkipBlank && s.Trim().Length == 0) continue;
+
+                    var geom = RunGeometry.Create(textObj, code, options.DefaultFontSize);
+                    if (prev is not null)
+                        sb.Append(TextRunSeparator(prevText, prev.Value, s, geom, options));
+                    sb.Append(s);
+                    prevText = s;
+                    prev = geom;
+                }
+            }
+        }
+        return sb.ToString();
+    }
+
+    /// <summary>文本片段几何：首/尾端点、阅读方向、字高与包围盒顶底（页面 mm，左上角原点）。</summary>
+    private readonly record struct RunGeometry(
+        bool Valid, double StartX, double StartY, double EndX, double EndY,
+        double StartDirX, double StartDirY, double EndDirX, double EndDirY,
+        double StartH, double EndH,
+        double StartBoxTop, double StartBoxBot, double EndBoxTop, double EndBoxBot)
+    {
+        public static RunGeometry Create(CTText text, TextCode code, double defaultFontSize)
+        {
+            double h = text.Size > 0 ? text.Size : defaultFontSize;
+            var b = text.Boundary;
+            double x = code.X + (b?.TopLeftX ?? 0);
+            double y = code.Y + (b?.TopLeftY ?? 0);
+            int dir = text.ReadDirection;
+            bool vertical = dir == 90 || dir == 270;
+            double len = code.Width ?? (code.Text?.Length ?? 0) * h;
+            if (len <= 0) len = h;
+
+            double ux = 1, uy = 0;
+            if (dir == 180) ux = -1;
+            else if (dir == 90) uy = 1;
+            else if (dir == 270) uy = -1;
+
+            if (vertical)
+            {
+                double ex = x, ey = y + uy * len;
+                return new RunGeometry(true, x, y, ex, ey, ux, uy, ux, uy, h, h,
+                    Math.Min(y, ey), Math.Max(y, ey), Math.Min(y, ey), Math.Max(y, ey));
+            }
+            else
+            {
+                double ex = x + ux * len, ey = y;
+                return new RunGeometry(true, x, y, ex, ey, ux, uy, ux, uy, h, h,
+                    y - h / 2, y + h / 2, y - h / 2, y + h / 2);
+            }
+        }
+    }
+
+    /// <summary>Go textRunSeparator 的 C# 移植：返回 ""/" "/"\n"。</summary>
+    private static string TextRunSeparator(string prevText, RunGeometry prev, string currText,
+        RunGeometry curr, TextLayoutOptions o)
+    {
+        if (!prev.Valid || !curr.Valid) return "\n";
+        if (prevText.EndsWith('\n') || currText.StartsWith('\n')) return string.Empty;
+
+        if (prev.EndDirX * curr.StartDirX + prev.EndDirY * curr.StartDirY < 0.9) return "\n";
+
+        double refH = Math.Min(prev.EndH, curr.StartH);
+        double maxH = Math.Max(prev.EndH, curr.StartH);
+        if (refH <= 0 || maxH > refH * o.MaxHeightRatio) return "\n";
+
+        double ux = prev.EndDirX, uy = prev.EndDirY;
+        double dx = curr.StartX - prev.EndX, dy = curr.StartY - prev.EndY;
+        double along = dx * ux + dy * uy;
+        double perp = Math.Abs(-dx * uy + dy * ux);
+
+        bool sameBand = !(prev.EndBoxBot < curr.StartBoxTop - 0.15 * maxH ||
+                          curr.EndBoxBot < prev.StartBoxTop - 0.15 * maxH);
+        if (!sameBand && perp > maxH * o.PerpendicularRatio) return "\n";
+        if (along < refH * o.MinGapRatio || along > maxH * o.MaxGapRatio) return "\n";
+
+        char prevLast = string.IsNullOrEmpty(prevText) ? '\0' : prevText[^1];
+        char currFirst = string.IsNullOrEmpty(currText) ? '\0' : currText[0];
+        if (char.IsWhiteSpace(prevLast) || char.IsWhiteSpace(currFirst)) return string.Empty;
+        bool cjk = IsCjk(prevLast) || IsCjk(currFirst);
+        double threshold = refH * (cjk ? o.CjkWordSpaceRatio : o.WordSpaceRatio);
+        return along >= threshold ? " " : string.Empty;
+    }
+
+    private static bool IsCjk(char c) =>
+        c >= '\u4e00' && c <= '\u9fff' ||   // Han
+        c >= '\u3040' && c <= '\u30ff' ||   // Hiragana / Katakana
+        c >= '\uac00' && c <= '\ud7af' ||   // Hangul
+        c >= '\u3000' && c <= '\u303f' ||   // CJK 标点
+        c >= '\uff00' && c <= '\uffef';      // 全角
+
     /// <summary>从多个页面提取文本（按页分段）</summary>
     public static List<string> ExtractAllPagesText(IEnumerable<PageObject?> pages)
     {

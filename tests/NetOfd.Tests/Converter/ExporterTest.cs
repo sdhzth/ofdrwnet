@@ -5,10 +5,11 @@ using System.IO.Compression;
 using System.Linq;
 using System.Text;
 using NetOfd.Converter;
+using NetOfd.Core.Rendering;
 using NetOfd.Core.BasicType;
 using NetOfd.Layout;
 using NetOfd.Layout.Element;
-using SkiaSharp;
+using NetOfd.Converter.ManagedSkia;
 using Xunit;
 
 namespace NetOfd.Tests.Converter;
@@ -88,7 +89,7 @@ public class ExporterTest
         "<ofd:Page xmlns:ofd=\"http://www.ofdspec.org/2016\"><ofd:Content>";
     private const string PageTail = "</ofd:Content></ofd:Page>";
 
-    private static SKBitmap RenderFirstPage(string ofdPath, double ppm)
+    private static RasterBitmap RenderFirstPage(string ofdPath, double ppm)
     {
         using var maker = new OfdImageMaker(ofdPath);
         var bmp = maker.MakePage(0, new ConverterOptions { PPM = ppm, AntiAlias = false });
@@ -96,8 +97,8 @@ public class ExporterTest
         return bmp!;
     }
 
-    private static bool IsRed(SKColor c) => c.Red > 200 && c.Green < 60 && c.Blue < 60;
-    private static bool IsBlue(SKColor c) => c.Blue > 200 && c.Red < 60 && c.Green < 60;
+    private static bool IsRed((byte R, byte G, byte B, byte A) c) => c.R > 200 && c.G < 60 && c.B < 60;
+    private static bool IsBlue((byte R, byte G, byte B, byte A) c) => c.B > 200 && c.R < 60 && c.G < 60;
 
     // ══════════════════════════════════════════════════════
     // 1. SVG 导出

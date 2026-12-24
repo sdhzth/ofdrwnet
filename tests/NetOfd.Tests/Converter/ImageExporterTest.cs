@@ -1,3 +1,4 @@
+using NetOfd.Converter.ManagedSkia;
 using System;
 using System.IO;
 using System.Linq;
@@ -86,7 +87,7 @@ public class ImageExporterTest
         Assert.Equal(2970, info.Height);
 
         // 验证红色填充矩形确实渲染到画布上（按像素统计，避免依赖具体坐标翻转）
-        using var bmp = SkiaSharp.SKBitmap.Decode(paths[0]);
+        using var bmp = SKBitmap.Decode(paths[0]);
         int redCount = 0;
         for (int y = 0; y < bmp.Height; y++)
             for (int x = 0; x < bmp.Width; x++)
@@ -215,8 +216,8 @@ public class ImageExporterTest
 
         for (int i = 0; i < normal.Count; i++)
         {
-            using var a = SkiaSharp.SKBitmap.Decode(normal[i]);
-            using var b = SkiaSharp.SKBitmap.Decode(fast[i]);
+            using var a = SKBitmap.Decode(normal[i]);
+            using var b = SKBitmap.Decode(fast[i]);
             Assert.NotNull(a);
             Assert.NotNull(b);
             Assert.Equal(a!.Width, b!.Width);
@@ -272,7 +273,7 @@ internal static class SKBitmapLoader
     public static (int Width, int Height) Load(string path)
     {
         using var stream = File.OpenRead(path);
-        using var codec = SkiaSharp.SKCodec.Create(stream);
+        using var codec = SKCodec.Create(stream);
         var info = codec.Info;
         return (info.Width, info.Height);
     }

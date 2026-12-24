@@ -12,9 +12,7 @@
     <ProjectReference Include="..\NetOfd.Core\NetOfd.Core.csproj" />
     <!-- EncryptionHandler 需要 GM/T 0099 解密能力 -->
     <ProjectReference Include="..\NetOfd.Crypto\NetOfd.Crypto.csproj" />
-  </ItemGroup>
-  <ItemGroup>
-    <!-- ImageConvertHandler 需要图像解码/重编码为 PNG -->
-    <PackageReference Include="SkiaSharp" />
+    <!-- ImageConvertHandler 需要纯托管图像解码/重编码为 PNG -->
+    <ProjectReference Include="..\NetOfd.Converter\NetOfd.Converter.csproj" />
   </ItemGroup>
 </Project>

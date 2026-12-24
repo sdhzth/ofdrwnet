@@ -28,13 +28,13 @@ namespace NetOfd.Tests.Reader;
 /// </summary>
 public class SignatureDescReaderTest
 {
-    private const string Res = "E:/电子病历/ofdrw-master/ofdrw-reader/src/test/resources";
+    private static string Res => TestCorpus.ReaderRes;
 
     private static bool Has(string name) => File.Exists(Path.Combine(Res, name));
 
     private static void SkipIfMissing(string name)
     {
-        if (!Has(name)) Assert.True(true, $"Java 测试资源 {name} 不存在，跳过。");
+        if (!Has(name)) Assert.Skip($"[CORPUS-SKIP] Java 测试资源 {name} 不存在");
     }
 
     private static OFDReader Open(string name) => new(Path.Combine(Res, name));

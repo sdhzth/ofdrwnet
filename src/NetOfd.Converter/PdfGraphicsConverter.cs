@@ -1,7 +1,9 @@
 using System.Collections;
 using System.Reflection;
+using NetOfd.Core.Rendering;
 using NetOfd.Graphics2D;
-using SkiaSharp;
+using NetOfd.Font;
+using NetOfd.Font.Managed;
 using UglyToad.PdfPig;
 using UglyToad.PdfPig.Content;
 using UglyToad.PdfPig.Core;
@@ -20,7 +22,7 @@ namespace NetOfd.Converter;
 /// </list>
 /// </para>
 /// 对应 Java：org.ofdrw.converter.ofdconverter.PDFGraphicsConverter（PDFBox 渲染到 Graphics2D）。
-/// .NET 侧以 PdfPig 解析 + SkiaSharp 光栅化实现，不引入额外渲染依赖。
+/// .NET 侧以 PdfPig 解析 + 自研 RasterPage/ManagedRasterBackend 光栅化（零 SkiaSharp / 零平台 API）。
 /// </summary>
 public sealed class PdfGraphicsConverter : IDisposable
 {
@@ -28,7 +30,7 @@ public sealed class PdfGraphicsConverter : IDisposable
 
     /// <summary>
     /// 与 <see cref="PdfConverter"/> 一致：跳过 PdfPig 无法解析的字体，
-    /// 避免 SkiaSharp 等生成的带嵌入中文字体 PDF 直接抛 InvalidFontFormatException。
+    /// 避免特殊嵌入中文字体 PDF 直接抛 InvalidFontFormatException。
     /// </summary>
     private static readonly ParsingOptions Parsing = new() { SkipMissingFonts = true };
 
@@ -36,6 +38,9 @@ public sealed class PdfGraphicsConverter : IDisposable
     private string? _ofdPath;
     private bool _closed;
     private int _renderedPages;
+
+    // 纯托管字体后端与度量器（延迟、线程安全于单实例内）
+    private readonly ManagedFontBackend _fonts = new();
 
     /// <summary>渲染分辨率（像素/毫米），默认 7.874 ≈ 200 DPI。</summary>
     public double PPM { get; set; } = 7.874;
@@ -84,29 +89,31 @@ public sealed class PdfGraphicsConverter : IDisposable
         int w = Math.Max(1, (int)Math.Round(widthMm * PPM));
         int h = Math.Max(1, (int)Math.Round(heightMm * PPM));
 
-        using var bitmap = new SKBitmap(w, h, SKColorType.Rgba8888, SKAlphaType.Premul);
-        using var canvas = new SKCanvas(bitmap);
-        canvas.Clear(SKColors.White);
+        // 所有命令在像素坐标（左上原点，y 向下）中生成；px = pt * scale，y 翻转。
+        double scale = PPM / PtPerMm;
+        var commands = new List<RasterCommand>
+        {
+            // 整页白底（对应 Skia canvas.Clear(SKColors.White)）
+            new RasterCommand { IsBackground = true, Paint = new RasterPaint(new RasterColor(255, 255, 255, 255)) }
+        };
 
-        float scale = (float)(PPM / PtPerMm);
+        DrawPaths(commands, page, scale, page.Height);
+        DrawImages(commands, page, scale, page.Height);
+        DrawLetters(commands, page, scale, page.Height);
 
-        // 路径/图片：PDF 自下而上(pt) → 位图自上而下(px)，用翻转+缩放矩阵
-        canvas.Save();
-        canvas.Scale(scale, -scale);
-        canvas.Translate(0, -(float)page.Height);
-        DrawPaths(canvas, page);
-        DrawImages(canvas, page);
-        canvas.Restore();
+        var rasterPage = new RasterPage
+        {
+            // 页面用 mm 描述，Dpi=ppm*25.4；PixelWidth=widthMm*PPM=w（命令已是像素坐标）
+            Width = widthMm, Height = heightMm, Dpi = PPM * 25.4, Commands = commands
+        };
+        using var bitmap = new ManagedRasterBackend().Render(rasterPage);
+        if (bitmap is null) return;
+        byte[] png = ManagedPngEncoder.Encode(bitmap);
 
-        // 文字：手动换算到像素坐标（保持正立，不受 Y 翻转影响）
-        DrawLetters(canvas, page, scale, page.Height);
-
-        using var image = SKImage.FromBitmap(bitmap);
-        using var data = image.Encode(SKEncodedImageFormat.Png, 100);
         var tmp = Path.Combine(Path.GetTempPath(), "ofdpdfgfx_" + Guid.NewGuid().ToString("N") + ".png");
         try
         {
-            File.WriteAllBytes(tmp, data!.ToArray());
+            File.WriteAllBytes(tmp, png);
             var media = _doc.AddImage(tmp);
             using var g = _doc.NewPage(widthMm, heightMm);
             g.DrawImage(media, 0, 0, widthMm, heightMm);
@@ -120,7 +127,7 @@ public sealed class PdfGraphicsConverter : IDisposable
 
     // ── 文字 ──────────────────────────────────────────────────────────
 
-    private static void DrawLetters(SKCanvas canvas, Page page, float scale, double pageHeightPt)
+    private void DrawLetters(List<RasterCommand> commands, Page page, double scale, double pageHeightPt)
     {
         foreach (var letter in page.Letters)
         {
@@ -129,32 +136,36 @@ public sealed class PdfGraphicsConverter : IDisposable
 
             try
             {
-                using var paint = new SKPaint
+                var color = ToRasterColor(letter.FillColor ?? letter.Color);
+                var paint = new RasterPaint(color);
+                string family = letter.FontName ?? string.Empty;
+                // 字形轮廓直接在像素空间生成（ ManagedRasterBackend 不再二次缩放命令）。
+                // Shape 的 sizeMm 参数即目标轮廓单位，这里传像素字高。
+                double sizePx = letter.PointSize * scale;
+                var run = _fonts.Shape(new FontKey(family), letter.Value, sizePx);
+                if (run is null) continue;
+
+                double penX = letter.StartBaseLine.X * scale;
+                double penY = (pageHeightPt - letter.StartBaseLine.Y) * scale;
+
+                // 2.5.2 对齐：按字形实际宽度校正水平缩放（HScale）
+                double natural = run.Glyphs.Sum(g => g.Advance);
+                double actual = letter.GlyphRectangle.Width * scale;
+                double hscale = natural > 1e-6 && actual > 1e-6
+                    ? Math.Clamp(actual / natural, 0.05, 20)
+                    : 1.0;
+
+                foreach (var glyph in run.Glyphs)
                 {
-                    Color = ToSkColor(letter.FillColor ?? letter.Color),
-                    IsAntialias = true,
-                    Style = SKPaintStyle.Fill
-                };
-                using var typeface = ResolveTypeface(letter.FontName);
-                using var font = new SKFont(typeface, (float)(letter.PointSize * scale));
-
-                // 2.5.2 对齐：按字形实际宽度矩形校正水平缩放（HScale），
-                // 避免横向拉伸/压扁的文字位置错乱。
-                int count = font.CountGlyphs(letter.Value);
-                var glyphs = new ushort[Math.Max(1, count)];
-                font.GetGlyphs(letter.Value, glyphs);
-                var widths = new float[glyphs.Length];
-                font.GetGlyphWidths(glyphs, widths, Span<SKRect>.Empty, null);
-                double natural = widths.Sum();
-                double actual = letter.GlyphRectangle.Width;
-                float hscale = natural > 1e-6 && actual > 1e-6
-                    ? (float)Math.Clamp(actual / natural, 0.05, 20)
-                    : 1f;
-                font.ScaleX = hscale;
-
-                canvas.DrawText(letter.Value,
-                    (float)(letter.StartBaseLine.X * scale),
-                    (float)((pageHeightPt - letter.StartBaseLine.Y) * scale), font, paint);
+                    if (glyph.Segments.Count > 0)
+                    {
+                        var gm = RasterMatrix.Translate(penX, penY);
+                        if (Math.Abs(hscale - 1.0) > 1e-6)
+                            gm = gm.Concat(RasterMatrix.Scale(hscale, 1));
+                        commands.Add(new RasterCommand { Path = glyph.Segments, Paint = paint, Transform = gm });
+                    }
+                    penX += glyph.Advance * hscale;
+                }
             }
             catch
             {
@@ -163,18 +174,10 @@ public sealed class PdfGraphicsConverter : IDisposable
         }
     }
 
-    private static SKTypeface? ResolveTypeface(string? fontName)
-    {
-        if (string.IsNullOrWhiteSpace(fontName)) return null;
-        var tf = SKFontManager.Default.MatchFamily(fontName, SKFontStyle.Normal);
-        return tf ?? NetOfd.Font.EmbeddedFonts.ForSerif(
-            fontName.Contains("Serif", StringComparison.OrdinalIgnoreCase) ||
-            fontName.Contains("宋", StringComparison.Ordinal));
-    }
-
     // ── 路径 ──────────────────────────────────────────────────────────
 
-    private static void DrawPaths(SKCanvas canvas, Page page)
+    private static void DrawPaths(List<RasterCommand> commands, Page page,
+        double scale, double pageHeightPt)
     {
         var paths = page.ExperimentalAccess.Paths;
         if (paths is null) return;
@@ -182,30 +185,26 @@ public sealed class PdfGraphicsConverter : IDisposable
         {
             try
             {
-                using var skPath = ToSkPath(path);
-                if (skPath is null) continue;
+                var segments = ToRasterSegments(path, scale, pageHeightPt);
+                if (segments is null || segments.Count == 0) continue;
                 if (path.IsFilled)
                 {
-                    using var fill = new SKPaint
+                    commands.Add(new RasterCommand
                     {
-                        Color = ToSkColor(path.FillColor),
-                        Style = SKPaintStyle.Fill,
-                        IsAntialias = true
-                    };
-                    canvas.DrawPath(skPath, fill);
+                        Path = segments,
+                        Paint = new RasterPaint(ToRasterColor(path.FillColor))
+                    });
                 }
                 if (path.IsStroked)
                 {
                     double width = 1;
                     try { width = (double)path.GetType().GetProperty("LineWidth")!.GetValue(path)!; } catch { }
-                    using var stroke = new SKPaint
+                    commands.Add(new RasterCommand
                     {
-                        Color = ToSkColor(path.StrokeColor),
-                        Style = SKPaintStyle.Stroke,
-                        StrokeWidth = (float)width,
-                        IsAntialias = true
-                    };
-                    canvas.DrawPath(skPath, stroke);
+                        Path = segments,
+                        Paint = new RasterPaint(ToRasterColor(path.StrokeColor)),
+                        Stroke = new StrokeOptions(width * scale)
+                    });
                 }
             }
             catch
@@ -215,64 +214,72 @@ public sealed class PdfGraphicsConverter : IDisposable
         }
     }
 
-    private static SKPath? ToSkPath(object path)
+    /// <summary>把 PdfPig 路径（PDF pt，原点左下）转成像素空间 RasterSegment（原点左上）。</summary>
+    private static List<RasterSegment>? ToRasterSegments(object path, double scale, double pageHeightPt)
     {
-        var sk = new SKPath();
         if (path is not IEnumerable subpaths) return null;
+        var result = new List<RasterSegment>();
+        RasterPoint P(PdfPoint pt) => new(pt.X * scale, (pageHeightPt - pt.Y) * scale);
         foreach (var subpath in subpaths)
         {
             if (subpath is null) continue;
-            if (GetProp(subpath, "Commands") is not IEnumerable commands) continue;
-            foreach (var cmd in commands)
+            if (GetProp(subpath, "Commands") is not IEnumerable cmds) continue;
+            foreach (var cmd in cmds)
             {
                 if (cmd is null) continue;
                 switch (cmd.GetType().Name)
                 {
                     case "Move":
-                        var m = ReadPoint(cmd, "Location");
-                        sk.MoveTo((float)m.X, (float)m.Y);
+                        result.Add(new RasterSegment(RasterVerb.Move, P(ReadPoint(cmd, "Location"))));
                         break;
                     case "Line":
-                        var t = ReadPoint(cmd, "To");
-                        sk.LineTo((float)t.X, (float)t.Y);
+                        result.Add(new RasterSegment(RasterVerb.Line, P(ReadPoint(cmd, "To"))));
                         break;
                     case "QuadraticBezierCurve":
-                        var qc = ReadPoint(cmd, "ControlPoint");
-                        var qe = ReadPoint(cmd, "EndPoint");
-                        sk.QuadTo((float)qc.X, (float)qc.Y, (float)qe.X, (float)qe.Y);
+                        result.Add(new RasterSegment(RasterVerb.Quad,
+                            P(ReadPoint(cmd, "EndPoint")), P(ReadPoint(cmd, "ControlPoint"))));
                         break;
                     case "BezierCurve":
-                        var c1 = ReadPoint(cmd, "FirstControlPoint");
-                        var c2 = ReadPoint(cmd, "SecondControlPoint");
-                        var ce = ReadPoint(cmd, "EndPoint");
-                        sk.CubicTo((float)c1.X, (float)c1.Y, (float)c2.X, (float)c2.Y, (float)ce.X, (float)ce.Y);
+                        result.Add(new RasterSegment(RasterVerb.Cubic,
+                            P(ReadPoint(cmd, "EndPoint")),
+                            P(ReadPoint(cmd, "FirstControlPoint")),
+                            P(ReadPoint(cmd, "SecondControlPoint"))));
                         break;
                     case "Close":
-                        sk.Close();
+                        result.Add(new RasterSegment(RasterVerb.Close, default));
                         break;
                 }
             }
         }
-        return sk;
+        return result;
     }
 
     // ── 图片 ──────────────────────────────────────────────────────────
 
-    private static void DrawImages(SKCanvas canvas, Page page)
+    private static void DrawImages(List<RasterCommand> commands, Page page,
+        double scale, double pageHeightPt)
     {
         foreach (var image in page.GetImages())
         {
             try
             {
                 if (!image.TryGetPng(out var png) || png is null || png.Length == 0) continue;
-                using var stream = new MemoryStream(png);
-                using var codec = SKCodec.Create(stream);
-                if (codec is null) continue;
-                using var bitmap = SKBitmap.Decode(codec);
+                var bitmap = ManagedImageUtil.Decode(png);
                 if (bitmap is null) continue;
                 var b = image.Bounds;
-                canvas.DrawBitmap(bitmap,
-                    new SKRect((float)b.Left, (float)b.Bottom, (float)b.Right, (float)b.Top));
+                // PDF 图像 bounds 原点左下；映射到像素左上。
+                double x = b.Left * scale;
+                double y = (pageHeightPt - b.Top) * scale;
+                double w = (b.Right - b.Left) * scale;
+                double h = (b.Top - b.Bottom) * scale;
+                if (w <= 0 || h <= 0) continue;
+                commands.Add(new RasterCommand
+                {
+                    Image = bitmap,
+                    Transform = RasterMatrix.Scale(w / bitmap.Width, h / bitmap.Height)
+                        .Concat(RasterMatrix.Translate(x, y)),
+                    Interpolate = true
+                });
             }
             catch
             {
@@ -292,18 +299,17 @@ public sealed class PdfGraphicsConverter : IDisposable
     private static PdfPoint ReadPoint(object obj, string prop)
         => GetProp(obj, prop) is PdfPoint pt ? pt : new PdfPoint(0, 0);
 
-    private static SKColor ToSkColor(IColor? color)
+    private static RasterColor ToRasterColor(IColor? color)
     {
-        if (color is null) return SKColors.Black;
+        if (color is null) return new RasterColor(0, 0, 0, 255);
         try
         {
             var rgb = color.ToRGBValues();
-            return new SKColor(
-                Clamp((int)Math.Round(rgb.r * 255)),
+            return new RasterColor(Clamp((int)Math.Round(rgb.r * 255)),
                 Clamp((int)Math.Round(rgb.g * 255)),
-                Clamp((int)Math.Round(rgb.b * 255)));
+                Clamp((int)Math.Round(rgb.b * 255)), 255);
         }
-        catch { return SKColors.Black; }
+        catch { return new RasterColor(0, 0, 0, 255); }
     }
 
     private static byte Clamp(int v) => (byte)(v < 0 ? 0 : v > 255 ? 255 : v);

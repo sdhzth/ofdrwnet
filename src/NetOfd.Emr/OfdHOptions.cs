@@ -1,5 +1,7 @@
 namespace NetOfd.Emr;
 
+using NetOfd.Sign;
+
 /// <summary>
 /// OFD-H（GB/T 48666—2026《电子病历版式文档技术要求》）电子病历版式文档生成参数。
 /// <para>
@@ -54,6 +56,32 @@ public sealed class OfdHOptions
 
     /// <summary>签名时间；为 null 时取当前时间。</summary>
     public DateTime? SigningTime { get; init; }
+
+    /// <summary>
+    /// RFC 3161 时间戳钩子（可选，标准 6.3「数字签名宜包含时间戳」）。
+    /// <para>
+    /// 提供时钩子对 SM2 签名值加盖 RFC3161 token，写入 GB/T 35275 SignedData 的
+    /// signerInfo/unauthenticatedAttributes（id-aa-timeStampToken），不改变签名版本。
+    /// 返回 null 表示不附加时间戳。
+    /// </para>
+    /// </summary>
+    public TimeStampHook? TimeStampHook { get; init; }
+
+    /// <summary>
+    /// 外部附件列表（GB/T 48666—2026 7.4b/c）：附件内容不写入 OFD 包，
+    /// 仅在 Attachments.xml 中记录外部路径与 SM3 杂凑值（通过 Extension 扩展项）。
+    /// <para>用于体积超过机构限定值或需特殊工具浏览的非文书类医疗资料（如 DICOM 影像）。</para>
+    /// </summary>
+    public IReadOnlyList<ExternalAttachment> ExternalAttachments { get; init; } = Array.Empty<ExternalAttachment>();
+
+    /// <summary>
+    /// 元数据修订记录（GB/T 48666—2026 6.2 表 1「DocInfo_N.xml，使用元数据修订时才出现」）。
+    /// <para>
+    /// 非空时按序写出 Doc_0/DocInfo_1.xml … DocInfo_N.xml，并在 OFD.xml 的 DocInfo/CustomDatas
+    /// 中增加「DocInfoFiles」项记录引出文件列表；为空时不生成引出文件（符合标准：仅修订时出现）。
+    /// </para>
+    /// </summary>
+    public IReadOnlyList<MetadataRevision> MetadataRevisions { get; init; } = Array.Empty<MetadataRevision>();
 
     /// <summary>签章主体（自签 SM2 证书的主体名称）。</summary>
     public string SignerName { get; init; } = "NetOfd OFD-H 生成器（演示签章者）";

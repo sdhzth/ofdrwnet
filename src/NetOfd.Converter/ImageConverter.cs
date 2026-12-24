@@ -86,12 +86,12 @@ public class ImageConverter : IDisposable
         double height = 50;
         try
         {
-            var bitmap = ReadImage(filepath);
-            if (bitmap is not null)
+            var size = ReadImage(filepath);
+            if (size is not null)
             {
                 // 图片可解析时分析大小（像素 → mm）
-                width = bitmap.Width / _ppm;
-                height = bitmap.Height / _ppm;
+                width = size.Value.Width / _ppm;
+                height = size.Value.Height / _ppm;
                 double scale = 1;
                 if (width > pageWidth)
                 {
@@ -180,12 +180,15 @@ public class ImageConverter : IDisposable
         Close();
     }
 
-    /// <summary>读取图片像素尺寸（无法解析时返回 null）。</summary>
-    private static SkiaSharp.SKBitmap? ReadImage(string filepath)
+    /// <summary>
+    /// 读取图片像素尺寸（无法识别时返回 null）。
+    /// <para>纯托管实现：仅解析 PNG/JPEG/BMP/GIF 文件头，不再依赖 SkiaSharp 解码整图。</para>
+    /// </summary>
+    private static (int Width, int Height)? ReadImage(string filepath)
     {
         try
         {
-            return SkiaSharp.SKBitmap.Decode(filepath);
+            return NetOfd.Layout.Element.Canvas.ImageSizeProbe.TryGetPixelSize(filepath);
         }
         catch
         {

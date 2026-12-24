@@ -1,4 +1,5 @@
-using SkiaSharp;
+using NetOfd.Converter.ManagedSkia;
+using System.Collections.Generic;
 using System.Globalization;
 
 namespace NetOfd.Converter;
@@ -19,13 +20,56 @@ namespace NetOfd.Converter;
 /// </summary>
 public static class OfdPathParser
 {
+    /// <summary>路径构造接收器：SKPath 与后端无关 RasterSegment 共用同一套解析语义。</summary>
+    internal interface IPathSink
+    {
+        void MoveTo(double x, double y);
+        void LineTo(double x, double y);
+        void QuadTo(double cx, double cy, double x, double y);
+        void CubicTo(double c1x, double c1y, double c2x, double c2y, double x, double y);
+        void Close();
+    }
+
+    internal sealed class SkPathSink(SKPath path) : IPathSink
+    {
+        public void MoveTo(double x, double y) => path.MoveTo((float)x, (float)y);
+        public void LineTo(double x, double y) => path.LineTo((float)x, (float)y);
+        public void QuadTo(double cx, double cy, double x, double y) => path.QuadTo((float)cx, (float)cy, (float)x, (float)y);
+        public void CubicTo(double c1x, double c1y, double c2x, double c2y, double x, double y) => path.CubicTo((float)c1x, (float)c1y, (float)c2x, (float)c2y, (float)x, (float)y);
+        public void Close() => path.Close();
+    }
+
     public static SKPath Parse(string? abbreviatedData)
     {
         var path = new SKPath();
-        if (string.IsNullOrWhiteSpace(abbreviatedData))
-            return path;
+        ParseInto(abbreviatedData, new SkPathSink(path));
+        return path;
+    }
 
-        // 1. 词法切分：把 "M 1 2 L 3 4" 拆成 token 序列
+    /// <summary>解析为后端无关路径段（K1 逐图形编译用）。</summary>
+    public static IReadOnlyList<NetOfd.Core.Rendering.RasterSegment> ParseSegments(string? abbreviatedData)
+    {
+        var sink = new RasterSegmentsSink();
+        ParseInto(abbreviatedData, sink);
+        return sink.Segments;
+    }
+
+    private sealed class RasterSegmentsSink : IPathSink
+    {
+        internal readonly List<NetOfd.Core.Rendering.RasterSegment> Segments = new();
+        public void MoveTo(double x, double y) => Segments.Add(new(NetOfd.Core.Rendering.RasterVerb.Move, new(x, y)));
+        public void LineTo(double x, double y) => Segments.Add(new(NetOfd.Core.Rendering.RasterVerb.Line, new(x, y)));
+        public void QuadTo(double cx = 0, double cy = 0, double x = 0, double y = 0)
+            => Segments.Add(new(NetOfd.Core.Rendering.RasterVerb.Quad, new(x, y), new(cx, cy)));
+        public void CubicTo(double c1x, double c1y, double c2x, double c2y, double x, double y)
+            => Segments.Add(new(NetOfd.Core.Rendering.RasterVerb.Cubic, new(x, y), new(c1x, c1y), new(c2x, c2y)));
+        public void Close() => Segments.Add(new(NetOfd.Core.Rendering.RasterVerb.Close, default));
+    }
+
+    private static void ParseInto(string? abbreviatedData, IPathSink path)
+    {
+        if (string.IsNullOrWhiteSpace(abbreviatedData))
+            return;
         var tokens = abbreviatedData
             .Split(new[] { ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
 
@@ -57,8 +101,6 @@ public static class OfdPathParser
             }
         }
         Flush();
-
-        return path;
     }
 
     private static bool IsCommand(string tok)
@@ -72,7 +114,7 @@ public static class OfdPathParser
         };
     }
 
-    private static void Emit(SKPath path, string cmd, List<double> v, ref double cx, ref double cy)
+    private static void Emit(IPathSink path, string cmd, List<double> v, ref double cx, ref double cy)
     {
         bool rel = char.IsLower(cmd[0]);
         string op = cmd.ToUpperInvariant();
@@ -137,7 +179,7 @@ public static class OfdPathParser
         }
     }
 
-    private static void Cubic(SKPath path, List<double> v, bool rel, ref double cx, ref double cy)
+    private static void Cubic(IPathSink path, List<double> v, bool rel, ref double cx, ref double cy)
     {
         if (v.Count < 6) return;
         double c1x = v[0], c1y = v[1], c2x = v[2], c2y = v[3], tx = v[4], ty = v[5];
@@ -154,95 +196,16 @@ public static class OfdPathParser
     /// 采用 SVG 端点→中心参数化 + 贝塞尔近似（每段 ≤ 90°），
     /// 与 OFD/Java ofdrw 的 <c>A rx ry x-axis-rotation large-arc-flag sweep-flag x y</c> 完全一致。
     /// </summary>
-    private static void AppendArc(SKPath path, double x0, double y0, double rx, double ry,
+    private static void AppendArc(IPathSink path, double x0, double y0, double rx, double ry,
         double xAxisRotDeg, bool largeArc, bool sweep, double x, double y, ref double cx, ref double cy)
     {
-        // 退化情形：零半径或起止重合 → 直线连接
-        if (rx == 0 || ry == 0 || (x0 == x && y0 == y))
+        // 复用与原生 PDF 链路共享的端点弧→贝塞尔转换器（避免两套算法漂移）
+        var segments = OfdArcConverter.ToCubicSegments(x0, y0, rx, ry, xAxisRotDeg, largeArc, sweep, x, y);
+        foreach (var s in segments)
         {
-            path.LineTo((float)x, (float)y);
-            cx = x; cy = y;
-            return;
+            if (s.IsLine) path.LineTo((float)s.X3, (float)s.Y3);
+            else path.CubicTo((float)s.X1, (float)s.Y1, (float)s.X2, (float)s.Y2, (float)s.X3, (float)s.Y3);
         }
-
-        double phi = xAxisRotDeg * Math.PI / 180.0;
-        double cosPhi = Math.Cos(phi), sinPhi = Math.Sin(phi);
-
-        // 起止点差的一半，旋转到椭圆局部坐标
-        double dx2 = (x0 - x) / 2.0;
-        double dy2 = (y0 - y) / 2.0;
-        double x1p = cosPhi * dx2 + sinPhi * dy2;
-        double y1p = -sinPhi * dx2 + cosPhi * dy2;
-
-        rx = Math.Abs(rx);
-        ry = Math.Abs(ry);
-
-        // 半径不足以容纳两点时按比例放大（OFD/SVG 同款修正）
-        double lambda = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry);
-        if (lambda > 1)
-        {
-            double sq = Math.Sqrt(lambda);
-            rx *= sq;
-            ry *= sq;
-        }
-
-        // 中心（椭圆局部坐标）
-        double den = rx * rx * y1p * y1p + ry * ry * x1p * x1p;
-        double co = den > 0 ? Math.Sqrt(Math.Max(0,
-            (rx * rx * ry * ry - rx * rx * y1p * y1p - ry * ry * x1p * x1p) / den)) : 0;
-        if (largeArc == sweep) co = -co;
-        double cxp = co * (rx * y1p / ry);
-        double cyp = co * (-ry * x1p / rx);
-
-        // 中心（用户坐标）
-        double cxUser = cosPhi * cxp - sinPhi * cyp + (x0 + x) / 2.0;
-        double cyUser = sinPhi * cxp + cosPhi * cyp + (y0 + y) / 2.0;
-
-        // 起止角度（归一化椭圆空间）
-        double angle1 = Angle(1, 0, (x1p - cxp) / rx, (y1p - cyp) / ry);
-        double angle2 = Angle((x1p - cxp) / rx, (y1p - cyp) / ry,
-                               (-x1p - cxp) / rx, (-y1p - cyp) / ry);
-        double delta = angle2;
-        if (!sweep && delta > 0) delta -= 2 * Math.PI;
-        if (sweep && delta < 0) delta += 2 * Math.PI;
-
-        // 按 ≤ 90° 分段，每段用三次贝塞尔近似
-        const double maxSeg = Math.PI / 2.0;
-        int segments = Math.Max(1, (int)Math.Ceiling(Math.Abs(delta) / maxSeg));
-        double seg = delta / segments;
-
-        for (int i = 0; i < segments; i++)
-        {
-            double t1 = angle1 + i * seg;
-            double t2 = t1 + seg;
-
-            double ex1 = cxUser + rx * cosPhi * Math.Cos(t1) - ry * sinPhi * Math.Sin(t1);
-            double ey1 = cyUser + rx * sinPhi * Math.Cos(t1) + ry * cosPhi * Math.Sin(t1);
-            double ex2 = cxUser + rx * cosPhi * Math.Cos(t2) - ry * sinPhi * Math.Sin(t2);
-            double ey2 = cyUser + rx * sinPhi * Math.Cos(t2) + ry * cosPhi * Math.Sin(t2);
-
-            // 控制点系数（精确适用于 ≤90° 分段）
-            double f = (4.0 / 3.0) * Math.Tan(seg / 4.0);
-
-            double c1x = ex1 + f * (-rx * cosPhi * Math.Sin(t1) - ry * sinPhi * Math.Cos(t1));
-            double c1y = ey1 + f * (-rx * sinPhi * Math.Sin(t1) + ry * cosPhi * Math.Cos(t1));
-            double c2x = ex2 - f * (-rx * cosPhi * Math.Sin(t2) - ry * sinPhi * Math.Cos(t2));
-            double c2y = ey2 - f * (-rx * sinPhi * Math.Sin(t2) + ry * cosPhi * Math.Cos(t2));
-
-            path.CubicTo((float)c1x, (float)c1y, (float)c2x, (float)c2y, (float)ex2, (float)ey2);
-        }
-
         cx = x; cy = y;
-    }
-
-    /// <summary>有向角（弧度，范围 (−π, π]）：从向量 (ux,uy) 到 (vx,vy)。</summary>
-    private static double Angle(double ux, double uy, double vx, double vy)
-    {
-        double dot = ux * vx + uy * vy;
-        double ulen = Math.Sqrt(ux * ux + uy * uy);
-        double vlen = Math.Sqrt(vx * vx + vy * vy);
-        double a = Math.Acos(Math.Max(-1, Math.Min(1, ulen * vlen == 0 ? 0 : dot / (ulen * vlen))));
-        if (ux * vy - uy * vx < 0) a = -a;
-        return a;
     }
 }

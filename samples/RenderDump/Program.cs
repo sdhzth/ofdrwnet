@@ -1,6 +1,7 @@
 using NetOfd.Converter;
+using NetOfd.Core.Imaging;
+using NetOfd.Core.Rendering;
 using NetOfd.Reader;
-using SkiaSharp;
 
 // 像素级比对降级方案（2026-10-23）：
 // 本机无 Maven/ofdrw 完整 jar，无法跑 Java 参考渲染做像素级 diff；
@@ -84,8 +85,7 @@ if (singleFile != null)
 
         using var bmp = maker.MakePage(singlePage - 1, new ConverterOptions { PPM = ppm });
         if (bmp == null) { Log("[FAIL] 渲染返回 null"); Environment.Exit(1); }
-        using var img = SKImage.FromBitmap(bmp);
-        using var data = img.Encode(SKEncodedImageFormat.Png, 100);
+        var data = NetOfd.Core.Imaging.ManagedPngEncoder.Encode(bmp);
 
         // 可选裁剪（mm，页坐标）：--crop x,y,w,h
         int cropIdx = Array.IndexOf(args, "--crop");
@@ -102,22 +102,23 @@ if (singleFile != null)
                 int ih = (int)Math.Min(bmp.Height - iy, Math.Round(ch * ppm));
                 if (iw > 0 && ih > 0)
                 {
-                    using var sub = img.Subset(new SKRectI(ix, iy, ix + iw, iy + ih));
-                    if (sub is null) { Log("[WARN] 裁剪失败，输出整页"); }
-                    else
-                    {
-                        using var subData = sub.Encode(SKEncodedImageFormat.Png, 100);
-                        string cropPath = Path.Combine(outDir, $"{Path.GetFileNameWithoutExtension(singleFile)}_p{singlePage}_crop.png");
-                        using (var fs = File.Create(cropPath)) subData.SaveTo(fs);
-                        Log($"[OK] 裁剪 {cropPath} {iw}x{ih}");
-                        Environment.Exit(0);
-                    }
+                    // 纯托管裁剪：复制 RGBA 像素到目标矩形
+                    var subPixels = new byte[iw * ih * 4];
+                    for (int row = 0; row < ih; row++)
+                        Buffer.BlockCopy(bmp.Pixels, (iy + row) * bmp.Width * 4 + ix * 4,
+                            subPixels, row * iw * 4, iw * 4);
+                    using var sub = new RasterBitmap(iw, ih, subPixels);
+                    var subData = NetOfd.Core.Imaging.ManagedPngEncoder.Encode(sub);
+                    string cropPath = Path.Combine(outDir, $"{Path.GetFileNameWithoutExtension(singleFile)}_p{singlePage}_crop.png");
+                    File.WriteAllBytes(cropPath, subData);
+                    Log($"[OK] 裁剪 {cropPath} {iw}x{ih}");
+                    Environment.Exit(0);
                 }
             }
             Log("[WARN] --crop 参数解析失败，输出整页");
         }
 
-        using (var fs = File.Create(pngPath)) data.SaveTo(fs);
+        File.WriteAllBytes(pngPath, data);
         Log($"[OK] {pngPath} {bmp.Width}x{bmp.Height}");
         Environment.Exit(0);
     }
@@ -148,14 +149,9 @@ foreach (var (file, page) in picks)
         }
         using var bmp = maker.MakePage(page - 1, new ConverterOptions { PPM = ppm });
         if (bmp == null) { Log($"[FAIL] {file} 第{page}页渲染返回 null"); fail++; continue; }
-        using var img = SKImage.FromBitmap(bmp);
-        using var data = img.Encode(SKEncodedImageFormat.Png, 100);
-        long len;
-        using (var fs = File.Create(pngPath))
-        {
-            data.SaveTo(fs);
-            len = fs.Length;
-        }
+        var data = NetOfd.Core.Imaging.ManagedPngEncoder.Encode(bmp);
+        File.WriteAllBytes(pngPath, data);
+        long len = data.Length;
         var kb = len / 1024.0;
         Log($"[OK]   {pngName,-40} {bmp.Width}x{bmp.Height} {kb:F0} KB");
         ok++;

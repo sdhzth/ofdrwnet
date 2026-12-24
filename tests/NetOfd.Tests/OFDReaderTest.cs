@@ -7,11 +7,10 @@ public class OFDReaderTest
     [Fact]
     public void Read_SimpleOFD()
     {
-        var ofdPath = "e:/电子病历/ofdrw-master/ofdrw-reader/src/test/resources/helloworld.ofd";
+        var ofdPath = Path.Combine(TestCorpus.ReaderRes, "helloworld.ofd");
         if (!File.Exists(ofdPath))
         {
-            Assert.True(true, "Test OFD file not found, skip test.");
-            return;
+            Assert.Skip($"[CORPUS-SKIP] Test OFD file not found, skip test.");
         }
 
         using var reader = new NetOfd.Reader.OFDReader(ofdPath);
@@ -26,11 +25,10 @@ public class OFDReaderTest
     [Fact]
     public void Read_ChineseDirOFD()
     {
-        var ofdPath = "e:/电子病历/ofdrw-master/ofdrw-reader/src/test/resources/chineseDir_windows.ofd";
+        var ofdPath = Path.Combine(TestCorpus.ReaderRes, "chineseDir_windows.ofd");
         if (!File.Exists(ofdPath))
         {
-            Assert.True(true, "Test OFD file not found, skip test.");
-            return;
+            Assert.Skip($"[CORPUS-SKIP] Test OFD file not found, skip test.");
         }
 
         using var reader = new NetOfd.Reader.OFDReader(ofdPath);
@@ -43,11 +41,10 @@ public class OFDReaderTest
     [Fact]
     public void Read_TextExtraction()
     {
-        var ofdPath = "e:/电子病历/ofdrw-master/ofdrw-reader/src/test/resources/helloworld.ofd";
+        var ofdPath = Path.Combine(TestCorpus.ReaderRes, "helloworld.ofd");
         if (!File.Exists(ofdPath))
         {
-            Assert.True(true, "Test OFD file not found, skip test.");
-            return;
+            Assert.Skip($"[CORPUS-SKIP] Test OFD file not found, skip test.");
         }
 
         using var reader = new NetOfd.Reader.OFDReader(ofdPath);
@@ -63,11 +60,10 @@ public class OFDReaderTest
     [Fact]
     public void Read_KeywordSearch()
     {
-        var ofdPath = "e:/电子病历/ofdrw-master/ofdrw-reader/src/test/resources/keyword.ofd";
+        var ofdPath = Path.Combine(TestCorpus.ReaderRes, "keyword.ofd");
         if (!File.Exists(ofdPath))
         {
-            Assert.True(true, "Test OFD file not found, skip test.");
-            return;
+            Assert.Skip($"[CORPUS-SKIP] Test OFD file not found, skip test.");
         }
 
         using var reader = new NetOfd.Reader.OFDReader(ofdPath);
@@ -85,11 +81,10 @@ public class OFDReaderTest
     [Fact]
     public void GetPageInfo_OnHelloWorld()
     {
-        var ofdPath = "e:/电子病历/ofdrw-master/ofdrw-reader/src/test/resources/helloworld.ofd";
+        var ofdPath = Path.Combine(TestCorpus.ReaderRes, "helloworld.ofd");
         if (!File.Exists(ofdPath))
         {
-            Assert.True(true, "Test OFD file not found, skip test.");
-            return;
+            Assert.Skip($"[CORPUS-SKIP] Test OFD file not found, skip test.");
         }
 
         using var reader = new NetOfd.Reader.OFDReader(ofdPath);
@@ -109,11 +104,10 @@ public class OFDReaderTest
     [Fact]
     public void GetPageInfo_OutOfRange_Throws()
     {
-        var ofdPath = "e:/电子病历/ofdrw-master/ofdrw-reader/src/test/resources/helloworld.ofd";
+        var ofdPath = Path.Combine(TestCorpus.ReaderRes, "helloworld.ofd");
         if (!File.Exists(ofdPath))
         {
-            Assert.True(true, "Test OFD file not found, skip test.");
-            return;
+            Assert.Skip($"[CORPUS-SKIP] Test OFD file not found, skip test.");
         }
 
         using var reader = new NetOfd.Reader.OFDReader(ofdPath);
@@ -124,11 +118,10 @@ public class OFDReaderTest
     [Fact]
     public void GetPageSize_And_PageArea()
     {
-        var ofdPath = "e:/电子病历/ofdrw-master/ofdrw-reader/src/test/resources/helloworld.ofd";
+        var ofdPath = Path.Combine(TestCorpus.ReaderRes, "helloworld.ofd");
         if (!File.Exists(ofdPath))
         {
-            Assert.True(true, "Test OFD file not found, skip test.");
-            return;
+            Assert.Skip($"[CORPUS-SKIP] Test OFD file not found, skip test.");
         }
 
         using var reader = new NetOfd.Reader.OFDReader(ofdPath);
@@ -145,11 +138,10 @@ public class OFDReaderTest
     [Fact]
     public void GetPageAbsLoc_And_ObjectId()
     {
-        var ofdPath = "e:/电子病历/ofdrw-master/ofdrw-reader/src/test/resources/helloworld.ofd";
+        var ofdPath = Path.Combine(TestCorpus.ReaderRes, "helloworld.ofd");
         if (!File.Exists(ofdPath))
         {
-            Assert.True(true, "Test OFD file not found, skip test.");
-            return;
+            Assert.Skip($"[CORPUS-SKIP] Test OFD file not found, skip test.");
         }
 
         using var reader = new NetOfd.Reader.OFDReader(ofdPath);
@@ -165,11 +157,10 @@ public class OFDReaderTest
     [Fact]
     public void GetPageList_MatchesPageCount()
     {
-        var ofdPath = "e:/电子病历/ofdrw-master/ofdrw-reader/src/test/resources/helloworld.ofd";
+        var ofdPath = Path.Combine(TestCorpus.ReaderRes, "helloworld.ofd");
         if (!File.Exists(ofdPath))
         {
-            Assert.True(true, "Test OFD file not found, skip test.");
-            return;
+            Assert.Skip($"[CORPUS-SKIP] Test OFD file not found, skip test.");
         }
 
         using var reader = new NetOfd.Reader.OFDReader(ofdPath);
@@ -182,8 +173,8 @@ public class OFDReaderTest
     [Fact]
     public void HasSignature()
     {
-        var signedPath = "e:/电子病历/ofdrw-master/ofdrw-reader/src/test/resources/SESV4SignDoc.ofd";
-        var plainPath = "e:/电子病历/ofdrw-master/ofdrw-reader/src/test/resources/helloworld.ofd";
+        var signedPath = Path.Combine(TestCorpus.ReaderRes, "SESV4SignDoc.ofd");
+        var plainPath = Path.Combine(TestCorpus.ReaderRes, "helloworld.ofd");
 
         if (File.Exists(signedPath))
         {
@@ -192,7 +183,7 @@ public class OFDReaderTest
         }
         else
         {
-            Assert.True(true, "Signed OFD file not found, skip test.");
+            Assert.Skip($"[CORPUS-SKIP] Signed OFD file not found, skip test.");
         }
 
         if (File.Exists(plainPath))
@@ -202,18 +193,17 @@ public class OFDReaderTest
         }
         else
         {
-            Assert.True(true, "Plain OFD file not found, skip test.");
+            Assert.Skip($"[CORPUS-SKIP] Plain OFD file not found, skip test.");
         }
     }
 
     [Fact]
     public void GetTemplate_ReturnsNull_WhenNoTemplate()
     {
-        var ofdPath = "e:/电子病历/ofdrw-master/ofdrw-reader/src/test/resources/helloworld.ofd";
+        var ofdPath = Path.Combine(TestCorpus.ReaderRes, "helloworld.ofd");
         if (!File.Exists(ofdPath))
         {
-            Assert.True(true, "Test OFD file not found, skip test.");
-            return;
+            Assert.Skip($"[CORPUS-SKIP] Test OFD file not found, skip test.");
         }
 
         using var reader = new NetOfd.Reader.OFDReader(ofdPath);
@@ -223,11 +213,10 @@ public class OFDReaderTest
     [Fact]
     public void GetAttachments_OnAddAttachment()
     {
-        var ofdPath = "e:/电子病历/ofdrw-master/ofdrw-reader/src/test/resources/AddAttachment.ofd";
+        var ofdPath = Path.Combine(TestCorpus.ReaderRes, "AddAttachment.ofd");
         if (!File.Exists(ofdPath))
         {
-            Assert.True(true, "Test OFD file not found, skip test.");
-            return;
+            Assert.Skip($"[CORPUS-SKIP] Test OFD file not found, skip test.");
         }
 
         using var reader = new NetOfd.Reader.OFDReader(ofdPath);

@@ -1,7 +1,7 @@
 using NetOfd.Converter;
 using NetOfd.Core.BasicType;
 using NetOfd.Layout;
-using SkiaSharp;
+using NetOfd.Converter.ManagedSkia;
 using System;
 using System.IO;
 using System.Linq;

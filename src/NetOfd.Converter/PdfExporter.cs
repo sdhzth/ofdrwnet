@@ -1,3 +1,5 @@
+using NetOfd.Core.Rendering;
+
 namespace NetOfd.Converter;
 
 /// <summary>
@@ -15,6 +17,7 @@ namespace NetOfd.Converter;
 public class PdfExporter : IOfdExporter
 {
     private readonly OfdPdfMaker _maker;
+    private IPdfBackend _pdfBackend;
     private readonly string? _outPath;
     private readonly Stream? _outStream;
     private bool _disposed;
@@ -34,6 +37,7 @@ public class PdfExporter : IOfdExporter
             throw new ArgumentException("PDF 输出路径为空", nameof(pdfPath));
         _outPath = Path.GetFullPath(pdfPath);
         _maker = new OfdPdfMaker(ofdPath);
+        _pdfBackend = new NativePdfBackend(_maker);
     }
 
     /// <summary>从流创建导出器（输入流由调用方负责关闭）。</summary>
@@ -43,6 +47,7 @@ public class PdfExporter : IOfdExporter
             throw new ArgumentException("PDF 输出路径为空", nameof(pdfPath));
         _outPath = Path.GetFullPath(pdfPath);
         _maker = new OfdPdfMaker(ofdInput);
+        _pdfBackend = new NativePdfBackend(_maker);
     }
 
     /// <summary>输出到流（输出流由调用方负责关闭）。与 <see cref="HtmlExporter"/> / <see cref="TextExporter"/> 的对称能力。</summary>
@@ -50,6 +55,7 @@ public class PdfExporter : IOfdExporter
     {
         _outStream = pdfOutput ?? throw new ArgumentNullException(nameof(pdfOutput));
         _maker = new OfdPdfMaker(ofdPath);
+        _pdfBackend = new NativePdfBackend(_maker);
     }
 
     /// <summary>从流输入、输出到流（两个流均由调用方负责关闭）。</summary>
@@ -57,7 +63,23 @@ public class PdfExporter : IOfdExporter
     {
         _outStream = pdfOutput ?? throw new ArgumentNullException(nameof(pdfOutput));
         _maker = new OfdPdfMaker(ofdInput);
+        _pdfBackend = new NativePdfBackend(_maker);
     }
+
+    /// <summary>注入自定义 PDF 后端（P1-API）；默认构造使用纯托管自研 PDF 链路。</summary>
+    public PdfExporter(string ofdPath, string pdfPath, IPdfBackend pdfBackend)
+        : this(ofdPath, pdfPath) => ReplaceBackend(pdfBackend);
+
+    /// <summary>从流输入并注入自定义 PDF 后端。</summary>
+    public PdfExporter(Stream ofdInput, string pdfPath, IPdfBackend pdfBackend)
+        : this(ofdInput, pdfPath) => ReplaceBackend(pdfBackend);
+
+    /// <summary>输出到流并注入自定义 PDF 后端。</summary>
+    public PdfExporter(string ofdPath, Stream pdfOutput, IPdfBackend pdfBackend)
+        : this(ofdPath, pdfOutput) => ReplaceBackend(pdfBackend);
+
+    private void ReplaceBackend(IPdfBackend backend)
+        => _pdfBackend = backend ?? throw new ArgumentNullException(nameof(backend));
 
     /// <summary>文档总页数</summary>
     public int PageCount => _maker.PageCount;
@@ -85,12 +107,9 @@ public class PdfExporter : IOfdExporter
 
             try
             {
-                using var doc = SkiaSharp.SKDocument.CreatePdf(stream);
-                foreach (int index in targets)
-                {
-                    _maker.MakePage(doc, index);
-                }
-                doc.Close();
+                var pages = targets.Select(i => _maker.BuildPageSource(i)).ToArray();
+                var source = new PdfRenderSource(pages);
+                _pdfBackend.RenderPdf(source, stream);
             }
             finally
             {

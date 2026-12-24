@@ -1,5 +1,5 @@
 using NetOfd.Font;
-using SkiaSharp;
+using NetOfd.Converter.ManagedSkia;
 using Xunit;
 
 namespace NetOfd.Tests.Font;
@@ -11,8 +11,10 @@ public class EmbeddedFontTest
     public void EmbeddedFonts_ShouldLoadAndRenderChinese()
     {
         Assert.True(EmbeddedFonts.IsAvailable, "内置中文字体资源应可用");
-        foreach (var tf in new[] { EmbeddedFonts.Sans, EmbeddedFonts.Serif })
+        foreach (var bytes in new[] { EmbeddedFonts.SansBytes, EmbeddedFonts.SerifBytes })
         {
+            Assert.NotNull(bytes);
+            using var tf = SKTypeface.FromData(SKData.CreateCopy(bytes!));
             Assert.NotNull(tf);
             using var bmp = new SKBitmap(200, 50);
             using var canvas = new SKCanvas(bmp);
@@ -27,6 +29,8 @@ public class EmbeddedFontTest
                     if (bmp.GetPixel(x, y) != SKColors.White) painted++;
             Assert.True(painted > 100, $"{tf!.FamilyName} 应能绘制中文（实际像素 {painted}）");
         }
-        Assert.NotEqual(EmbeddedFonts.Sans!.FamilyName, EmbeddedFonts.Serif!.FamilyName);
+        Assert.NotEqual(
+            SKTypeface.FromData(SKData.CreateCopy(EmbeddedFonts.SansBytes!))!.FamilyName,
+            SKTypeface.FromData(SKData.CreateCopy(EmbeddedFonts.SerifBytes!))!.FamilyName);
     }
 }

@@ -5,7 +5,13 @@ using System.Text.RegularExpressions;
 using System.Xml;
 using System.Xml.Linq;
 using NetOfd.Core.Annotation.PageAnnot;
+using NetOfd.Core.Action;
+using NetOfd.Core.Action.ActionType.ActionGoto;
 using NetOfd.Core.BasicStructure.OFD;
+using NetOfd.Core.BasicType;
+using NetOfd.Core.Imaging;
+using NetOfd.Core.Rendering;
+using NetOfd.Converter;
 using NetOfd.Font;
 using NetOfd.Layout;
 using NetOfd.Layout.Element;
@@ -14,7 +20,6 @@ using NetOfd.Layout.Edit;
 using NetOfd.Sign;
 using Org.BouncyCastle.Crypto;
 using Org.BouncyCastle.X509;
-using SkiaSharp;
 using X509Certificate = Org.BouncyCastle.X509.X509Certificate;
 
 namespace NetOfd.Emr;
@@ -120,6 +125,11 @@ public static class OfdHDocumentGenerator
         var ofd = File.ReadAllBytes(stage1);
         log.WriteLine($"[1/9] 基础文档完成（DocType={DocTypeOfdH}，3 页，元数据已写入 DocInfo）");
 
+        // ── 1b. 资源关联内部跳转动作（7.3f：资源嵌入时文档内应含内部跳转动作）──
+        //     必须在版本快照与签名之前完成，保证 V_1 快照与签名保护范围一致。
+        ofd = AddResourceGotoActions(ofd);
+        log.WriteLine("[1b/9] 资源内部跳转动作已添加（ImageObject → Goto/Dest）");
+
         // ── 2. 嵌入字型（7.2b：显示和打印所需全部字型数据包含在文件中）───────
         if (fontPath != null)
         {
@@ -152,6 +162,13 @@ public static class OfdHDocumentGenerator
             new Attachment("心电图影像.png", ecgPath).SetFormat("PNG").SetVisible(true));
         log.WriteLine("[5/9] 内部附件添加完成（心电图影像.png）");
 
+        // ── 5b. 外部附件（7.4b/c）：仅记录路径与 SM3 杂凑，不嵌入内容 ────────
+        if (options.ExternalAttachments.Count > 0)
+        {
+            ofd = AddExternalAttachments(ofd, options.ExternalAttachments);
+            log.WriteLine($"[5b/9] 外部附件记录完成（{options.ExternalAttachments.Count} 项，路径+SM3 杂凑）");
+        }
+
         // ── 6. 加注记录：质控审核批注（3.12 / 5.3.2e / 6.3f）────────────────
         ofd = OfdAnnotator.AddAnnotation(ofd, 1, BuildAuditAnnotation());
         log.WriteLine("[6/9] 加注记录完成（第 1 页『已审核』质控批注）");
@@ -159,6 +176,13 @@ public static class OfdHDocumentGenerator
         // ── 7. 目录结构规范化（对齐 6.2 表 1）──────────────────────────────
         ofd = NormalizeStructure(ofd);
         log.WriteLine("[7/9] 目录结构规范化完成（Tags/CustomTag_N.xml、Attachs/Attach_N.png、注释绝对路径）");
+
+        // ── 7b. 元数据修订引出文件 DocInfo_N.xml（6.2 表 1 / 7.1c）──────────
+        if (options.MetadataRevisions.Count > 0)
+        {
+            ofd = AddMetadataRevisions(ofd, options.MetadataRevisions, signTime);
+            log.WriteLine($"[7b/9] 元数据修订引出文件写出完成（Doc_0/DocInfo_1..{options.MetadataRevisions.Count}.xml）");
+        }
 
         byte[] finalOfd;
         if (noSign)
@@ -173,7 +197,11 @@ public static class OfdHDocumentGenerator
             // 8.c)：保护范围涵盖除「注释列表、签名列表」外的全部内容
             var keyPair = GmCrypto.GenerateSm2KeyPair();
             var cert = CertUtil.GenerateSelfSignedSm2(options.SignerName, keyPair);
-            var container = new GBT35275DSContainer(cert, keyPair);
+            // RFC3161 时间戳钩子挂到 container（写入 signerInfo 的 unauthenticatedAttributes）。
+            var container = new GBT35275DSContainer(cert, keyPair)
+            {
+                TimeStampHook = options.TimeStampHook,
+            };
             finalOfd = OfdSigner.Sign(ofd, container, signTime,
                 signMode: SignMode.WholeProtected,
                 protectFileFilter: abs =>
@@ -187,7 +215,8 @@ public static class OfdHDocumentGenerator
                     if (n.EndsWith("/signedvalue.dat", StringComparison.OrdinalIgnoreCase)) return false;
                     return true;
                 });
-            log.WriteLine("[8/9] 国密签名完成（SM2withSM3，GB/T 35275 SignedData 封装）");
+            log.WriteLine("[8/9] 国密签名完成（SM2withSM3，GB/T 35275 SignedData 封装" +
+                (options.TimeStampHook is null ? "" : " + RFC3161 时间戳") + "）");
 
             // ── 9. 防夹带 / 完整性保护（GM/T 0099 §7.4.3，OFDEntries.xml）───
             var integritySigner = new NetOfd.Crypto.Integrity.GmProtectSigner(keyPair.Private, cert);
@@ -365,6 +394,229 @@ public static class OfdHDocumentGenerator
         info.AddCustomData("秘密等级", "内部");
         info.AddCustomData("唯一识别码", uniqueId);
         info.AddCustomData("适用标准", "GB/T 48666-2026; GB/T 33190-2016");
+    }
+
+    // ═════════════════════════════════════════════════════════════════════
+    //  1b. 资源关联内部跳转动作（7.3f）
+    // ═════════════════════════════════════════════════════════════════════
+
+    /// <summary>
+    /// GB/T 48666-2026 7.3f)：文档内容关联图像等数据对象且以资源方式嵌入时，
+    /// 文档内应包含内部跳转动作。本方法为页面中的 ImageObject 挂上
+    /// <c>Actions → Action(Event=CLICK) → Goto → Dest(Type=XYZ, PageID=当前页)</c>，
+    /// 点击图像即跳转到该图像所在页面的图像区域（Left/Top 取自 Boundary）。
+    /// <para>动作 XML 由 Core 的 CT_Action/Goto/CT_Dest 模型生成，确保符合 GB/T 33190 图 73/75。</para>
+    /// </summary>
+    private static byte[] AddResourceGotoActions(byte[] ofd)
+    {
+        var map = ReadZip(ofd);
+        var ofdNs = XNamespace.Get(OfdNs);
+        var docKey = map.Keys.FirstOrDefault(k =>
+            k.EndsWith("/Document.xml", StringComparison.OrdinalIgnoreCase));
+        if (docKey == null) return ofd;
+        var docDir = ParentDir(docKey);
+
+        var docXml = XDocument.Parse(Encoding.UTF8.GetString(map[docKey]));
+        var pages = docXml.Descendants(ofdNs + "Page")
+            .Select(p => new
+            {
+                Id = (string?)p.Attribute("ID"),
+                Loc = (string?)p.Attribute("BaseLoc"),
+            })
+            .Where(p => p.Id != null && p.Loc != null)
+            .ToList();
+        if (pages.Count == 0) return ofd;
+
+        bool changed = false;
+        foreach (var page in pages)
+        {
+            var key = ResolveKey(map, page.Loc!, docDir);
+            if (key == null || !map.TryGetValue(key, out var bytes)) continue;
+            var content = XDocument.Parse(Encoding.UTF8.GetString(bytes));
+            bool pageChanged = false;
+
+            foreach (var img in content.Descendants(ofdNs + "ImageObject").ToList())
+            {
+                // 幂等：已挂 Actions 的不再重复添加。
+                if (img.Element(ofdNs + "Actions") != null) continue;
+
+                var boundary = (string?)img.Attribute("Boundary");
+                var parts = boundary?.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+                double left = parts != null && parts.Length >= 2 &&
+                              double.TryParse(parts[0], NumberStyles.Float, CultureInfo.InvariantCulture, out var l) ? l : 0;
+                double top = parts != null && parts.Length >= 2 &&
+                             double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out var t) ? t : 0;
+
+                var dest = new CT_Dest
+                {
+                    Type = DestType.XYZ,
+                    PageID = new STRefID(long.TryParse(page.Id, out var pid) ? pid : 0),
+                    Left = left,
+                    Top = top,
+                    Zoom = 0,
+                };
+                var action = new CT_Action(EventType.CLICK, new Goto(dest));
+                var actions = new NetOfd.Core.Action.Actions().AddAction(action);
+
+                img.Add(actions.Element);
+                pageChanged = true;
+            }
+
+            if (pageChanged)
+            {
+                map[key] = ToUtf8Bytes(content, indent: false);
+                changed = true;
+            }
+        }
+        return changed ? WriteZip(map) : ofd;
+    }
+
+    // ═════════════════════════════════════════════════════════════════════
+    //  5b. 外部附件（7.4b/c）
+    // ═════════════════════════════════════════════════════════════════════
+
+    /// <summary>
+    /// GB/T 48666-2026 7.4b/c)：附件支持内部或外部方式；大文件或需特殊工具浏览的
+    /// 非文书类资料宜用外部附件。外部附件内容不写入 OFD 包，仅在 Attachments.xml
+    /// 中记录外部路径与 SM3 杂凑值（借 CT_Attachment 的 Extension 扩展项），
+    /// 符合 GB/T 33190-2016 第 20 章与附录 A 的可扩展机制。
+    /// </summary>
+    private static byte[] AddExternalAttachments(byte[] ofd, IReadOnlyList<ExternalAttachment> externals)
+    {
+        var map = ReadZip(ofd);
+        var ofdNs = XNamespace.Get(OfdNs);
+        var key = map.Keys.FirstOrDefault(k =>
+            k.EndsWith("/Attachments.xml", StringComparison.OrdinalIgnoreCase));
+        if (key == null)
+            throw new InvalidOperationException("缺少 Attachments.xml，无法添加外部附件");
+
+        var doc = XDocument.Parse(Encoding.UTF8.GetString(map[key]));
+        var root = doc.Root ?? throw new InvalidOperationException("Attachments.xml 根节点缺失");
+
+        // 新 ID 取现有附件最大 ID +1（附件列表内唯一即可，不改动 MaxUnitID）。
+        long nextId = 0;
+        foreach (var e in root.Elements(ofdNs + "Attachment"))
+            if (long.TryParse((string?)e.Attribute("ID"), out var id) && id > nextId) nextId = id;
+
+        foreach (var ext in externals)
+        {
+            if (string.IsNullOrWhiteSpace(ext.Name) || string.IsNullOrWhiteSpace(ext.Location))
+                throw new ArgumentException("外部附件的 Name 与 Location 均不能为空");
+
+            var node = new XElement(ofdNs + "Attachment",
+                new XAttribute("ID", (++nextId).ToString(CultureInfo.InvariantCulture)),
+                new XAttribute("Name", ext.Name));
+            if (!string.IsNullOrWhiteSpace(ext.Format)) node.Add(new XAttribute("Format", ext.Format));
+            if (!string.IsNullOrWhiteSpace(ext.Usage)) node.Add(new XAttribute("Usage", ext.Usage));
+            if (!string.IsNullOrWhiteSpace(ext.Summary)) node.Add(new XAttribute("Summary", ext.Summary));
+
+            // 无 FileLoc 子元素 → 表示该附件内容不在包内，即为外部附件。
+            var extension = new XElement(ofdNs + "Extension");
+            extension.Add(new XElement(ofdNs + "ExternalLocation", ext.Location));
+            if (!string.IsNullOrWhiteSpace(ext.LocalFilePath) && File.Exists(ext.LocalFilePath))
+            {
+                var hash = GmCrypto.Sm3(File.ReadAllBytes(ext.LocalFilePath));
+                extension.Add(new XElement(ofdNs + "HashAlg", "SM3"));
+                extension.Add(new XElement(ofdNs + "Hash", Convert.ToHexString(hash).ToLowerInvariant()));
+            }
+            node.Add(extension);
+            root.Add(node);
+        }
+
+        map[key] = ToUtf8Bytes(doc, indent: false);
+        return WriteZip(map);
+    }
+
+    // ═════════════════════════════════════════════════════════════════════
+    //  5c. 元数据修订引出文件（6.2 表 1 / 7.1c）
+    // ═════════════════════════════════════════════════════════════════════
+
+    /// <summary>
+    /// 按修订记录写出 Doc_0/DocInfo_N.xml，并在 OFD.xml 的 DocInfo/CustomDatas 中
+    /// 增加「DocInfoFiles」项记录引出文件列表（GB/T 48666—2026 6.2 表 1）。
+    /// <para>
+    /// 7.1c 允许元数据置于 OFD.xml 的 DocInfo 或其引出文件；这里保留主 DocInfo 不动，
+    /// 仅把「著录/加工产生的修订」写入引出文件，避免破坏已有签名保护范围。
+    /// </para>
+    /// </summary>
+    private static byte[] AddMetadataRevisions(byte[] ofd, IReadOnlyList<MetadataRevision> revisions,
+        string signTime)
+    {
+        var map = ReadZip(ofd);
+        var ofdNs = XNamespace.Get(OfdNs);
+        var docKey = map.Keys.FirstOrDefault(k =>
+            k.EndsWith("/Document.xml", StringComparison.OrdinalIgnoreCase));
+        if (docKey == null) throw new InvalidOperationException("缺少 Document.xml，无法写入元数据修订文件");
+        var docDir = ParentDir(docKey);
+
+        var fileNames = new List<string>();
+        for (int i = 0; i < revisions.Count; i++)
+        {
+            var rev = revisions[i];
+            if (string.IsNullOrWhiteSpace(rev.Operation))
+                throw new ArgumentException($"第 {i + 1} 条元数据修订的 Operation 不能为空");
+
+            var fileName = $"DocInfo_{i + 1}.xml";
+            var revisionDate = string.IsNullOrWhiteSpace(rev.RevisionDate) ? signTime : rev.RevisionDate!;
+
+            var root = new XElement(ofdNs + "DocInfo",
+                new XElement(ofdNs + "DocID", GetMainDocId(map, ofdNs)),
+                new XElement(ofdNs + "ModDate", revisionDate),
+                new XElement(ofdNs + "CustomDatas",
+                    new XElement(ofdNs + "CustomData",
+                        new XAttribute("Name", "修订操作"), rev.Operation),
+                    new XElement(ofdNs + "CustomData",
+                        new XAttribute("Name", "修订时间"), revisionDate)));
+
+            if (!string.IsNullOrWhiteSpace(rev.Operator))
+                root.Element(ofdNs + "CustomDatas")!.Add(new XElement(ofdNs + "CustomData",
+                    new XAttribute("Name", "修订人"), rev.Operator));
+            if (!string.IsNullOrWhiteSpace(rev.Summary))
+                root.Element(ofdNs + "CustomDatas")!.Add(new XElement(ofdNs + "CustomData",
+                    new XAttribute("Name", "修订说明"), rev.Summary));
+            foreach (var field in rev.Fields)
+                root.Element(ofdNs + "CustomDatas")!.Add(new XElement(ofdNs + "CustomData",
+                    new XAttribute("Name", field.Key), field.Value));
+
+            var xml = new XDocument(new XDeclaration("1.0", "UTF-8", null), root);
+            map[$"{docDir}/{fileName}"] = InjectDefaultsNamespace(fileName, ToUtf8Bytes(xml, indent: false));
+            fileNames.Add(fileName);
+        }
+
+        // OFD.xml：在 DocInfo/CustomDatas 中登记引出文件列表
+        var ofdKey = map.Keys.FirstOrDefault(k =>
+            k.Equals("OFD.xml", StringComparison.OrdinalIgnoreCase) ||
+            k.EndsWith("/OFD.xml", StringComparison.OrdinalIgnoreCase));
+        if (ofdKey != null)
+        {
+            var ofdDoc = XDocument.Parse(Encoding.UTF8.GetString(map[ofdKey]));
+            var info = ofdDoc.Descendants(ofdNs + "DocInfo").FirstOrDefault();
+            if (info != null)
+            {
+                var customs = info.Element(ofdNs + "CustomDatas");
+                if (customs == null)
+                {
+                    customs = new XElement(ofdNs + "CustomDatas");
+                    info.Add(customs);
+                }
+                customs.Add(new XElement(ofdNs + "CustomData",
+                    new XAttribute("Name", "DocInfoFiles"),
+                    string.Join(",", fileNames.Select(f => $"{docDir}/{f}"))));
+                map[ofdKey] = ToUtf8Bytes(ofdDoc, indent: false);
+            }
+        }
+
+        return WriteZip(map);
+    }
+
+    private static string GetMainDocId(Dictionary<string, byte[]> map, XNamespace ofdNs)
+    {
+        var ofdKey = map.Keys.FirstOrDefault(k =>
+            k.Equals("OFD.xml", StringComparison.OrdinalIgnoreCase) ||
+            k.EndsWith("/OFD.xml", StringComparison.OrdinalIgnoreCase));
+        if (ofdKey == null) return string.Empty;
+        var doc = XDocument.Parse(Encoding.UTF8.GetString(map[ofdKey]));
+        return doc.Descendants(ofdNs + "DocID").FirstOrDefault()?.Value ?? string.Empty;
     }
 
     // ═════════════════════════════════════════════════════════════════════
@@ -861,58 +1113,90 @@ public static class OfdHDocumentGenerator
     }
 
     // ═════════════════════════════════════════════════════════════════════
-    //  心电图图像（SkiaSharp 合成演示波形）
+    //  心电图图像（纯托管命令 + ManagedRasterBackend 合成波形）
     // ═════════════════════════════════════════════════════════════════════
 
     private static void RenderEcgPng(string outPath)
     {
         const int W = 800, H = 500, GridTop = 66, GridBottom = 428;
-        using var bmp = new SKBitmap(W, H);
-        using (var c = new SKCanvas(bmp))
-        {
-            c.Clear(SKColors.White);
-            // 心电坐标网格（1mm/5mm）
-            using var minor = new SKPaint { Color = new SKColor(250, 216, 222), StrokeWidth = 1f };
-            using var major = new SKPaint { Color = new SKColor(240, 158, 172), StrokeWidth = 1.4f };
-            for (int x = 0; x <= W; x += 5) c.DrawLine(x, GridTop, x, GridBottom, x % 25 == 0 ? major : minor);
-            for (int y = GridTop; y <= GridBottom; y += 5) c.DrawLine(0, y, W, y, y % 25 == 0 ? major : minor);
+        var commands = new List<RasterCommand>();
 
-            // II 导联波形（窦性心律，72 bpm）
-            using var wave = new SKPaint
+        static RasterCommand Line(double x1, double y1, double x2, double y2, RasterColor color, double width)
+            => new()
             {
-                Color = new SKColor(20, 20, 20),
-                StrokeWidth = 2f,
-                IsAntialias = true,
-                Style = SKPaintStyle.Stroke
+                Path = new[]
+                {
+                    new RasterSegment(RasterVerb.Move, new RasterPoint(x1, y1)),
+                    new RasterSegment(RasterVerb.Line, new RasterPoint(x2, y2)),
+                },
+                Paint = new RasterPaint(color),
+                Stroke = new StrokeOptions(width),
             };
-            using var path = new SKPath();
-            float baseline = (GridTop + GridBottom) / 2f, period = 104f; // 25mm/s、5px/mm → RR≈104px
-            for (float x = 6f; x < W - 6f; x += 1.1f)
-            {
-                float y = baseline + EcgOffset(x % period, period);
-                if (path.PointCount == 0) path.MoveTo(x, y); else path.LineTo(x, y);
-            }
-            c.DrawPath(path, wave);
 
-            // 文本
-            var tfBold = SKTypeface.FromFamilyName("SimHei") ?? SKTypeface.FromFamilyName("Microsoft YaHei") ?? SKTypeface.Default;
-            var tf = SKTypeface.FromFamilyName("Microsoft YaHei") ?? SKTypeface.Default;
-            using var paint = new SKPaint { IsAntialias = true };
-            paint.Typeface = tfBold; paint.Color = new SKColor(26, 26, 26); paint.TextSize = 24;
-            c.DrawText("xx市第三人民医院", 20, 38, paint);
-            paint.TextSize = 13;
-            c.DrawText("心电图检查报告", 20, 58, paint);
-            c.DrawText("姓　名：张建国　　病案号：78420931　　科　室：心血管内科　　检查时间：2026-10-18 10:42", 300, 58, paint);
-            paint.Typeface = tfBold; paint.TextSize = 16;
-            c.DrawText("Ⅱ", 12, baseline + 6, paint);
-            paint.Typeface = tf; paint.TextSize = 13; paint.Color = new SKColor(26, 26, 26);
-            c.DrawText("HR 72 bpm　　PR 160 ms　　QRS 92 ms　　QT 400 ms　　QTc 435 ms　　定标：25 mm/s，10 mm/mV", 20, H - 34, paint);
-            paint.Color = new SKColor(110, 110, 110); paint.TextSize = 12;
-            c.DrawText("报告医师：李明　　审核医师：王芳　　（本图像为 GB/T 48666—2026 合规演示数据）", 20, H - 14, paint);
+        // 整页白底（对应 SKCanvas.Clear）
+        commands.Add(new RasterCommand
+        {
+            IsBackground = true,
+            Paint = new RasterPaint(new RasterColor(255, 255, 255, 255)),
+        });
+
+        // 心电坐标网格（1mm/5mm）
+        var minor = new RasterColor(250, 216, 222, 255);
+        var major = new RasterColor(240, 158, 172, 255);
+        for (int x = 0; x <= W; x += 5)
+            commands.Add(Line(x, GridTop, x, GridBottom, x % 25 == 0 ? major : minor, 1));
+        for (int y = GridTop; y <= GridBottom; y += 5)
+            commands.Add(Line(0, y, W, y, y % 25 == 0 ? major : minor, 1));
+
+        // II 导联波形（窦性心律，72 bpm）
+        float baseline = (GridTop + GridBottom) / 2f, period = 104f; // 25mm/s、5px/mm → RR≈104px
+        var wave = new List<RasterSegment>();
+        for (float x = 6f; x < W - 6f; x += 1.1f)
+        {
+            float y = baseline + EcgOffset(x % period, period);
+            wave.Add(new RasterSegment(wave.Count == 0 ? RasterVerb.Move : RasterVerb.Line,
+                new RasterPoint(x, y)));
         }
-        using var img = SKImage.FromBitmap(bmp);
-        using var data = img.Encode(SKEncodedImageFormat.Png, 92);
-        File.WriteAllBytes(outPath, data.ToArray());
+        commands.Add(new RasterCommand
+        {
+            Path = wave,
+            Paint = new RasterPaint(new RasterColor(20, 20, 20, 255)),
+            Stroke = new StrokeOptions(2),
+        });
+
+        // 文本（纯托管字形轮廓；字体按文件名定位，失败回退内置思源黑体）
+        var fonts = new ManagedFontBackend();
+        var ink = new RasterColor(26, 26, 26, 255);
+        void Text(string family, double sizePx, double x, double y, string text, RasterColor? color = null)
+        {
+            var run = fonts.Shape(new FontKey(family), text, sizePx);
+            if (run is null) return;
+            double penX = x;
+            var paint = new RasterPaint(color ?? ink);
+            foreach (var glyph in run.Glyphs)
+            {
+                if (glyph.Segments.Count > 0)
+                    commands.Add(new RasterCommand
+                    {
+                        Path = glyph.Segments,
+                        Paint = paint,
+                        Transform = RasterMatrix.Translate(penX, y),
+                    });
+                penX += glyph.Advance;
+            }
+        }
+
+        Text("SimHei", 24, 20, 38, "xx市第三人民医院");
+        Text("SimHei", 13, 20, 58, "心电图检查报告");
+        Text("", 13, 300, 58, "姓　名：张建国　　病案号：78420931　　科　室：心血管内科　　检查时间：2026-10-18 10:42");
+        Text("SimHei", 16, 12, baseline + 6, "Ⅱ");
+        Text("", 13, 20, H - 34, "HR 72 bpm　　PR 160 ms　　QRS 92 ms　　QT 400 ms　　QTc 435 ms　　定标：25 mm/s，10 mm/mV");
+        Text("", 12, 20, H - 14, "报告医师：李明　　审核医师：王芳　　（本图像为 GB/T 48666—2026 合规演示数据）",
+            new RasterColor(110, 110, 110, 255));
+
+        var page = new RasterPage { Width = W, Height = H, Dpi = 25.4, Commands = commands };
+        using var bitmap = new ManagedRasterBackend().Render(page)!;
+        File.WriteAllBytes(outPath, NetOfd.Core.Imaging.ManagedPngEncoder.Encode(bitmap));
     }
 
     private static float Gauss(float x, float mu, float sigma)

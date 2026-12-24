@@ -28,15 +28,16 @@ namespace NetOfd.Layout.Engine;
 public enum MediaPlacement
 {
     /// <summary>
-    /// 自动（默认）：仅被单个页面引用的资源下沉到 <c>Page_N/PageRes.xml</c> + <c>Page_N/Res/</c>；
+    /// 自动（可选）：仅被单个页面引用的资源下沉到 <c>Page_N/PageRes.xml</c> + <c>Page_N/Res/</c>；
     /// 多页共用、或引用范围无法判定的资源登记到文档级 <c>DocumentRes.xml</c> + <c>Doc_0/Res/</c>。
     /// </summary>
     Auto = 0,
 
     /// <summary>
-    /// 全部登记到文档级 <c>DocumentRes.xml</c>（Java ofdrw 生成侧基线行为，
+    /// 文档级（默认）：全部登记到文档级 <c>DocumentRes.xml</c>（Java ofdrw 生成侧基线行为，
     /// <c>ResManager#addMultiMedia</c> 一律 <c>docRes()</c>）。
-    /// 需要与旧产物逐字节一致、或下游阅读器不支持页级资源时使用。
+    /// 兼容不支持页级资源的下游阅读器（如 ofd.js / ofdreader.net），
+    /// 与 Java/Go 默认产物布局一致，应作为对外分发的默认选择。
     /// </summary>
     DocumentOnly = 1,
 }
@@ -56,11 +57,12 @@ public class ResManager : IResourceProvider
     private readonly List<CT_Font> _fonts = new();
 
     /// <summary>
-    /// 媒体资源落位策略。默认 <see cref="MediaPlacement.Auto"/>：仅单页引用的资源
-    /// 下沉到 <c>Page_N/PageRes.xml</c>（GB/T 48666-2026 §7.2 a 推荐性条款）。
-    /// 置为 <see cref="MediaPlacement.DocumentOnly"/> 可回退到 Java ofdrw 基线行为。
+    /// 媒体资源落位策略。默认 <see cref="MediaPlacement.DocumentOnly"/>：全部登记到
+    /// <c>DocumentRes.xml</c>（Java ofdrw 生成侧基线行为，兼容 ofd.js 等不支持页级资源的阅读器）。
+    /// 置为 <see cref="MediaPlacement.Auto"/> 可启用 GB/T 48666-2026 §7.2 a 推荐性条款：
+    /// 仅单页引用的资源下沉到 <c>Page_N/PageRes.xml</c>。
     /// </summary>
-    public MediaPlacement Placement { get; set; } = MediaPlacement.Auto;
+    public MediaPlacement Placement { get; set; } = MediaPlacement.DocumentOnly;
 
     /// <summary>
     /// 当前渲染页的绝对 loc（形如 <c>/Doc_0/Pages/Page_2/Content.xml</c>），由

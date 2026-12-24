@@ -3,6 +3,7 @@ using NetOfd.Core.PageDescription.Color;
 using NetOfd.Core.PageDescription.Color.colorSpace;
 using NetOfd.Reader;
 using System.Globalization;
+using NetOfd.Converter.Icc;
 
 namespace NetOfd.Converter;
 
@@ -72,9 +73,15 @@ public static class ColorConvert
                     return new[] { g, g, g };
                 }
             case OFDColorSpaceType.CMYK:
-                return comps.Length >= 4
-                    ? CmykToRgb((int)Clamp(comps[0]), (int)Clamp(comps[1]), (int)Clamp(comps[2]), (int)Clamp(comps[3]))
-                    : new[] { 0, 0, 0 };
+                if (comps.Length < 4) return new[] { 0, 0, 0 };
+                {
+                    int cc = Clamp(comps[0]), mm = Clamp(comps[1]), yy = Clamp(comps[2]), kk = Clamp(comps[3]);
+                    // 完整 ICC→sRGB：有 Profile 且解析成功时用真实 ICC 变换；否则回退 DeviceCMYK 公式。
+                    var icc = resMgt?.GetColorSpaceProfileBytes(csId);
+                    if (Icc.IccTransformCache.TryCmykToRgb(icc, cc, mm, yy, kk, out var iccRgb))
+                        return iccRgb;
+                    return CmykToRgb(cc, mm, yy, kk);
+                }
             default:
                 return new[] { 0, 0, 0 };
         }

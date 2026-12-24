@@ -1,4 +1,4 @@
-using SkiaSharp;
+using NetOfd.Core.Rendering;
 
 namespace NetOfd.Converter;
 
@@ -29,7 +29,7 @@ public class ConverterOptions
     public double TextSizeScale { get; set; } = 1.0;
 
     /// <summary>页面背景色，默认白色。</summary>
-    public SKColor Background { get; set; } = SKColors.White;
+    public RasterColor Background { get; set; } = new(255, 255, 255, 255);
 
     /// <summary>是否抗锯齿，默认 true。</summary>
     public bool AntiAlias { get; set; } = true;
@@ -66,7 +66,7 @@ public class ConverterOptions
     /// PDF 输出时是否复用模板层。默认 <c>true</c>。
     /// <para>
     /// 当多页引用<b>同一模板页</b>（抬头、表格框线、二维码区）时，首次直接绘制、
-    /// 第二次起录制为 <see cref="SkiaSharp.SKPicture"/> 并回放，省去重复的图元解析与绘制。
+    /// 第二次起录制为矢量命令序列并回放，省去重复的图元解析与绘制。
     /// 非共享模板不付出录制成本。含 <c>ImageObject</c>/<c>CompositeObject</c> 的模板
     /// 自动回退为直绘——录制画布会把图像烘焙成整幅位图，改变输出体积与画质。
     /// </para>
@@ -128,7 +128,7 @@ public class ConverterOptions
     /// <summary>
     /// SVG 输出时图片是否直通 OFD 原始字节。默认 <c>true</c>。
     /// <para>
-    /// SkiaSharp 的 <see cref="SkiaSharp.SKSvgCanvas"/> 在 <c>DrawBitmap</c> 时会把图片
+    /// 旧版 Skia SVG 画布在 DrawBitmap 时会把图片
     /// <b>重新编码为 PNG 并以 base64 内嵌</b>：实测 1.26MB 的 JPEG 被撑成 5.7MB 的 PNG，
     /// 单页 SVG 达 5.8MB，编码耗时/内存占用随之暴涨。开启后渲染器改用 1×1 透明占位图
     /// 维持几何变换与 defs/use 结构，导出时再按绘制顺序把每个 &lt;image&gt; 的 href
@@ -137,4 +137,16 @@ public class ConverterOptions
     /// </para>
     /// </summary>
     public bool SvgImagePassthrough { get; set; } = true;
+
+    /// <summary>
+    /// 是否在绘制电子印章前清除白色背景（对齐 Java ImageUtils.clearWhiteBackground /
+    /// AWTMaker.Config.setClearStampBackground）。默认 <c>false</c>（保持原贴图行为）。
+    /// <para>部分盖章图片带白色底，直接叠加会遮住页面文字。开启后按
+    /// <see cref="StampBackgroundGrayThreshold"/> 阈值把浅色像素改为透明。</para>
+    /// </summary>
+    public bool ClearStampBackground { get; set; }
+
+    /// <summary>印章白底清理的灰度阈值（0–255），默认 244（Java renderMask 默认值）。
+    /// 灰度 ≥ 阈值 的像素被置为透明；阈值 255 表示不清理无色差纯白以外内容。</summary>
+    public int StampBackgroundGrayThreshold { get; set; } = 244;
 }

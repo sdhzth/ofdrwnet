@@ -3,9 +3,8 @@ using System.IO;
 using System.Linq;
 using NetOfd.Converter;
 using NetOfd.Layout.Element;
-using SkiaSharp;
+using NetOfd.Converter.ManagedSkia;
 using Xunit;
-using Xunit.Abstractions;
 
 namespace NetOfd.Tests.Converter;
 

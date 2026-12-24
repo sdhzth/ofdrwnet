@@ -9,35 +9,19 @@ internal static class ZipIO
 {
     /// <summary>将 zip 内所有条目读入字典，键为 "/"+相对路径（正斜杠）。目录条目（以 / 结尾）被忽略。</summary>
     public static Dictionary<string, byte[]> ReadZip(string path)
-    {
-        var map = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
-        using var za = ZipFile.OpenRead(path);
-        foreach (var entry in za.Entries)
-        {
-            if (IsDirectoryEntry(entry)) continue;
-            using var s = entry.Open();
-            using var ms = new MemoryStream();
-            s.CopyTo(ms);
-            var key = "/" + entry.FullName.Replace('\\', '/').TrimStart('/');
-            map[key] = ms.ToArray();
-        }
-        return map;
-    }
+        => Reprefix(NetOfd.Core.OfdZipGuard.ReadAll(path));
 
     /// <summary>将 zip 字节读入字典，键为 "/"+相对路径（正斜杠）。目录条目（以 / 结尾）被忽略。</summary>
     public static Dictionary<string, byte[]> ReadBytes(byte[] zipBytes)
+        => Reprefix(NetOfd.Core.OfdZipGuard.ReadAll(zipBytes));
+
+    private static Dictionary<string, byte[]> Reprefix(Dictionary<string, byte[]> raw)
     {
         var map = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
-        using var ms = new MemoryStream(zipBytes);
-        using var za = new ZipArchive(ms, ZipArchiveMode.Read);
-        foreach (var entry in za.Entries)
+        foreach (var kv in raw)
         {
-            if (IsDirectoryEntry(entry)) continue;
-            using var s = entry.Open();
-            using var buf = new MemoryStream();
-            s.CopyTo(buf);
-            var key = "/" + entry.FullName.Replace('\\', '/').TrimStart('/');
-            map[key] = buf.ToArray();
+            if (kv.Key.EndsWith('/') || kv.Key.EndsWith('\\')) continue;
+            map["/" + kv.Key.Replace('\\', '/').TrimStart('/')] = kv.Value;
         }
         return map;
     }

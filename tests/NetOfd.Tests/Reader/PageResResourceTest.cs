@@ -1,9 +1,10 @@
+using NetOfd.Core.Rendering;
 using NetOfd.Converter;
 using NetOfd.Core.BasicStructure.Doc;
 using NetOfd.Core.BasicType;
 using NetOfd.Pkg.Container;
 using NetOfd.Reader;
-using SkiaSharp;
+using NetOfd.Converter.ManagedSkia;
 using System.IO.Compression;
 using System.Text;
 using Xunit;
@@ -332,7 +333,7 @@ public class PageResResourceTest
             var page = reader.GetPage(2);
             Assert.NotNull(page);
 
-            var opts = new ConverterOptions { PPM = 8, Background = SKColors.White };
+            var opts = new ConverterOptions { PPM = 8, Background = new RasterColor(255, 255, 255, 255) };
             using var bmp = OfdPageRenderer.Render(page!, resMgt, 210, 297, opts);
             Assert.NotNull(bmp);
 

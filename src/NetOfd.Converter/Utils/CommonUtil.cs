@@ -1,7 +1,7 @@
 using NetOfd.Core.BasicStructure.Doc;
 using NetOfd.Core.BasicType;
 using NetOfd.Core.PageDescription.Color;
-using SkiaSharp;
+using NetOfd.Reader;
 using System.Globalization;
 
 namespace NetOfd.Converter.Utils;
@@ -120,12 +120,25 @@ public static class CommonUtil
     /// </summary>
     /// <param name="color">颜色定义，可为 null</param>
     public static string? ConvertColorToHtml(CT_Color? color)
+        => ConvertColorToHtml(color, null);
+
+    /// <summary>
+    /// CT_Color 转 CSS 颜色字符串（颜色空间感知版）。
+    /// <para>
+    /// 传入 <paramref name="resMgt"/> 时，带 ICC Profile 的 CMYK 颜色会走完整 ICC→sRGB 转换，
+    /// 与 SkiaSharp 渲染路径（OfdPageRenderer）结果一致；为 null 时退化为行内简单公式（旧行为）。
+    /// </para>
+    /// </summary>
+    /// <param name="color">颜色定义，可为 null</param>
+    /// <param name="resMgt">资源管理器（解析 ColorSpace/ICC）；可为 null</param>
+    public static string? ConvertColorToHtml(CT_Color? color, ResourceManage? resMgt)
     {
         if (color is null) return null;
-        var c = OfdColorUtil.ToSKColor(color, SKColors.Black);
-        return c.Alpha == 255
-            ? $"rgb({c.Red},{c.Green},{c.Blue})"
-            : $"rgba({c.Red},{c.Green},{c.Blue},{Fmt(c.Alpha / 255.0)})";
+        var c = OfdColorUtil.ToRasterColor(color,
+            new NetOfd.Core.Rendering.RasterColor(0, 0, 0, 255), resMgt);
+        return c.A == 255
+            ? $"rgb({c.R},{c.G},{c.B})"
+            : $"rgba({c.R},{c.G},{c.B},{Fmt(c.A / 255.0)})";
     }
 
     // ── 变换矩阵 ────────────────────────────────────────────

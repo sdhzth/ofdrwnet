@@ -1,8 +1,9 @@
 using NetOfd.Font;
-using SkiaSharp;
+using NetOfd.Converter.ManagedSkia;
 Console.WriteLine($"embedded available={EmbeddedFonts.IsAvailable}");
-foreach (var (name, tf) in new[] { ("sans", EmbeddedFonts.Sans), ("serif", EmbeddedFonts.Serif) })
+foreach (var (name, bytes) in new[] { ("sans", EmbeddedFonts.SansBytes), ("serif", EmbeddedFonts.SerifBytes) })
 {
+    using var tf = bytes is null ? null : SKTypeface.FromData(SKData.CreateCopy(bytes));
     if (tf is null) { Console.WriteLine($"{name}: NULL"); continue; }
     using var bmp = new SKBitmap(300, 60);
     using var canvas = new SKCanvas(bmp);

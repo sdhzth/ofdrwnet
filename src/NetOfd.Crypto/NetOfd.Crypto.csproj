@@ -14,5 +14,7 @@
   <ItemGroup>
     <ProjectReference Include="..\NetOfd.Core\NetOfd.Core.csproj" />
     <ProjectReference Include="..\NetOfd.Sign\NetOfd.Sign.csproj" />
+    <!-- P1-R3：加密文档 Reader 层直读工厂（Reader 不反向依赖 Crypto，无循环） -->
+    <ProjectReference Include="..\NetOfd.Reader\NetOfd.Reader.csproj" />
   </ItemGroup>
 </Project>

@@ -1,7 +1,7 @@
 using NetOfd.Core.BasicType;
 using NetOfd.Core.PageDescription;
+using NetOfd.Core.Rendering;
 using NetOfd.Reader;
-using SkiaSharp;
 using System.Text;
 
 namespace NetOfd.Converter;
@@ -153,9 +153,8 @@ public class HtmlExporter : IOfdExporter
     {
         using var bmp = _imgMaker.MakePage(pageIndex, _svgMaker.Options)
             ?? throw new GeneralConvertException($"第 {pageIndex} 页渲染为空");
-        using var image = SKImage.FromBitmap(bmp);
-        using var data = image.Encode(SKEncodedImageFormat.Png, 100);
-        string b64 = Convert.ToBase64String(data.ToArray());
+        // MakePage 现返回纯托管 RasterBitmap（RGBA8888），直接交给自研 PNG 编码器。
+        string b64 = Convert.ToBase64String(ManagedPngEncoder.Encode(bmp));
         return $"<img src=\"data:image/png;base64,{b64}\" style=\"display:block;width:{wpx}px;height:{hpx}px;\" alt=\"第 {pageIndex + 1} 页\">";
     }
 
@@ -187,24 +186,15 @@ public class HtmlExporter : IOfdExporter
     private static void AppendTextSpans(StringBuilder sb, CTText text, double ppm)
     {
         // device = Scale(ppm) · Translate(boundary) · CTM  —— 与 OfdPageRenderer.RenderTo 保持一致
-        var m = SKMatrix.CreateScale((float)ppm, (float)ppm);
+        var m = RasterMatrix.Scale(ppm, ppm);
         if (text.Boundary is { } b)
-            m = SKMatrix.Concat(m, SKMatrix.CreateTranslation((float)b.TopLeftX, (float)b.TopLeftY));
+            m = m.Concat(RasterMatrix.Translate(b.TopLeftX, b.TopLeftY));
         if (text.CTM is { Count: >= 6 } ctm)
-            m = SKMatrix.Concat(m, new SKMatrix
-            {
-                ScaleX = (float)ctm[0],
-                SkewY = (float)ctm[1],
-                SkewX = (float)ctm[2],
-                ScaleY = (float)ctm[3],
-                TransX = (float)ctm[4],
-                TransY = (float)ctm[5],
-                Persp2 = 1,
-            });
+            m = m.Concat(new RasterMatrix(ctm[0], ctm[1], ctm[2], ctm[3], ctm[4], ctm[5]));
 
         // 字号：Size 视为毫米（与 ConverterOptions.TextSizeScale 的默认约定一致），
         // 再乘以矩阵的纵向缩放分量换算为像素
-        double vScale = Math.Sqrt(Math.Abs(m.ScaleY * m.ScaleY + m.SkewY * m.SkewY));
+        double vScale = Math.Sqrt(Math.Abs(m.D * m.D + m.B * m.B));
         double fontPx = text.Size * vScale;
         if (fontPx <= 0) fontPx = 1;
 
@@ -213,7 +203,7 @@ public class HtmlExporter : IOfdExporter
             string s = tc.Text ?? "";
             if (s.Trim().Length == 0) continue;
 
-            var p = m.MapPoint((float)tc.X, (float)tc.Y);
+            var p = m.Transform(new RasterPoint(tc.X, tc.Y));
             // span 以基线定位：top 需要上移一个字号高度
             double top = p.Y - fontPx;
             sb.Append("<span style=\"position:absolute;")

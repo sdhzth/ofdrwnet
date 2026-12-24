@@ -61,6 +61,22 @@ public partial class OFDReader : IDisposable
         Initialize();
     }
 
+    /// <summary>
+    /// P1-J：从已解压目录打开 OFD（对应 Java OFDReader 传入目录的重载）。
+    /// 不解压/复制文件，直接以该目录作为包根；调用方负责目录生命周期。
+    /// </summary>
+    public static OFDReader FromDirectory(string directory)
+        {
+        var reader = new OFDReader(OFDDir.FromDirectory(directory));
+        return reader;
+    }
+
+    private OFDReader(OFDDir ofdDir)
+    {
+        _ofdDir = ofdDir;
+        Initialize();
+    }
+
     // ── 初始化 ────────────────────────────────────────────────
     private void Initialize()
     {
@@ -101,6 +117,21 @@ public partial class OFDReader : IDisposable
 
     /// <summary>获取资源管理器</summary>
     public ResourceManage GetResourceManager() => _resMgt!;
+
+    /// <summary>P1-R12：列出文档内全部图片资源（不解码像素）。</summary>
+    public IReadOnlyList<ImageInfo> GetImages() => _resMgt!.GetImages();
+
+    /// <summary>P1-R12：按 ID 查找图片资源；未找到返回 null。</summary>
+    public ImageInfo? GetImage(string id) => _resMgt!.GetImage(id);
+
+    /// <summary>P1-R12：按数字 ID 查找图片资源；未找到返回 null。</summary>
+    public ImageInfo? GetImage(long id) => _resMgt!.GetImage(id);
+
+    /// <summary>P1-R12：打开原始图片流（不解码/不重采样）。</summary>
+    public Stream OpenImage(string id) => _resMgt!.OpenImage(id);
+
+    /// <summary>P1-R12：将指定（或全部）原始图片导出为 ZIP；输出流由调用方关闭。</summary>
+    public void WriteImages(Stream output, params string[] ids) => _resMgt!.WriteImages(output, ids);
 
     /// <summary>获取资源定位器</summary>
     public ResourceLocator GetResourceLocator() => _rl!;
@@ -153,6 +184,9 @@ public partial class OFDReader : IDisposable
         _rl = new ResourceLocator(_ofdDir, _docDir);
         _resMgt = new ResourceManage(_docDir, _document);
         _docIndex = docIndex;
+        // P1-E：页 XML 缓存按「页序号」索引，切换文档后旧文档的 XElement 必须失效，
+        // 否则 GetPage 会命中旧文档同名页，返回错误内容。
+        _pageElementCache = null;
         return _document;
     }
 
@@ -169,6 +203,7 @@ public partial class OFDReader : IDisposable
         var oldRl = _rl;
         var oldResMgt = _resMgt;
         var oldDocIndex = _docIndex;
+        var oldPageCache = _pageElementCache;
         try
         {
             return CdDoc(docIndex);
@@ -180,6 +215,8 @@ public partial class OFDReader : IDisposable
             _rl = oldRl;
             _resMgt = oldResMgt;
             _docIndex = oldDocIndex;
+            // P1-E：GetDoc 是只读查询，切换期间清掉的页缓存应随状态一起恢复。
+            _pageElementCache = oldPageCache;
         }
     }
 
@@ -657,7 +694,7 @@ public partial class OFDReader : IDisposable
         if (_rl!.Exist(loc)) return _rl.Get(loc);
 
         var parts = loc.Parts();
-        if (parts.Length > 1 && parts[0].StartsWith("Doc_", StringComparison.OrdinalIgnoreCase))
+        if (parts.Length > 1 && NetOfd.Pkg.Container.VirtualContainer.Compatibility.PathStartsWith(parts[0], "Doc_"))
         {
             var stripped = new STLoc(string.Join('/', parts.Skip(1)));
             if (_rl.Exist(stripped)) return _rl.Get(stripped);

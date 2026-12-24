@@ -28,6 +28,20 @@ public sealed class OfdValidator
         public int ReferenceCount { get; init; }
         public int ReferenceMismatch { get; init; }
         public string PropertyInfo { get; init; } = "";
+
+        /// <summary>P0-S2：证书链/有效期/KeyUsage 是否已检查（未传策略时为 null）。</summary>
+        public bool? CertTrustChecked { get; init; }
+        public bool? CertTrustValid { get; init; }
+        public string? CertTrustError { get; init; }
+        /// <summary>P0-S2：离线吊销证据是否已检查。</summary>
+        public bool? RevocationChecked { get; init; }
+        public bool? CertRevoked { get; init; }
+        public string? RevocationError { get; init; }
+        /// <summary>P0-S3：RFC3161 时间戳是否已检查（无 token 时为 null）。</summary>
+        public bool? TimestampChecked { get; init; }
+        public bool? TimestampValid { get; init; }
+        public string? TimestampError { get; init; }
+        public DateTime? TimestampTime { get; init; }
     }
 
     /// <summary>整篇文档的验证结果。</summary>
@@ -40,14 +54,17 @@ public sealed class OfdValidator
     }
 
     /// <summary>验证 OFD 文件中的所有签名。</summary>
-    public static VerifyResult Verify(string ofdPath)
+    public static VerifyResult Verify(string ofdPath) => Verify(ofdPath, (NetOfd.Core.OfdInputOptions?)null);
+
+    /// <summary>按输入资源上限验证 OFD 文件中的所有签名。</summary>
+    public static VerifyResult Verify(string ofdPath, NetOfd.Core.OfdInputOptions? inputOptions)
     {
         Dictionary<string, byte[]> map;
         try
         {
-            map = OfdSigner.ReadZip(ofdPath);
+            map = OfdSigner.ReadZip(ofdPath, inputOptions);
         }
-        catch (Exception ex) when (ex is InvalidOperationException or InvalidDataException)
+        catch (Exception ex) when (ex is InvalidOperationException or InvalidDataException or IOException)
         {
             return new VerifyResult { AllValid = false, Error = $"无法读取 OFD 文件：{ex.Message}" };
         }
@@ -55,21 +72,55 @@ public sealed class OfdValidator
     }
 
     /// <summary>验证 OFD 字节中的所有签名。</summary>
-    public static VerifyResult Verify(byte[] ofdBytes)
+    public static VerifyResult Verify(byte[] ofdBytes) => Verify(ofdBytes, (NetOfd.Core.OfdInputOptions?)null);
+
+    /// <summary>按输入资源上限验证 OFD 字节中的所有签名。</summary>
+    public static VerifyResult Verify(byte[] ofdBytes, NetOfd.Core.OfdInputOptions? inputOptions)
     {
         Dictionary<string, byte[]> map;
         try
         {
-            map = OfdSigner.ReadZip(ofdBytes);
+            map = OfdSigner.ReadZip(ofdBytes, inputOptions);
         }
-        catch (Exception ex) when (ex is InvalidOperationException or InvalidDataException)
+        catch (Exception ex) when (ex is InvalidOperationException or InvalidDataException or IOException)
         {
             return new VerifyResult { AllValid = false, Error = $"无法读取 OFD 数据：{ex.Message}" };
         }
         return VerifyCore(map);
     }
 
-    private static VerifyResult VerifyCore(Dictionary<string, byte[]> map)
+    /// <summary>
+    /// P0-S2/S3：按策略验证 OFD 文件中的所有签名。
+    /// <para>未传 <paramref name="policy"/> 或策略未启用时，行为与 <see cref="Verify(string)"/> 完全一致。</para>
+    /// </summary>
+    public static VerifyResult Verify(string ofdPath, SignatureValidationPolicy? policy)
+        => Verify(ofdPath, policy, null);
+
+    /// <summary>同时指定验签策略与输入资源上限。</summary>
+    public static VerifyResult Verify(string ofdPath, SignatureValidationPolicy? policy, NetOfd.Core.OfdInputOptions? inputOptions)
+    {
+        Dictionary<string, byte[]> map;
+        try { map = OfdSigner.ReadZip(ofdPath, inputOptions); }
+        catch (Exception ex) when (ex is InvalidOperationException or InvalidDataException or IOException)
+        { return new VerifyResult { AllValid = false, Error = $"无法读取 OFD 文件：{ex.Message}" }; }
+        return VerifyCore(map, policy);
+    }
+
+    /// <summary>P0-S2/S3：按策略验证 OFD 字节中的所有签名。</summary>
+    public static VerifyResult Verify(byte[] ofdBytes, SignatureValidationPolicy? policy)
+        => Verify(ofdBytes, policy, null);
+
+    /// <summary>同时指定验签策略与输入资源上限。</summary>
+    public static VerifyResult Verify(byte[] ofdBytes, SignatureValidationPolicy? policy, NetOfd.Core.OfdInputOptions? inputOptions)
+    {
+        Dictionary<string, byte[]> map;
+        try { map = OfdSigner.ReadZip(ofdBytes, inputOptions); }
+        catch (Exception ex) when (ex is InvalidOperationException or InvalidDataException or IOException)
+        { return new VerifyResult { AllValid = false, Error = $"无法读取 OFD 数据：{ex.Message}" }; }
+        return VerifyCore(map, policy);
+    }
+
+    private static VerifyResult VerifyCore(Dictionary<string, byte[]> map, SignatureValidationPolicy? policy = null)
     {
         // 定位签名列表文件：优先 OFD.xml 中的 DocBody/Signatures@Loc，否则扫描
         string? listFile = null;
@@ -84,10 +135,29 @@ public sealed class OfdValidator
         if (records.Count == 0)
             return new VerifyResult { AllValid = false, Error = "签名列表为空" };
 
-        var results = new List<SignatureVerifyResult>();
-        foreach (var (id, type, baseLoc, _) in records)
+        // P1-PERF4：多签名并行验签（各签名校验相互独立），默认开启；
+        // 单签名或显式关闭时保持原串行语义。摘要结果经 ComputeCached 跨签名复用。
+        List<SignatureVerifyResult> results;
+        if (SignatureVerificationOptions.ParallelEnabled && records.Count > 1)
         {
-            results.Add(VerifyOne(map, id, type, baseLoc));
+            var arr = new SignatureVerifyResult[records.Count];
+            Parallel.For(0, records.Count, new ParallelOptions
+            {
+                MaxDegreeOfParallelism = SignatureVerificationOptions.MaxDegreeOfParallelism > 0
+                    ? SignatureVerificationOptions.MaxDegreeOfParallelism
+                    : -1
+            }, i =>
+            {
+                var (id, type, baseLoc, _) = records[i];
+                arr[i] = VerifyOne(map, id, type, baseLoc, policy);
+            });
+            results = arr.ToList();
+        }
+        else
+        {
+            results = new List<SignatureVerifyResult>();
+            foreach (var (id, type, baseLoc, _) in records)
+                results.Add(VerifyOne(map, id, type, baseLoc, policy));
         }
 
         return new VerifyResult
@@ -99,7 +169,8 @@ public sealed class OfdValidator
     }
 
     private static SignatureVerifyResult VerifyOne(
-        Dictionary<string, byte[]> map, string id, string type, string baseLoc)
+        Dictionary<string, byte[]> map, string id, string type, string baseLoc,
+        SignatureValidationPolicy? policy)
     {
         try
         {
@@ -107,8 +178,14 @@ public sealed class OfdValidator
             if (!map.TryGetValue(normBaseLoc, out var descBytes))
                 return Fail(id, type, $"签名描述文件缺失：{normBaseLoc}");
 
-            // 1. References 杂凑校验
+            // 1. References 杂凑校验（P1-S5：严格按 References/@CheckMethod 选择摘要；
+            //    未声明时同时尝试 MD5（Java/Go 缺省）与 SM3（历史 NetOfd 行为），避免跨实现误判）
             var refs = SignatureModels.ParseReferences(descBytes);
+            var checkMethod = SignatureModels.ParseCheckMethod(descBytes);
+            var candidates = SignatureDigest.Candidates(checkMethod);
+            // P0-3：记录实际命中的摘要算法。CheckMethod 缺失时候选含 MD5+SM3，
+            // 策略门槛必须按"实际命中"执行，否则声明空的 MD5 签名可绕过拒绝弱算法策略。
+            var usedMethods = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             int mismatch = 0;
             foreach (var r in refs)
             {
@@ -118,10 +195,17 @@ public sealed class OfdValidator
                     mismatch++;
                     continue;
                 }
-                var hash = GmCrypto.Sm3(content);
-                var expected = Convert.FromBase64String(r.CheckValue);
-                if (!hash.AsSpan().SequenceEqual(expected))
-                    mismatch++;
+                byte[]? expected;
+                try { expected = Convert.FromBase64String(r.CheckValue); }
+                catch (FormatException) { mismatch++; continue; }
+                bool anyMatch = false;
+                foreach (var method in candidates)
+                {
+                    if (expected.Length != SignatureDigest.DigestSize(method)) continue;
+                    if (SignatureDigest.ComputeCached(method, content).AsSpan().SequenceEqual(expected))
+                    { anyMatch = true; usedMethods.Add(method); break; }
+                }
+                if (!anyMatch) mismatch++;
             }
 
             // 2. 读取签名值文件
@@ -132,6 +216,7 @@ public sealed class OfdValidator
 
             // 3. 印章匹配检查（对齐 Java OFDValidator.checkSealMatch）：
             //    电子签章时若 SignedInfo 中声明了 <Seal BaseLoc>，则比对 Seal.esl 与签章数据内嵌印章
+            byte[]? sealForPolicy = null;
             if (!string.Equals(type, "Sign", StringComparison.OrdinalIgnoreCase))
             {
                 var sealLoc = SignatureModels.ParseSealBaseLoc(descBytes);
@@ -142,6 +227,7 @@ public sealed class OfdValidator
                         return Fail(id, type, $"电子印章文件缺失：{normSeal}");
                     if (!CheckSealMatch(sealBytes, svBytes))
                         return Fail(id, type, "印章(Seal.esl)与电子签章数据(SignedValue.dat)中的印章不匹配");
+                    sealForPolicy = sealBytes;
                 }
             }
 
@@ -156,30 +242,125 @@ public sealed class OfdValidator
             var timeStr = verify.TimeInfoText;
             if (TryParseTimeText(timeStr, out var dt2)) signTime = dt2;
 
-            if (mismatch > 0)
-                return new SignatureVerifyResult
+            // 6. P0-S2/S3：证书链 / 有效期 / 离线吊销 / RFC3161 时间戳（可选策略）
+            CertificateTrustCheck? trust = null;
+            RevocationCheck? revocation = null;
+            TimestampCheck? timestamp = null;
+            if (policy is { IsEnabled: true })
+            {
+                if (policy.TrustAnchors.Count > 0)
                 {
-                    SignId = id,
-                    Type = type,
-                    Valid = false,
-                    Error = $"{mismatch} 个受保护文件杂凑不一致（可能被篡改）",
-                    CertSubject = subject,
-                    SignTime = signTime,
-                    ReferenceCount = refs.Count,
-                    ReferenceMismatch = mismatch,
-                    PropertyInfo = parsed.PropertyInfo
-                };
+                    trust = CertificateTrustValidator.VerifyChain(parsed.Cert, policy.TrustAnchors,
+                        policy.IntermediateCertificates, policy.VerificationTime, policy.ClockSkew,
+                        policy.RequireDigitalSignatureKeyUsage, policy.CheckValidityPeriod);
+                }
+                revocation = CertificateTrustValidator.CheckRevocation(parsed.Cert,
+                    policy.CrlResponses, policy.OcspResponses, policy.VerificationTime,
+                    policy.RevocationMaxAge, policy.RequireRevocationEvidence, policy.FailOnMissingRevocationEvidence);
+                if (policy.TimestampTokens.Count > 0)
+                {
+                    var anchors = policy.TimestampTrustAnchors.Count > 0
+                        ? policy.TimestampTrustAnchors : policy.TrustAnchors;
+                    // P1-C：按 messageImprint 选出绑定当前签名值的 token；无匹配时保留 [0] 兼容旧行为。
+                    var token = policy.TimestampTokens.FirstOrDefault(t => Rfc3161Verifier.MatchesData(t, svBytes))
+                                 ?? policy.TimestampTokens[0];
+                    timestamp = Rfc3161Verifier.Verify(
+                        token, svBytes, parsed.Cert, anchors,
+                        policy.RequireTimestampBindsSignerCertificate);
+                }
+            }
+
+            // P0-S2/S3：任一已执行的检查明确失败 → 整体无效（策略未启用时不改变结果）
+            var policyErrors = new List<string>();
+            if (trust is { Valid: false }) policyErrors.Add(trust.Error ?? "证书链校验失败");
+            if (revocation is { Revoked: true }) policyErrors.Add(revocation.Error ?? "证书已吊销");
+            if (revocation is { Checked: true, Revoked: null } && policy is { FailOnMissingRevocationEvidence: true })
+                policyErrors.Add(revocation.Error ?? "缺少吊销证据");
+            if (timestamp is { Valid: false }) policyErrors.Add(timestamp.Error ?? "时间戳验证失败");
+            if (policy is { RequireTimestamp: true } && timestamp is null)
+                policyErrors.Add("策略要求 RFC3161 时间戳，但未提供 token");
+
+            // P2-合规：摘要算法门槛（拒绝弱算法 / 白名单校验）。
+            // P0-3：未声明 CheckMethod 时按实际命中的算法检查（Candidates 含 MD5+SM3），
+            //       任一命中算法违规即失败；不再因 Canonical(null)==null 而整段跳过。
+            if (policy is not null)
+            {
+                var declared = SignatureDigest.Canonical(checkMethod);
+                var methodsToCheck = declared is not null
+                    ? new[] { declared }
+                    : usedMethods.ToArray();
+                foreach (var method in methodsToCheck)
+                {
+                    var violation = policy.CheckDigestAlgorithm(method);
+                    if (violation is not null) policyErrors.Add(violation);
+                }
+            }
+
+            // P0-S1/S4：电子印章自身签名、证书列表与有效期（仅在传入策略时执行）。
+            if (policy is not null && sealForPolicy is not null)
+            {
+                SealInfo? sealInfo = null;
+                try { sealInfo = SesSeal.Parse(sealForPolicy); }
+                catch (Exception ex) when (ex is SignException or ArgumentException or InvalidOperationException)
+                {
+                    // P1-A：只要启用了任一印章检查，解析失败就不能静默放过；
+                    //       显式开关 FailOnUnparseableSeal 可让"完全不检查印章"的场景也失败。
+                    var sealChecksEnabled = policy.FailOnUnparseableSeal ||
+                        policy.CheckSealSelfSignature || policy.RequireSealCertInCertList || policy.CheckSealValidityPeriod;
+                    if (sealChecksEnabled)
+                        policyErrors.Add($"电子印章结构无法解析为 SESeal：{ex.Message}");
+                }
+                if (sealInfo is not null)
+                {
+                    if (policy.CheckSealSelfSignature)
+                    {
+                        bool selfOk;
+                        try { selfOk = sealInfo.Verify(); }
+                        catch (Exception ex) when (ex is SignException or ArgumentException) { selfOk = false; }
+                        if (!selfOk) policyErrors.Add("电子印章自身签名验证失败");
+                    }
+                    // P1-B：空证书列表不再自动放行 —— 列表为空说明印章证书链证据缺失。
+                    if (policy.RequireSealCertInCertList &&
+                        !sealInfo.Certs.Any(c => c.AsSpan().SequenceEqual(sealInfo.CertDer)))
+                        policyErrors.Add("印章证书未出现在 eSealInfo 的证书列表中");
+                    if (policy.CheckSealValidityPeriod)
+                    {
+                        var now = (policy.VerificationTime ?? DateTime.UtcNow).ToUniversalTime();
+                        var skew = policy.ClockSkew;
+                        if (sealInfo.ValidStart is DateTime start && now < start - skew)
+                            policyErrors.Add("电子印章尚未生效");
+                        if (sealInfo.ValidEnd is DateTime end && now > end + skew)
+                            policyErrors.Add("电子印章已过期");
+                    }
+                }
+            }
+
+            var valid = mismatch == 0 && policyErrors.Count == 0;
+            var error = mismatch > 0
+                ? $"{mismatch} 个受保护文件杂凑不一致（可能被篡改）"
+                : policyErrors.Count > 0 ? string.Join("；", policyErrors) : null;
 
             return new SignatureVerifyResult
             {
                 SignId = id,
                 Type = type,
-                Valid = true,
+                Valid = valid,
+                Error = error,
                 CertSubject = subject,
-                SignTime = signTime,
+                SignTime = timestamp is { Valid: true } ? timestamp.Time : signTime,
                 ReferenceCount = refs.Count,
-                ReferenceMismatch = 0,
-                PropertyInfo = parsed.PropertyInfo
+                ReferenceMismatch = mismatch,
+                PropertyInfo = parsed.PropertyInfo,
+                CertTrustChecked = trust?.Checked,
+                CertTrustValid = trust?.Valid,
+                CertTrustError = trust?.Error,
+                RevocationChecked = revocation?.Checked,
+                CertRevoked = revocation?.Revoked,
+                RevocationError = revocation?.Error,
+                TimestampChecked = timestamp?.Checked,
+                TimestampValid = timestamp?.Valid,
+                TimestampError = timestamp?.Error,
+                TimestampTime = timestamp?.Time
             };
         }
         catch (Exception ex)

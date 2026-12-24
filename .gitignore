@@ -40,3 +40,9 @@ test_xelement.csx
 # ============================================================
 /-p/
 _probe/
+
+# 开发期探针样本（非发布内容）
+/samples/CffCoverageAudit/
+/samples/FullExportProbe/
+/samples/FullRoundTripProbe/
+/samples/PngDecodeProbe/

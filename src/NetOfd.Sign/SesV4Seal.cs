@@ -55,13 +55,14 @@ public static class SesV4Seal
     /// <param name="validStart">印章有效期起始</param>
     /// <param name="validEnd">印章有效期截止</param>
     /// <param name="version">印章结构版本（4 或 5，默认 4）</param>
+    /// <param name="includeCertInList">是否把印章证书写入 eSealInfo 证书列表（默认 true；false 用于 P1-B 边界测试）</param>
     /// <returns>SESeal DER 编码</returns>
     public static byte[] Build(
         string esId, string vid, string sealName, int sealType,
         byte[] pictureData, string pictureType, int widthMm, int heightMm,
         X509Certificate sealCert, AsymmetricCipherKeyPair sealKeyPair,
         DateTime createDate, DateTime validStart, DateTime validEnd,
-        int version = 4)
+        int version = 4, bool includeCertInList = true)
     {
         // SES_Header: { id "ES", version, vid }
         var header = new DerSequence(
@@ -76,9 +77,10 @@ public static class SesV4Seal
             new DerInteger(widthMm),
             new DerInteger(heightMm));
 
-        // 证书列表（仅一个印章证书）
-        var certList = new DerSequence(
-            new DerOctetString(sealCert.GetEncoded()));
+        // 证书列表（默认仅一个印章证书；测试可构造空列表验证策略不静默放行）
+        var certList = includeCertInList
+            ? new DerSequence(new DerOctetString(sealCert.GetEncoded()))
+            : new DerSequence();
 
         // SES_ESPropertyInfo
         var property = new DerSequence(

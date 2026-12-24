@@ -100,4 +100,22 @@ public class CT_EncryptInfo : OFDElement
     }
 
     public string? GetEntriesMapLoc() => GetChildText("EntriesMapLoc");
+
+    /// <summary>
+    /// 【可选】加密操作的附加描述集合（OFD 2.0 / GM/T 0099，对齐 Java OFDEncryptor.setParameters）。
+    /// 设为 null 表示移除该子元素。
+    /// </summary>
+    public CT_EncryptInfo SetParameters(NetOfd.Core.Signatures.Parameters? parameters)
+    {
+        var old = GetChildElement("Parameters");
+        if (parameters is null) old?.Remove();
+        else SetOFDEntity(parameters);
+        return this;
+    }
+
+    public NetOfd.Core.Signatures.Parameters? GetParameters()
+    {
+        var e = GetChildElement("Parameters");
+        return e is null ? null : new NetOfd.Core.Signatures.Parameters(e);
+    }
 }

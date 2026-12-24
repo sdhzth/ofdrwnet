@@ -4,7 +4,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using NetOfd.Layout.Edit;
-using SkiaSharp;
+using NetOfd.Converter.ManagedSkia;
 using Xunit;
 
 namespace NetOfd.Tests.Edit;
@@ -58,6 +58,27 @@ public class CompressionOptionsTest
 
         Assert.Equal(70, new CompressionOptions { Level = CompressionPreset.Strong, Quality = 70 }.Quality);
         Assert.Equal(200, new CompressionOptions { MaxDpi = 200 }.MaxDpi);
+    }
+
+    [Fact]
+    public void P1L_LossyCompression_ShouldSkipSignatureProtectedImage()
+    {
+        var image = MakeNoisyJpeg();
+        var sigXml = System.Text.Encoding.UTF8.GetBytes(
+            "<ofd:Signatures xmlns:ofd=\"http://www.ofdspec.org/2016\"><ofd:Signature>" +
+            "<ofd:References><ofd:Reference FileRef=\"Res/pic1.jpg\" CheckValue=\"x\"/>" +
+            "</ofd:References></ofd:Signature></ofd:Signatures>");
+        var map = MapWith(image);
+        map["Doc_0/Signatures.xml"] = sigXml;
+
+        var lossy = new CompressionOptions { Mode = OfdCompressionMode.Lossy, Quality = 20 };
+        var bytes = ZipMapIO.WriteZipToBytes(map, lossy);
+        // 受签名保护的图片必须原样，否则签名 References 摘要失配
+        Assert.Equal(image, ZipEntry(bytes, "Doc_0/Res/pic1.jpg"));
+
+        // 对照组：无签名描述时，同一图片在有损模式下确实被重编码（字节应变化/变小）
+        var unsigned = ZipMapIO.WriteZipToBytes(MapWith(image), lossy);
+        Assert.NotEqual(image, ZipEntry(unsigned, "Doc_0/Res/pic1.jpg"));
     }
 
     [Fact]

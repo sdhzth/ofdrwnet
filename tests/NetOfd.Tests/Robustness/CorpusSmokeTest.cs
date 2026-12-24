@@ -6,7 +6,6 @@ using System.Linq;
 using NetOfd.Converter;
 using NetOfd.Reader;
 using Xunit;
-using Xunit.Abstractions;
 
 namespace NetOfd.Tests.Robustness;
 

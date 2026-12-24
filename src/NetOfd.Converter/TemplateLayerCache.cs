@@ -1,4 +1,4 @@
-using SkiaSharp;
+using NetOfd.Converter.ManagedSkia;
 using System.Xml.Linq;
 
 namespace NetOfd.Converter;

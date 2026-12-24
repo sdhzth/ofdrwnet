@@ -20,6 +20,12 @@ public class CT_VPreferences : OFDElement
     {
     }
 
+    /// <summary>从已有 XML 节点包装。</summary>
+    public CT_VPreferences(System.Xml.Linq.XElement element)
+        : base(element)
+    {
+    }
+
     /// <summary>
     /// 是否在标题栏显示文档标题
     /// <para>

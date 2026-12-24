@@ -26,6 +26,8 @@ public class CT_DrawParam : OFDElement
     internal LineCapType? RawCap => GetChildText("Cap") is null ? null : Cap;
     internal double? RawAlpha => GetAttr("Alpha") is null ? null : Alpha;
     internal bool? RawVisible => GetAttr("Visible") is null ? null : Visible;
+    // P1-P7：混合模式原始值（区分未声明与显式值，供继承链合并）
+    internal string? RawComposite => GetAttr("Composite");
     internal Color.CT_Color? RawStrokeColor => GetChildElement("StrokeColor") is null ? null : StrokeColor;
     internal Color.CT_Color? RawFillColor => GetChildElement("FillColor") is null ? null : FillColor;
 
@@ -120,6 +122,31 @@ public class CT_DrawParam : OFDElement
             return v is null ? LineJoinType.Miter : Enum.Parse<LineJoinType>(v, ignoreCase: true);
         }
         set => SetChildText("Join", value.ToString());
+    }
+
+    /// <summary>
+    /// 虚线样式（规范/Java 属性名 DashPattern），空格分隔的「线长 空白」交替序列，单位 mm。
+    /// null 表示未声明（可继承）；读取回退历史私有写法 Dash。
+    /// </summary>
+    public STArray? DashPattern
+    {
+        get
+        {
+            var v = GetAttr("DashPattern") ?? GetAttr("Dash");
+            return v is null ? null : STArray.Parse(v);
+        }
+        set => SetAttr("DashPattern", value?.ToString());
+    }
+
+    /// <summary>虚线偏移量（规范/Java 属性名 DashOffset），单位 mm。null 表示未声明。</summary>
+    public double? DashOffset
+    {
+        get
+        {
+            var v = GetAttr("DashOffset");
+            return v is null ? null : STBase.ToDouble(v);
+        }
+        set => SetAttr("DashOffset", value is null ? null : STBase.Fmt(value.Value));
     }
 
     public LineCapType Cap

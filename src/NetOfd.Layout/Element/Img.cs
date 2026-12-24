@@ -50,11 +50,12 @@ public class Img : Div
     {
         try
         {
-            using var bitmap = SkiaSharp.SKBitmap.Decode(Src!);
-            if (bitmap is not null)
+            // 纯托管文件头探测，替代 SkiaSharp.SKBitmap.Decode（不解码全图、零 Skia 依赖）。
+            var size = NetOfd.Layout.Element.Canvas.ImageSizeProbe.TryGetPixelSize(Src!);
+            if (size is { } s)
             {
-                Width = bitmap.Width / 5.0;
-                Height = bitmap.Height / 5.0;
+                Width = s.Width / 5.0;
+                Height = s.Height / 5.0;
             }
         }
         catch

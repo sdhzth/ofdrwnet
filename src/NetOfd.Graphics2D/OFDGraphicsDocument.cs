@@ -8,6 +8,7 @@ using NetOfd.Core.BasicStructure.OFD;
 using NetOfd.Core.BasicStructure.PageObj;
 using NetOfd.Core.BasicStructure.PageObj.Layer;
 using NetOfd.Core.BasicStructure.PageTree;
+using NetOfd.Core.Attachment;
 using NetOfd.Core.BasicType;
 using NetOfd.Core.PageDescription;
 using NetOfd.Core.PageDescription.DrawParam;
@@ -121,6 +122,67 @@ public class OFDGraphicsDocument : IDisposable
 
     /// <summary>添加绘制参数</summary>
     public STRefID AddDrawParam(CT_DrawParam dp) => ResMgr.AddDrawParam(dp);
+
+    /// <summary>
+    /// 添加附件文件（对应 Java OFDGraphicsDocument.addAttachment(Path)）。
+    /// 自动生成 CTAttachment 元数据（名称、大小 KB、创建时间、对象 ID），
+    /// 文件字节写入 Doc_0/Res 并在 Document.xml 挂 Attachments 入口。
+    /// <para>返回附件对象 ID（ST_ID 字符串）。</para>
+    /// </summary>
+    public string AddAttachment(string filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+            throw new FileNotFoundException("附件文件不存在", filePath);
+
+        string fileName = Path.GetFileName(filePath);
+        var bytes = File.ReadAllBytes(filePath);
+        var att = new CTAttachment
+        {
+            Name = fileName,
+            CreationDate = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
+            Size = Math.Round(bytes.Length / 1024d, 3),
+            ID = new STID(NewId()).Value.ToString(),
+        };
+        return AddAttachment(att, new MemoryStream(bytes, writable: false));
+    }
+
+    /// <summary>
+    /// 按自定义元数据添加附件（对应 Java OFDGraphicsDocument.addAttachment(CT_Attachment, InputStream)）。
+    /// 同名资源覆盖；返回附件对象 ID。
+    /// </summary>
+    public string AddAttachment(CTAttachment attachment, Stream input)
+    {
+        if (attachment is null) throw new ArgumentNullException(nameof(attachment));
+        if (input is null) throw new ArgumentNullException(nameof(input));
+        if (string.IsNullOrWhiteSpace(attachment.Name))
+            throw new ArgumentException("附件名称不能为空", nameof(attachment));
+
+        var res = DocDir.ObtainRes();
+        string fileName = Path.GetFileName(attachment.Name);
+        using var ms = new MemoryStream();
+        input.CopyTo(ms);
+        byte[] data = ms.ToArray();
+        res.AddResource(fileName, data);
+        attachment.Size = Math.Round(data.Length / 1024d, 3);
+        attachment.FileLoc = new STLoc($"/Doc_0/Res/{fileName}");
+        if (string.IsNullOrEmpty(attachment.Element.Attribute("ID")?.Value))
+            attachment.ID = new STID(NewId()).Value.ToString();
+
+        var attachments = ReadAttachments() ?? new Attachments();
+        attachments.AddAttachment(attachment);
+        DocDir.PutFile("Attachments.xml", attachments.Element);
+
+        var doc = DocDir.ObtainDocument();
+        doc.Attachments = new STLoc("Attachments.xml");
+        DocDir.SetDocument(doc);
+        return attachment.ID;
+    }
+
+    private Attachments? ReadAttachments()
+    {
+        var e = DocDir.GetFile("Attachments.xml");
+        return e is null ? null : new Attachments(e);
+    }
 
     /// <summary>关闭文档并写出 OFD 文件</summary>
     public void Close()

@@ -4,9 +4,11 @@
     <RootNamespace>NetOfd.Tests</RootNamespace>
     <IsPackable>false</IsPackable>
     <IsTestProject>true</IsTestProject>
+    <!-- xUnit v3: test projects are stand-alone executables -->
+    <OutputType>Exe</OutputType>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="xunit" />
+    <PackageReference Include="xunit.v3" />
     <PackageReference Include="xunit.runner.visualstudio" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" />
     <PackageReference Include="coverlet.collector" />
@@ -23,6 +25,7 @@
     <None Include="Resources\sign_key.pem" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Resources\areaholder_fields.ofd" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Resources\pdf_real_ofdrw_test3.pdf" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="Resources\examplepicture_nl.jb2" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\src\NetOfd\NetOfd.csproj" />

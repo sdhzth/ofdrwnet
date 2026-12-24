@@ -18,29 +18,24 @@ public sealed class ArchiveContext : IDisposable
     private readonly Dictionary<string, byte[]> _entries;
     private bool _disposed;
 
-    public ArchiveContext(string ofdPath)
+    public ArchiveContext(string ofdPath, NetOfd.Core.OfdInputOptions? options = null)
     {
         _entries = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
-        using var zip = ZipFile.OpenRead(ofdPath);
-        Load(zip.Entries);
+        Load(NetOfd.Core.OfdZipGuard.ReadAll(ofdPath, options));
     }
 
-    public ArchiveContext(byte[] ofdBytes)
+    public ArchiveContext(byte[] ofdBytes, NetOfd.Core.OfdInputOptions? options = null)
     {
         _entries = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
-        using var ms = new MemoryStream(ofdBytes);
-        using var zip = new ZipArchive(ms);
-        Load(zip.Entries);
+        Load(NetOfd.Core.OfdZipGuard.ReadAll(ofdBytes, options));
     }
 
-    private void Load(IEnumerable<ZipArchiveEntry> entries)
+    private void Load(IReadOnlyDictionary<string, byte[]> entries)
     {
         foreach (var entry in entries)
         {
-            if (entry.FullName.EndsWith("/")) continue;
-            using var ms = new MemoryStream();
-            entry.Open().CopyTo(ms);
-            _entries["/" + entry.FullName.Replace('\\', '/')] = ms.ToArray();
+            if (entry.Key.EndsWith("/")) continue;
+            _entries["/" + entry.Key.Replace('\\', '/')] = entry.Value;
         }
     }
 

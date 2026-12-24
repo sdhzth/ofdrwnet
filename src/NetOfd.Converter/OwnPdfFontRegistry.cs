@@ -13,9 +13,24 @@ namespace NetOfd.Converter;
 /// </summary>
 public static class OwnPdfFontRegistry
 {
+    // 显式注册的字节是权威数据，保留全量（淘汰会导致内嵌字体找不到）。
     private static readonly ConcurrentDictionary<string, byte[]> s_embedded = new(StringComparer.OrdinalIgnoreCase);
-    private static readonly ConcurrentDictionary<string, byte[]> s_cache = new(StringComparer.OrdinalIgnoreCase);
-    private static readonly ConcurrentDictionary<string, TrueTypeReader> s_readers = new(StringComparer.OrdinalIgnoreCase);
+    // P1-性能：查找缓存与解析结果改为带预算 LRU（原 ConcurrentDictionary 无界）。
+    private static BoundedLruCache<string, byte[]> s_cache =
+        new(CachePolicy.Default.MaxPdfFontEntries, static v => v.LongLength, capacity: 128);
+    private static BoundedLruCache<string, TrueTypeReader> s_readers =
+        new(CachePolicy.Default.MaxPdfFontEntries, static _ => 1, capacity: 128);
+
+    /// <summary>诊断用：PDF 字体查找/解析缓存当前条目数（P1-性能测试）。</summary>
+    internal static (int Bytes, int Readers) CacheCounts => (s_cache.Count, s_readers.Count);
+
+    /// <summary>按策略预算重建 PDF 字体缓存（P1-性能）。</summary>
+    internal static void Configure(CachePolicy policy)
+    {
+        // P1-F：原地更新预算，不替换实例，避免与并发 GetOrAdd 竞态。
+        s_cache.Reconfigure(policy.MaxPdfFontEntries);
+        s_readers.Reconfigure(policy.MaxPdfFontEntries);
+    }
 
     // OFD 内码名 / 中文名 → 字体文件名（在搜索目录中按此名定位）。
     // 注意：不映射微软雅黑（msyh.ttc）——雅黑文档统一走 SimSun→simhei.ttf 兜底。
@@ -108,13 +123,14 @@ public static class OwnPdfFontRegistry
     {
         if (string.IsNullOrWhiteSpace(name)) return null;
         string key = name!;
-        if (s_cache.TryGetValue(key, out var cached)) return cached;
+        if (s_cache.TryGetValue(key, out var cached))
+            return cached.Length == 0 ? null : cached; // 空数组表示 miss
+
         if (!s_systemFonts.TryGetValue(key, out var file)) return null;
 
-        byte[]? bytes = TryReadFontFile(file);
-        if (bytes is null) s_cache[key] = Array.Empty<byte>(); // 记录 miss，避免反复扫目录
-        else s_cache[key] = bytes;
-        return bytes is null || bytes.Length == 0 ? null : bytes;
+        // 记录 miss（空数组）避免反复扫目录；同时作为 LRU 值参与淘汰。
+        var bytes = s_cache.GetOrAdd(key, _ => TryReadFontFile(file) ?? Array.Empty<byte>());
+        return bytes.Length == 0 ? null : bytes;
     }
 
     /// <summary>在搜索目录中按文件名定位字体文件。</summary>

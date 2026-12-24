@@ -3,7 +3,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using NetOfd.Converter;
-using SkiaSharp;
+using NetOfd.Converter.ManagedSkia;
 using Xunit;
 
 namespace NetOfd.Tests.Converter;

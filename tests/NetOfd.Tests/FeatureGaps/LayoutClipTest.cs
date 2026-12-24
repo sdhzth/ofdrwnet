@@ -2,7 +2,7 @@ using System;
 using System.IO;
 using NetOfd.Core.BasicType;
 using NetOfd.Layout;
-using SkiaSharp;
+using NetOfd.Converter.ManagedSkia;
 using Xunit;
 
 namespace NetOfd.Tests.FeatureGaps;
@@ -42,9 +42,9 @@ public class LayoutClipTest
         AssertWhite(bmp.GetPixel(150 * 4, 20 * 4));
     }
 
-    private static void AssertRed(SKColor c)
-        => Assert.True(c.Red > 140 && c.Green < 90 && c.Blue < 90, $"应为红色，实际 {c.Red},{c.Green},{c.Blue}");
+    private static void AssertRed((byte R, byte G, byte B, byte A) c)
+        => Assert.True(c.R > 140 && c.G < 90 && c.B < 90, $"应为红色，实际 {c.R},{c.G},{c.B}");
 
-    private static void AssertWhite(SKColor c)
-        => Assert.True(c.Red > 240 && c.Green > 240 && c.Blue > 240, $"应为白色（裁剪区外），实际 {c.Red},{c.Green},{c.Blue}");
+    private static void AssertWhite((byte R, byte G, byte B, byte A) c)
+        => Assert.True(c.R > 240 && c.G > 240 && c.B > 240, $"应为白色（裁剪区外），实际 {c.R},{c.G},{c.B}");
 }

@@ -40,6 +40,26 @@ public partial class OFDReader
 
     // ── 权限 / 文档结构 ───────────────────────────────────────
 
+    /// <summary>电子病历版式文档类型属性值（GB/T 48666—2026 7.1a）。</summary>
+    public const string OfdHDocumentType = "OFD-H";
+
+    /// <summary>
+    /// 当前打开的是否为电子病历版式文档（OFD.xml 根节点 DocType="OFD-H"）。
+    /// <para>GB/T 48666—2026 7.1a。</para>
+    /// </summary>
+    public bool IsOfdH
+        => string.Equals(GetOfd().OfdDocType, OfdHDocumentType, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// 阅读软件是否应允许对当前文档执行插入页面、调整页面等编辑操作。
+    /// <para>
+    /// GB/T 48666—2026 9.2b：打开 DocType="OFD-H" 的 OFD 文件时，阅读软件应自动禁用文档编辑功能。
+    /// 该判定与文档内是否声明 Permissions 无关——即使 OFD-H 文档未声明 Permissions、
+    /// 或其中 Edit="true"，阅读软件仍应禁用编辑。普通 OFD 文档沿用 Permissions/Edit 声明。
+    /// </para>
+    /// </summary>
+    public bool IsDocumentEditingAllowed => !IsOfdH && Permissions().Edit;
+
     /// <summary>
     /// 文档权限声明（Document.xml → Permissions）。
     /// <para>对齐 ofdgo <c>Reader.Permissions()</c>。未声明时仍返回对象，<see cref="DocumentPermissions.Declared"/> 为 false。</para>

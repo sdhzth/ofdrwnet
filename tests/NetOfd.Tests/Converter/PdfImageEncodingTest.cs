@@ -1,3 +1,4 @@
+using NetOfd.Converter.ManagedSkia;
 using System;
 using System.IO;
 using System.IO.Compression;
@@ -25,22 +26,22 @@ public class PdfImageEncodingTest
 
     private static byte[] MakeJpeg(int w, int h)
     {
-        using var bmp = new SkiaSharp.SKBitmap(w, h);
-        using (var canvas = new SkiaSharp.SKCanvas(bmp))
-            canvas.Clear(new SkiaSharp.SKColor(180, 40, 60, 255));
-        using var img = SkiaSharp.SKImage.FromBitmap(bmp);
-        using var data = img.Encode(SkiaSharp.SKEncodedImageFormat.Jpeg, 90);
+        using var bmp = new SKBitmap(w, h);
+        using (var canvas = new SKCanvas(bmp))
+            canvas.Clear(new SKColor(180, 40, 60, 255));
+        using var img = SKImage.FromBitmap(bmp);
+        using var data = img.Encode(SKEncodedImageFormat.Jpeg, 90);
         return data.ToArray();
     }
 
     /// <summary>生成带透明通道的 PNG（PDF 内会产生 SMask，必须回退 PNG）。</summary>
     private static byte[] MakeAlphaPng(int w, int h)
     {
-        using var bmp = new SkiaSharp.SKBitmap(w, h);
-        using (var canvas = new SkiaSharp.SKCanvas(bmp))
-            canvas.Clear(new SkiaSharp.SKColor(180, 40, 60, 100));
-        using var img = SkiaSharp.SKImage.FromBitmap(bmp);
-        using var data = img.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+        using var bmp = new SKBitmap(w, h);
+        using (var canvas = new SKCanvas(bmp))
+            canvas.Clear(new SKColor(180, 40, 60, 100));
+        using var img = SKImage.FromBitmap(bmp);
+        using var data = img.Encode(SKEncodedImageFormat.Png, 100);
         return data.ToArray();
     }
 

@@ -1,3 +1,4 @@
+using NetOfd.Converter.ManagedSkia;
 using System;
 using System.IO;
 using System.IO.Compression;
@@ -107,7 +108,7 @@ public class PdfExporterTest
         // 验证 PDF 包含多个 Page 对象
         string pdfContent = File.ReadAllText(pdf);
         // PDF 中每个页面由 "/Type /Page" 标记（不含 /Pages）
-        int pageCount = CountOccurrences(pdfContent, "/Type /Page\n");
+        int pageCount = CountPdfPages(pdfContent);
         Assert.True(pageCount >= 2, $"双页 PDF 应至少有 2 个 /Type /Page，实际 {pageCount}");
     }
 
@@ -129,7 +130,7 @@ public class PdfExporterTest
 
         // 只导出 1 页，PDF 应只有 1 个 Page 对象
         string pdfContent = File.ReadAllText(pdf);
-        int pageCount = CountOccurrences(pdfContent, "/Type /Page\n");
+        int pageCount = CountPdfPages(pdfContent);
         Assert.Equal(1, pageCount);
     }
 
@@ -216,9 +217,21 @@ public class PdfExporterTest
         Assert.Throws<GeneralConvertException>(() =>
         {
             using var ms = new MemoryStream();
-            using var doc = SkiaSharp.SKDocument.CreatePdf(ms);
+            using var doc = SKDocument.CreatePdf(ms);
             maker.MakePage(doc, 5);
         });
+    }
+
+    private static int CountPdfPages(string text)
+    {
+        int count = 0, idx = 0;
+        while ((idx = text.IndexOf("/Type /Page", idx, StringComparison.Ordinal)) >= 0)
+        {
+            int after = idx + "/Type /Page".Length;
+            if (after >= text.Length || text[after] != 's') count++; // 排除 /Pages
+            idx = after;
+        }
+        return count;
     }
 
     private static int CountOccurrences(string text, string pattern)

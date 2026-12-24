@@ -12,7 +12,8 @@ namespace NetOfd.Sign.Sm2Strut.Builder;
 public static class SignedDataBuilder
 {
     /// <summary>封装签名数据结构（单证书）。</summary>
-    public static SignedData SignedData(byte[] plaintext, byte[] signature, X509Certificate certificate)
+    public static SignedData SignedData(byte[] plaintext, byte[] signature, X509Certificate certificate,
+        byte[]? timestampToken = null)
     {
         if (plaintext == null || plaintext.Length == 0)
             throw new ArgumentException("签名原文(plaintext)为空");
@@ -21,11 +22,12 @@ public static class SignedDataBuilder
         if (certificate == null)
             throw new ArgumentException("证书(certificate)为空");
         var certSigArr = new List<CertSigHolder> { new(signature, certificate) };
-        return SignedData(plaintext, certSigArr, null);
+        return SignedData(plaintext, certSigArr, null, timestampToken);
     }
 
     /// <summary>封装签名数据结构（多证书，可附加 CA 证书）。</summary>
-    public static SignedData SignedData(byte[] plaintext, IReadOnlyList<CertSigHolder> certSigArr, IReadOnlyList<X509Certificate>? extCertArr)
+    public static SignedData SignedData(byte[] plaintext, IReadOnlyList<CertSigHolder> certSigArr,
+        IReadOnlyList<X509Certificate>? extCertArr, byte[]? timestampToken = null)
     {
         if (plaintext == null || plaintext.Length == 0)
             throw new ArgumentException("签名原文(plaintext)为空");
@@ -52,20 +54,33 @@ public static class SignedDataBuilder
 
         var signers = new Asn1Encodable[certSigArr.Count];
         for (int j = 0; j < certSigArr.Count; j++)
-            signers[j] = Sm2Signer(certSigArr[j].Signature, certSigArr[j].GetAsn1Cert());
+            signers[j] = Sm2Signer(certSigArr[j].Signature, certSigArr[j].GetAsn1Cert(), timestampToken);
         var signerInfos = new DerSet(signers);
 
         return new SignedData(digestAlgorithms, contentInfo, certificates, signerInfos);
     }
 
     /// <summary>构建签名者信息（SM2 椭圆曲线数字签名算法，SM3 摘要）。</summary>
-    public static SignerInfo Sm2Signer(byte[] signature, X509CertificateStructure certificate)
+    /// <param name="signature">SM2 签名值。</param>
+    /// <param name="certificate">签名者证书。</param>
+    /// <param name="timestampToken">RFC3161 时间戳 token（可选），写入 unauthenticatedAttributes。</param>
+    public static SignerInfo Sm2Signer(byte[] signature, X509CertificateStructure certificate,
+        byte[]? timestampToken = null)
     {
         var issuerAndSerialNumber = new IssuerAndSerialNumber(certificate.Issuer, certificate.SerialNumber);
-        return new SignerInfo(
+        var signerInfo = new SignerInfo(
             issuerAndSerialNumber,
             new AlgorithmIdentifier(OIDs.Sm3),      // 固定 SM3 算法
             new AlgorithmIdentifier(OIDs.Sm2Sign),  // 固定 SM2 椭圆曲线数字签名算法
             new DerOctetString(signature));
+        if (timestampToken is { Length: > 0 })
+        {
+            // RFC 3161 id-aa-timeStampToken：Attribute { attrType OID, attrValues SET OF ContentInfo }
+            var attr = new DerSequence(OIDs.TimeStampToken,
+                new DerSet(new DerOctetString(timestampToken)));
+            signerInfo.UnauthenticatedAttributes = new DerSet(attr);
+        }
+        return signerInfo;
     }
+
 }

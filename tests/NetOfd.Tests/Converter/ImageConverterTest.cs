@@ -1,3 +1,4 @@
+using NetOfd.Converter.ManagedSkia;
 using System;
 using System.IO;
 using System.IO.Compression;
@@ -27,13 +28,13 @@ public class ImageConverterTest
     private static string MakePng(int w, int h, out string path)
     {
         path = Path.Combine(OutDir(), $"img_{w}x{h}_{Guid.NewGuid():N}.png");
-        using var bmp = new SkiaSharp.SKBitmap(w, h);
-        using (var canvas = new SkiaSharp.SKCanvas(bmp))
+        using var bmp = new SKBitmap(w, h);
+        using (var canvas = new SKCanvas(bmp))
         {
-            canvas.Clear(SkiaSharp.SKColors.Red);
+            canvas.Clear(SKColors.Red);
         }
-        using var img = SkiaSharp.SKImage.FromBitmap(bmp);
-        using var data = img.Encode(SkiaSharp.SKEncodedImageFormat.Png, 90);
+        using var img = SKImage.FromBitmap(bmp);
+        using var data = img.Encode(SKEncodedImageFormat.Png, 90);
         using var fs = File.Create(path);
         data.SaveTo(fs);
         return path;
@@ -127,9 +128,54 @@ public class ImageConverterTest
             conv.Convert(@"C:\Windows"); // 目录
         }
         // 仅应有 Append 产生的 1 页
-        Assert.Single(PageContent(ofdPath, 0).Descendants().Where(e => e.Name.LocalName == "ImageObject"));
+        Assert.Single(PageContent(ofdPath, 0).Descendants(), e => e.Name.LocalName == "ImageObject");
         using var za = ZipFile.OpenRead(ofdPath);
         Assert.DoesNotContain(za.Entries, e => e.FullName.Contains("/Pages/Page_1/", StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>
+    /// 纯托管尺寸探测：BMP/GIF/JPEG 与 SkiaSharp 解码得到的宽高完全一致。
+    /// <para>这是 ImageConverter 去掉 SKBitmap.Decode 后的关键回归点。</para>
+    /// </summary>
+    [Theory]
+    [InlineData(37, 19, "bmp")]
+    [InlineData(64, 48, "gif")]
+    [InlineData(123, 77, "jpg")]
+    public void ReadImage_ManagedProbe_MatchesSkia(int w, int h, string ext)
+    {
+        var path = Path.Combine(OutDir(), $"probe_{w}x{h}_{Guid.NewGuid():N}.{ext}");
+        if (ext == "jpg")
+        {
+            // SkiaSharp 不提供 BMP/GIF 编码器；JPEG 用 Skia 生成以验证 probe 兼容性。
+            using var bmp = new SKBitmap(w, h);
+            using (var canvas = new SKCanvas(bmp)) canvas.Clear(SKColors.SteelBlue);
+            using var img = SKImage.FromBitmap(bmp);
+            using var data = img.Encode(SKEncodedImageFormat.Jpeg, 100);
+            File.WriteAllBytes(path, data.ToArray());
+        }
+        else
+        {
+            var raster = new NetOfd.Core.Rendering.RasterBitmap(w, h);
+            for (int i = 0; i < w * h; i++)
+            {
+                raster.Pixels[i * 4] = 70;
+                raster.Pixels[i * 4 + 1] = 130;
+                raster.Pixels[i * 4 + 2] = 180;
+                raster.Pixels[i * 4 + 3] = 255;
+            }
+            File.WriteAllBytes(path, ext == "bmp"
+                ? ManagedBmpEncoder.Encode(raster)
+                : ManagedGifEncoder.Encode(raster));
+        }
+
+        using (var expect = SKBitmap.Decode(path))
+        {
+            Assert.NotNull(expect);
+            var size = NetOfd.Layout.Element.Canvas.ImageSizeProbe.TryGetPixelSize(path);
+            Assert.NotNull(size);
+            Assert.Equal(expect!.Width, size!.Value.Width);
+            Assert.Equal(expect.Height, size.Value.Height);
+        }
     }
 
     /// <summary>多页：重复 convert / append 每次产生独立页面。</summary>
@@ -146,7 +192,7 @@ public class ImageConverterTest
         }
         var content0 = PageContent(ofdPath, 0);
         var content1 = PageContent(ofdPath, 1);
-        Assert.Single(content0.Descendants().Where(e => e.Name.LocalName == "ImageObject"));
-        Assert.Single(content1.Descendants().Where(e => e.Name.LocalName == "ImageObject"));
+        Assert.Single(content0.Descendants(), e => e.Name.LocalName == "ImageObject");
+        Assert.Single(content1.Descendants(), e => e.Name.LocalName == "ImageObject");
     }
 }

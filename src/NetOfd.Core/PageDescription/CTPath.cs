@@ -50,19 +50,22 @@ public class CTPath : CTGraphicUnit
     /// <summary>线宽是否显式设置（未设置时应继承 DrawParam 链值）</summary>
     internal double? RawLineWidth => GetAttr("LineWidth") is null ? null : LineWidth;
 
-    /// <summary>线端样式：Butt / Round / Square</summary>
+    /// <summary>线端样式：Butt / Round / Square。未声明时返回 null（以便回退 DrawParam 继承链）。</summary>
     public string? Cap
     {
         get => GetAttr("Cap");
         set => SetAttr("Cap", value);
     }
 
-    /// <summary>线连接样式：Miter / Round / Bevel</summary>
+    /// <summary>线连接样式：Miter / Round / Bevel。未声明时返回 null（以便回退 DrawParam 继承链）。</summary>
     public string? Join
     {
         get => GetAttr("Join");
         set => SetAttr("Join", value);
     }
+
+    /// <summary>填充规则是否显式声明为 EvenOdd（未声明默认 NonZero）。</summary>
+    public bool HasExplicitRule => GetAttr("Rule") is not null;
 
     /// <summary>
     /// 虚线偏移量（规范/Java 属性名 <c>DashOffset</c>），虚线重复样式开始处的位移。

@@ -14,6 +14,13 @@ namespace NetOfd.Converter;
 /// </summary>
 public sealed class EncodedPageCache
 {
+    /// <summary>
+    /// 进程级共享缓存（CachePolicy 默认开启时使用）。
+    /// <para>跨 ImageExporter 实例共享，使"同一 OFD 多次导出"无需手动传递缓存即可命中；
+    /// key 中的 <see cref="EncodedPageKey.SourceId"/> 保证不同文档互不串味。</para>
+    /// </summary>
+    public static EncodedPageCache Shared { get; } = new(CachePolicy.Default.MaxEncodedBytes);
+
     private readonly ConcurrentDictionary<EncodedPageKey, Entry> _map = new();
     private readonly long _maxBytes;
     private long _currentBytes;
@@ -100,8 +107,19 @@ public sealed class EncodedPageCache
     }
 }
 
-/// <summary>编码页缓存键：页码 + 所有影响最终文件字节的导出参数。</summary>
+/// <summary>编码页缓存键：文档身份 + 页码 + 所有影响最终文件字节的导出参数。</summary>
 public readonly record struct EncodedPageKey(
-    int PageIndex, string ImageType, double Ppm,
+    string SourceId, int PageIndex, string ImageType, double Ppm,
     bool FastPng, PngFilterStrategy PngFilter, PngColorMode PngColor,
-    bool PdfTextAsPath, bool SvgTextAsPath, bool SvgImagePassthrough);
+    bool PdfTextAsPath, bool SvgTextAsPath, bool SvgImagePassthrough,
+    double TextSizeScale = 1.0, uint BackgroundArgb = 0xFFFFFFFF, bool AntiAlias = true,
+    bool ReuseTemplatePicture = true, int Rotation = 0, double JpegQuality = 0.92,
+    bool ClearStampBackground = false, int StampBackgroundGrayThreshold = 244)
+{
+    /// <summary>不带文档身份的旧构造（仅供手工测试/单文档场景；跨文档共享缓存时请用含 SourceId 的构造）。</summary>
+    public EncodedPageKey(int pageIndex, string imageType, double ppm,
+        bool fastPng, PngFilterStrategy pngFilter, PngColorMode pngColor,
+        bool pdfTextAsPath, bool svgTextAsPath, bool svgImagePassthrough)
+        : this("", pageIndex, imageType, ppm, fastPng, pngFilter, pngColor,
+              pdfTextAsPath, svgTextAsPath, svgImagePassthrough) { }
+}

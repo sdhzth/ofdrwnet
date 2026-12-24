@@ -1,8 +1,9 @@
-using SkiaSharp;
+using NetOfd.Core.Imaging;
+using NetOfd.Core.Rendering;
 
 namespace NetOfd.Layout.Edit;
 
-/// <summary>图片资源重编码（供 OFD 写出压缩使用）。按扩展名识别格式，使用 SkiaSharp 跨平台解码/编码。</summary>
+/// <summary>图片资源重编码（供 OFD 写出压缩使用）。按扩展名识别格式，使用纯托管解码/编码（零 SkiaSharp / 零平台 API）。</summary>
 internal static class ImageCompressor
 {
     /// <summary>尝试重编码图片字节；非图片或处理失败时返回 null（调用方保留原字节）。</summary>
@@ -12,7 +13,7 @@ internal static class ImageCompressor
         if (fmt is null) return null;
         if (opt.Mode == OfdCompressionMode.Unchanged) return null;
 
-        using var bitmap = SKBitmap.Decode(bytes);
+        using var bitmap = ManagedImageUtil.Decode(bytes);
         if (bitmap is null || bitmap.Width <= 0 || bitmap.Height <= 0) return null;
 
         int w = bitmap.Width, h = bitmap.Height;
@@ -28,35 +29,33 @@ internal static class ImageCompressor
             }
         }
 
-        SKBitmap? target = bitmap;
+        RasterBitmap? target = bitmap;
         if (w != bitmap.Width || h != bitmap.Height)
         {
-            var info = new SKImageInfo(w, h, SKColorType.Bgra8888, SKAlphaType.Premul);
-            var resized = new SKBitmap(info);
-            if (bitmap.ScalePixels(resized, SKFilterQuality.High))
-                target = resized;
-            else
-                resized.Dispose();
+            try
+            {
+                target = ManagedImageUtil.Resample(bitmap, w, h);
+            }
+            catch
+            {
+                target = null; // 缩放失败则保留原字节，不引入半处理状态
+            }
+            if (target is null) return bytes;
         }
         try
         {
             if (opt.Mode == OfdCompressionMode.Lossless)
             {
-                // 无损：统一 PNG（color type 6，保留 alpha），Skia PNG 编码无损
-                using var image = SKImage.FromBitmap(target);
-                using var data = image.Encode(SKEncodedImageFormat.Png, 100);
-                return data?.ToArray();
+                // 无损：统一 PNG（color type 6，保留 alpha），纯托管 PNG 编码无损
+                return ManagedPngEncoder.Encode(target);
             }
             // 有损：JPEG 质量；含透明像素时 JPEG 会丢 alpha，回退 PNG 无损
-            if (HasAlpha(target))
-            {
-                using var pngImage = SKImage.FromBitmap(target);
-                using var pngData = pngImage.Encode(SKEncodedImageFormat.Png, 100);
-                return pngData?.ToArray();
-            }
-            using var image2 = SKImage.FromBitmap(target);
-            using var data2 = image2.Encode(SKEncodedImageFormat.Jpeg, Math.Clamp(opt.Quality, 1, 100));
-            return data2?.ToArray();
+            if (HasAlpha(target)) return ManagedPngEncoder.Encode(target);
+            return ManagedJpegEncoder.Encode(target, Math.Clamp(opt.Quality, 1, 100) / 100.0);
+        }
+        catch
+        {
+            return bytes; // 编码失败时原样返回，绝不让 OFD 写出中断
         }
         finally
         {
@@ -64,33 +63,28 @@ internal static class ImageCompressor
         }
     }
 
-    private static bool HasAlpha(SKBitmap bmp)
+    private static bool HasAlpha(RasterBitmap bmp)
     {
-        if (bmp.AlphaType == SKAlphaType.Opaque) return false;
-        using var pix = bmp.PeekPixels();
-        var span = pix.GetPixelSpan();
-        int row = pix.RowBytes;
-        for (int y = 0; y < bmp.Height; y++)
-        {
-            int a = y * row + 3;
-            for (int x = 0; x < bmp.Width; x++)
-                if (span[a + x * 4] < 255) return true;
-        }
+        var pixels = bmp.Pixels;
+        for (int i = 3; i < pixels.Length; i += 4)
+            if (pixels[i] < 255) return true;
         return false;
     }
 
-    private static SKEncodedImageFormat? DetectFormat(string name, byte[] bytes)
+    private static ImgFormat? DetectFormat(string name, byte[] bytes)
     {
         var ext = Path.GetExtension(name).ToLowerInvariant();
-        if (ext is ".jpg" or ".jpeg") return SKEncodedImageFormat.Jpeg;
-        if (ext == ".png") return SKEncodedImageFormat.Png;
+        if (ext is ".jpg" or ".jpeg") return ImgFormat.Jpeg;
+        if (ext == ".png") return ImgFormat.Png;
         if (ext is ".bmp" or ".gif" or ".webp") return null; // 保持原格式字节不变（有损模式也不转这些）
         // 无扩展名时按魔数判断
         if (bytes.Length > 3)
         {
-            if (bytes[0] == 0xFF && bytes[1] == 0xD8) return SKEncodedImageFormat.Jpeg;
-            if (bytes[0] == 0x89 && bytes[1] == 0x50) return SKEncodedImageFormat.Png;
+            if (bytes[0] == 0xFF && bytes[1] == 0xD8) return ImgFormat.Jpeg;
+            if (bytes[0] == 0x89 && bytes[1] == 0x50) return ImgFormat.Png;
         }
         return null;
     }
+
+    private enum ImgFormat { Jpeg, Png }
 }

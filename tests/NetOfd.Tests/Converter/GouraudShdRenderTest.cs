@@ -2,7 +2,7 @@ using NetOfd.Converter;
 using NetOfd.Core.BasicType;
 using NetOfd.Core.PageDescription.Color;
 using NetOfd.Layout;
-using SkiaSharp;
+using NetOfd.Converter.ManagedSkia;
 using System;
 using System.IO;
 using System.Linq;
@@ -98,6 +98,31 @@ public class GouraudShdRenderTest
         var p = bmp.GetPixel(1100, 550);
         Assert.True(p.Red > 225 && p.Green > 225 && p.Blue > 225,
             $"未覆盖区域应为背景白，实际 RGBA=({p.Red},{p.Green},{p.Blue})");
+    }
+
+    // ── 4. P0-3 续：CMYK 顶点色应在 CMYK 源空间插值 ─────────────
+    /// <summary>
+    /// Gouraud 三角形：A=白 CMYK(0,0,0,0)、B=C=黑 CMYK(255,0,0,255)。
+    /// 重心在 A→(BC 中点) 的 t=0.5 处，CMYK 插值 C=127.5,K=127.5 → R≈64；
+    /// 若退化为 RGB 空间插值（白→黑），R≈127。断言中心红通道显著偏低。
+    /// </summary>
+    [Fact]
+    public void Gouraud_CmykVertices_ShouldInterpolateInSourceSpace()
+    {
+        // 与 FreeForm_Render 同构，仅把三个顶点色换成 4 通道 CMYK 值。
+        // A=白 CMYK(0,0,0,0)、B=C=黑 CMYK(255,0,0,255)。
+        CT_Color Cmyk(string v) => new CT_Color { Value = v };
+        var shd = new CT_GouraudShd().AddPoints(
+            CT_GouraudShd.P(20, 20, Cmyk("0 0 0 0")),
+            CT_GouraudShd.P(120, 20, Cmyk("255 0 0 255")),
+            CT_GouraudShd.P(20, 60, Cmyk("255 0 0 255")));
+        using var bmp = RenderSingle(new CT_Color().SetGouraudShd(shd), "cmyk");
+
+        // 三角形重心 (53.3,33.3)mm → 像素 (533,333)；该点 CMYK 插值 C=K≈127.5 → R≈64，
+        // 若退化为 RGB 空间插值（白→黑）则 R≈127。
+        var px = bmp.GetPixel(533, 333);
+        Assert.True(px.Red < 100,
+            $"CMYK 顶点色应在源空间插值（R≈64），实际 {px}，若 ≈127 则说明退化为 RGB 插值");
     }
 
     // ── 3. 网格高洛德：2×2 单元双三角带插值 ────────────────────

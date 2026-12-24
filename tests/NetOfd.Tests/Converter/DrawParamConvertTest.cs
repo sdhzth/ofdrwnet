@@ -1,3 +1,4 @@
+using NetOfd.Core.Rendering;
 using System;
 using System.IO;
 using System.IO.Compression;
@@ -10,7 +11,7 @@ using NetOfd.Core.PageDescription.DrawParam;
 using NetOfd.Core.Resources;
 using NetOfd.Pkg.Container;
 using NetOfd.Reader;
-using SkiaSharp;
+using NetOfd.Converter.ManagedSkia;
 using Xunit;
 
 namespace NetOfd.Tests.Converter;
@@ -97,7 +98,7 @@ public class DrawParamConvertTest
         Assert.NotNull(page);
 
         // 透明背景：半透明图元叠加后位图的 alpha 通道即为其有效不透明度
-        var opts = new ConverterOptions { PPM = 10, Background = SKColors.Transparent, AntiAlias = false };
+        var opts = new ConverterOptions { PPM = 10, Background = new RasterColor(0, 0, 0, 0), AntiAlias = false };
         using var bmp = OfdPageRenderer.Render(page, resMgt, 10, 10, opts);
         Assert.NotNull(bmp);
 
@@ -116,7 +117,7 @@ public class DrawParamConvertTest
         var resMgt = reader.GetResourceManager();
         var page = reader.GetPage(0);
 
-        var opts = new ConverterOptions { PPM = 10, Background = SKColors.Transparent, AntiAlias = false };
+        var opts = new ConverterOptions { PPM = 10, Background = new RasterColor(0, 0, 0, 0), AntiAlias = false };
         using var bmp = OfdPageRenderer.Render(page, resMgt, 10, 10, opts);
 
         var px = bmp!.GetPixel(50, 50);
@@ -134,7 +135,7 @@ public class DrawParamConvertTest
         var resMgt = reader.GetResourceManager();
         var page = reader.GetPage(0);
 
-        var opts = new ConverterOptions { PPM = 10, Background = SKColors.Transparent, AntiAlias = false };
+        var opts = new ConverterOptions { PPM = 10, Background = new RasterColor(0, 0, 0, 0), AntiAlias = false };
         using var bmp = OfdPageRenderer.Render(page, resMgt, 10, 10, opts);
 
         // 图层被隐藏且无其他内容 → 整图透明（无任何绘制）

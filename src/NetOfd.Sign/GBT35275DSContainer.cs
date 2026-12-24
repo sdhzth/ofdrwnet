@@ -22,6 +22,12 @@ public sealed class GBT35275DSContainer : ISignContainer
     /// <summary>是否将文件摘要值先进行 Base64 编码再签名（兼容非规范实现）。</summary>
     public bool EnableFileHashBase64 { get; set; }
 
+    /// <summary>
+    /// RFC 3161 时间戳钩子（可选，标准 6.3「宜包含时间戳」）。
+    /// 提供时对 SM2 签名值加盖时间戳 token，写入 signerInfo/unauthenticatedAttributes。
+    /// </summary>
+    public TimeStampHook? TimeStampHook { get; set; }
+
     public GBT35275DSContainer(X509Certificate cert, AsymmetricCipherKeyPair keyPair)
     {
         _cert = cert ?? throw new ArgumentException("签名使用证书(cert)不能为空");
@@ -42,7 +48,11 @@ public sealed class GBT35275DSContainer : ISignContainer
         // e) 使用签名者私钥对摘要值计算签名
         var signature = GmCrypto.Sm2Sign(plaintext, _keyPair.Private);
 
-        var signedData = SignedDataBuilder.SignedData(plaintext, signature, _cert);
+        // 标准 6.3：数字签名宜包含时间戳。token 写入 signerInfo 的 unauthenticatedAttributes，
+        // 符合 RFC 3161 / GB/T 35275 的 id-aa-timeStampToken 扩展机制。
+        byte[]? timestamp = TimeStampHook?.Invoke(signature);
+
+        var signedData = SignedDataBuilder.SignedData(plaintext, signature, _cert, timestamp);
         var contentInfo = new ContentInfo(OIDs.SignedData, signedData);
         return contentInfo.ToAsn1Object().GetEncoded();
     }

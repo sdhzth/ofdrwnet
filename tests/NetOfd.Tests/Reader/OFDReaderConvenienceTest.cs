@@ -9,7 +9,7 @@ namespace NetOfd.Tests.Reader;
 /// </summary>
 public class OFDReaderConvenienceTest
 {
-    private const string Res = "E:/电子病历/ofdrw-master/ofdrw-reader/src/test/resources";
+    private static string Res => TestCorpus.ReaderRes;
     private static string ResFile(string name) => Path.Combine(Res, name);
     private static OFDReader Open(string name) => new(ResFile(name));
 

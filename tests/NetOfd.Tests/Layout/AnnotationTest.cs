@@ -1,4 +1,5 @@
 ﻿using System;
+using NetOfd.Converter.ManagedSkia;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
@@ -266,13 +267,13 @@ public class AnnotationTest
     {
         // 生成一张测试图片
         var imgPath = Path.Combine(OutDir(), "annot_test.png");
-        using (var bmp = new SkiaSharp.SKBitmap(20, 10))
-        using (var canvas = new SkiaSharp.SKCanvas(bmp))
-        using (var img = SkiaSharp.SKImage.FromBitmap(bmp))
-        using (var data = img.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100))
+        using (var bmp = new SKBitmap(20, 10))
+        using (var canvas = new SKCanvas(bmp))
+        using (var img = SKImage.FromBitmap(bmp))
+        using (var data = img.Encode(SKEncodedImageFormat.Png, 100))
         using (var fs = File.OpenWrite(imgPath))
         {
-            canvas.Clear(SkiaSharp.SKColors.Red);
+            canvas.Clear(SKColors.Red);
             data.SaveTo(fs);
         }
 

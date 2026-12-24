@@ -64,6 +64,61 @@ public class TextCacheTest
     }
 
     [Fact]
+    public void ImageExporter_DefaultSharedCache_ReusesAcrossInstances()
+    {
+        // 默认策略开编码缓存：两个独立 ImageExporter 对同一 OFD 重复导出应命中共享缓存。
+        EncodedPageCache.Shared.Clear();
+        var ofd = MakeOfd("default_shared_cache.ofd");
+        string dir1 = Path.Combine(Path.GetTempPath(), "default_cache_1");
+        string dir2 = Path.Combine(Path.GetTempPath(), "default_cache_2");
+        long beforeHits = EncodedPageCache.Shared.Hits;
+        byte[] first;
+        using (var exp = new ImageExporter(ofd, dir1, "png", 7.874) { FastPng = true })
+        {
+            Assert.Single(exp.Export());
+            first = File.ReadAllBytes(Path.Combine(dir1, "0.png"));
+        }
+        using (var exp = new ImageExporter(ofd, dir2, "png", 7.874) { FastPng = true })
+        {
+            Assert.Single(exp.Export());
+            Assert.Equal(first, File.ReadAllBytes(Path.Combine(dir2, "0.png")));
+        }
+        Assert.True(EncodedPageCache.Shared.Hits > beforeHits);
+    }
+
+    [Fact]
+    public void ImageExporter_CachePolicyDisabled_NoSharedCacheUse()
+    {
+        EncodedPageCache.Shared.Clear();
+        var ofd = MakeOfd("cache_policy_disabled.ofd");
+        string dir = Path.Combine(Path.GetTempPath(), "cache_disabled_imgs");
+        using var exp = new ImageExporter(ofd, dir, "png", 7.874)
+        {
+            FastPng = true,
+            CachePolicy = new CachePolicy { EncodedCacheEnabled = false },
+        };
+        // 策略语义：关闭后 getter 返回 null（不碰共享缓存）；导出仍正常完成。
+        Assert.Null(exp.EncodedCache);
+        Assert.Single(exp.Export());
+        // 不断言全局 Misses 计数：xUnit 默认并行，其他测试可能同时访问 Shared 导致计数变化。
+
+    }
+
+    [Fact]
+    public void PageTextCache_MaxPagesEvictsOldest()
+    {
+        var cache = new PageTextCache(maxPages: 2);
+        cache.Put(1, new[] { "a" });
+        cache.Put(2, new[] { "b" });
+        cache.Put(3, new[] { "c" });
+        Assert.Null(cache.TryGet(1));
+        Assert.NotNull(cache.TryGet(2));
+        Assert.NotNull(cache.TryGet(3));
+        cache.Clear();
+        Assert.Equal(0, cache.Count);
+    }
+
+    [Fact]
     public void ImageExporter_EncodedCache_SkipsRenderAndEncode()
     {
         var ofd = MakeOfd("encode_cache.ofd");

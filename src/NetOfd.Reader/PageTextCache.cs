@@ -10,8 +10,16 @@ namespace NetOfd.Reader;
 public sealed class PageTextCache
 {
     private readonly ConcurrentDictionary<int, List<string>> _pages = new();
+    private readonly int _maxPages;
     private long _hits, _misses;
     private int _version;
+
+    /// <summary>最多缓存页数（≤0 不限）。默认不限，保持旧行为。</summary>
+    public int MaxPages => _maxPages;
+
+    /// <summary></summary>
+    /// <param name="maxPages">最多缓存页数；≤0 表示不限。默认不限。</param>
+    public PageTextCache(int maxPages = 0) => _maxPages = maxPages;
 
     /// <summary>缓存版本号：每次 Invalidate 后 +1，可用于外部感知失效。</summary>
     public int Version => Volatile.Read(ref _version);
@@ -38,9 +46,20 @@ public sealed class PageTextCache
         return new List<string>(src); // 返回副本，防止调用方修改污染缓存
     }
 
-    /// <summary>写入某页文本（内部存副本）。</summary>
+    // 插入顺序队列（用于 MaxPages 淘汰；失效/清空后的陈旧项在淘汰时会被跳过）
+    private readonly ConcurrentQueue<int> _order = new();
+
+    /// <summary>写入某页文本（内部存副本）。超出 MaxPages 时按插入顺序淘汰最早页。</summary>
     public void Put(int pageNum, IEnumerable<string> lines)
-        => _pages[pageNum] = new List<string>(lines);
+    {
+        _pages[pageNum] = new List<string>(lines);
+        _order.Enqueue(pageNum);
+        if (_maxPages <= 0) return;
+        while (_pages.Count > _maxPages && _order.TryDequeue(out var old))
+        {
+            if (old != pageNum) _pages.TryRemove(old, out _);
+        }
+    }
 
     /// <summary>使指定页失效。</summary>
     public bool Invalidate(int pageNum) => _pages.TryRemove(pageNum, out _) && BumpVersion();
@@ -49,6 +68,7 @@ public sealed class PageTextCache
     public void Clear()
     {
         _pages.Clear();
+        while (_order.TryDequeue(out _)) { }
         BumpVersion();
     }
 

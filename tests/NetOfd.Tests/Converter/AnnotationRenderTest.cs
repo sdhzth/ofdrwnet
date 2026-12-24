@@ -3,7 +3,7 @@ using NetOfd.Core.Annotation.PageAnnot;
 using NetOfd.Layout;
 using NetOfd.Layout.Edit;
 using NetOfd.Layout.Element.Canvas;
-using SkiaSharp;
+using NetOfd.Converter.ManagedSkia;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
@@ -146,8 +146,43 @@ public class AnnotationRenderTest
         Assert.True(red > 100, $"复合对象区域应渲染出红色图像，实际 {red}");
     }
 
+    /// <summary>
+    /// P0-1 回归：复合对象自身带 Alpha 时，内部图元应继承该透明度。
+    /// 修复前 RenderBlockChildren 硬编码 alpha=1.0，内部图元被画成不透明纯红；
+    /// 修复后 alpha 穿透到内部图元，红色被稀释（Red 显著下降）。
+    /// </summary>
+    [Fact]
+    public void Render_CompositeObject_WithAlpha_ShouldInheritAlphaToChildren()
+    {
+        // 对照：不透明复合对象（内部为纯红）
+        var opaquePath = Path.Combine(OutDir(), "CompositeAlpha_Opaque.ofd");
+        BuildMinimalCompositeOfd(opaquePath, compositeAlpha: null);
+        // 半透明复合对象：Alpha=64/255 ≈ 0.25
+        var alphaPath = Path.Combine(OutDir(), "CompositeAlpha_025.ofd");
+        BuildMinimalCompositeOfd(alphaPath, compositeAlpha: 64);
+
+        using var opaqueMaker = new OfdImageMaker(opaquePath);
+        using var opaqueBmp = opaqueMaker.MakePage(0, new ConverterOptions { PPM = 10 });
+        using var alphaMaker = new OfdImageMaker(alphaPath);
+        using var alphaBmp = alphaMaker.MakePage(0, new ConverterOptions { PPM = 10 });
+        Assert.NotNull(opaqueBmp);
+        Assert.NotNull(alphaBmp);
+
+        // 取复合对象区域中心点（Boundary 10,10,40,30mm @PPM=10 → 像素 100..500,100..400）
+        var opaque = opaqueBmp.GetPixel(300, 250);
+        var semi = alphaBmp.GetPixel(300, 250);
+
+        // 不透明对照区域应为纯红
+        Assert.True(opaque.Red > 200 && opaque.Green < 60 && opaque.Blue < 60,
+            $"对照应为不透明纯红，实际 {opaque}");
+        // 白底上 25% 红 ≈ (255,191,191)：红通道不变，绿/蓝通道显著上升。
+        // 证明内部图元继承了复合对象 alpha（修复前硬编码 1.0 → 纯红，G/B≈0）。
+        Assert.True(semi.Green > opaque.Green + 60 && semi.Blue > opaque.Blue + 60,
+            $"内部图元应继承复合对象 alpha 而变淡，实际不透明={opaque} 半透明={semi}");
+    }
+
     /// <summary>构造含 CompositeObject 的最小 OFD：图层引用矢量图资源（红色 100x100 图）。</summary>
-    private static void BuildMinimalCompositeOfd(string path)
+    private static void BuildMinimalCompositeOfd(string path, int? compositeAlpha = null)
     {
         // 红色 100x100 PNG
         byte[] pngBytes;
@@ -189,12 +224,14 @@ public class AnnotationRenderTest
             "</CompositeGraphicUnits>" +
             "</Res>";
         // 图层内 CompositeObject 引用矢量图资源 20
-        const string contentXml =
+        // P0-1：可选 Alpha 属性，用于验证复合对象透明度向内部图元继承
+        string alphaAttr = compositeAlpha is null ? "" : $" Alpha=\"{compositeAlpha.Value}\"";
+        string contentXml =
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>" +
             "<Page>" +
             "<Area><PhysicalBox>0 0 210 297</PhysicalBox></Area>" +
             "<Content><Layer ID=\"2\">" +
-            "<CompositeObject ID=\"30\" Boundary=\"10 10 40 30\" ResourceID=\"20\"/>" +
+            $"<CompositeObject ID=\"30\" Boundary=\"10 10 40 30\" ResourceID=\"20\"{alphaAttr}/>" +
             "</Layer></Content>" +
             "</Page>";
 

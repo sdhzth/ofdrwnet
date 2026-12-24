@@ -25,32 +25,71 @@ internal static class OwnPdfPathRenderer
         {
             bool fill = path.Fill;
             bool stroke = path.Stroke;
+            bool evenOdd = string.Equals(path.Rule, "EvenOdd", StringComparison.OrdinalIgnoreCase);
             var fillColor = (CT_Color?)(path.FillColor ?? dp?.FillColor);
             var fc = OwnPdfColorUtil.ToRgb(fillColor, resMgt);
             var sc = OwnPdfColorUtil.ToRgb((CT_Color?)(path.StrokeColor ?? dp?.StrokeColor ?? path.FillColor), resMgt);
-            double lineWidth = path.LineWidth != 0.353 ? path.LineWidth : (dp?.RawLineWidth ?? 0.353);
+            // 图元显式属性优先，未设置时回退 DrawParam 继承链（就近原则）
+            double lineWidth = path.RawLineWidth ?? dp?.RawLineWidth ?? 0.353;
+            string? cap = path.Cap ?? dp?.RawCap?.ToString();
+            string? join = path.Join ?? dp?.RawJoin?.ToString();
+            var dash = path.DashPattern ?? dp?.DashPattern;
+            double dashOffset = path.DashOffset ?? dp?.DashOffset ?? 0;
 
-            // 渐变底纹（P2）：AxialShd/RadialShd → PDF Shading Pattern；
-            // 无渐变时 pattern 为 null，保持纯色 rg 填充
-            string? pattern = OwnPdfShading.TryCreatePattern(canvas, fillColor, resMgt);
+            // 描边样式：线宽/线帽/线连接/斜接限制/虚线，显式复位实线避免继承上一图元
+            if (stroke)
+            {
+                c.SetLineWidth(lineWidth * canvas.PPM); // OFD mm → PDF pt
+                c.SetLineCap(MapCap(cap)).SetLineJoin(MapJoin(join)).SetMiterLimit(DefaultMiterLimit);
+                if (dash is { Count: > 0 } d && d.ToDoubleArray() is { Length: > 0 } arr && arr.Any(v => v > 0))
+                    c.SetLineDashPattern(arr.Select(v => v * canvas.PPM).ToArray(), dashOffset * canvas.PPM);
+                else c.SetLineDashPattern(Array.Empty<double>(), 0);
+            }
+
+            // 底纹：P1-P5 图案 PatternShd/Pattern 优先（Tiling Pattern），
+            // 其次 P2 渐变 AxialShd/RadialShd（Shading Pattern）；都无则保持纯色 rg。
+            string? pattern = OwnPdfTilingPattern.TryCreatePattern(canvas, fillColor, resMgt)
+                ?? OwnPdfGouraud.TryCreatePattern(canvas, fillColor, resMgt)
+                ?? OwnPdfShading.TryCreatePattern(canvas, fillColor, resMgt);
 
             EmitPath(canvas, abbr!);
             if (fill && stroke)
             {
-                c.SetStrokeColor(sc.r, sc.g, sc.b).SetLineWidth(lineWidth);
+                c.SetStrokeColor(sc.r, sc.g, sc.b);
                 if (pattern is not null) c.SetPatternFillColor(pattern);
                 else c.SetFillColor(fc.r, fc.g, fc.b);
-                c.FillAndStroke();
+                if (evenOdd) c.FillAndStrokeEvenOdd();
+                else c.FillAndStroke();
             }
             else if (fill)
             {
-                if (pattern is not null) c.SetPatternFillColor(pattern).Fill();
-                else c.SetFillColor(fc.r, fc.g, fc.b).Fill();
+                if (pattern is not null) c.SetPatternFillColor(pattern);
+                else c.SetFillColor(fc.r, fc.g, fc.b);
+                if (evenOdd) c.FillEvenOdd();
+                else c.Fill();
             }
-            else if (stroke) c.SetStrokeColor(sc.r, sc.g, sc.b).SetLineWidth(lineWidth).Stroke();
+            else if (stroke) c.Stroke();
         }
         finally { c.Restore(); }
     }
+
+    private const double DefaultMiterLimit = 10.0;
+
+    // PDF 线帽：0=Butt, 1=Round, 2=Projecting square
+    private static int MapCap(string? cap) => cap?.ToLowerInvariant() switch
+    {
+        "round" => 1,
+        "square" => 2,
+        _ => 0,
+    };
+
+    // PDF 线连接：0=Miter, 1=Round, 2=Bevel
+    private static int MapJoin(string? join) => join?.ToLowerInvariant() switch
+    {
+        "round" => 1,
+        "bevel" => 2,
+        _ => 0,
+    };
 
     internal static void EmitPath(NativePdfCanvas canvas, string data)
     {
@@ -176,27 +215,25 @@ internal static class OwnPdfPathRenderer
         canvas.Content.CurveTo(a.x, a.y, b.x, b.y, c.x, c.y);
     }
 
-    /// <summary>椭圆弧近似：参数化采样为折线（发票中的弧形轮廓较少，16 段足够平滑）。</summary>
+    /// <summary>
+    /// 椭圆弧：复用 <see cref="OfdArcConverter"/> 的端点参数→三次贝塞尔算法（与 Skia 链路同一实现）。
+    /// <para>
+    /// 所有计算在 OFD 对象空间（Y 向下）完成，控制点/终点再逐个经 <see cref="NativePdfCanvas.ToPdf"/>
+    /// 翻转到 PDF 页面坐标。这样 OFD 的 large/sweep/rotation 语义无需跨坐标系转换即可保持正确。
+    /// </para>
+    /// </summary>
     private static void EmitArc(NativePdfCanvas canvas,
-        double x0, double y0, double rx, double ry, double rot, bool large, bool sweep, double x1, double y1)
+        double x0, double y0, double rx, double ry, double rotDeg, bool large, bool sweep, double x1, double y1)
     {
-        if (rx <= 0 || ry <= 0) { var p = canvas.ToPdf(x1, y1); canvas.Content.LineTo(p.x, p.y); return; }
-        // 简化：以起终点中点为心、到端点的距离为半径画半圆弧（OFD 发票中的 A 多为椭圆边框）
-        double mx = (x0 + x1) / 2, my = (y0 + y1) / 2;
-        double start = Math.Atan2(y0 - my, x0 - mx);
-        double end = Math.Atan2(y1 - my, x1 - mx);
-        double delta = end - start;
-        if (large) delta = delta >= 0 ? delta : delta + 2 * Math.PI;
-        else delta = delta <= 0 ? delta : delta - 2 * Math.PI;
-        if (!sweep) delta = -delta;
-        const int segments = 16;
-        for (int i = 1; i <= segments; i++)
+        var segments = OfdArcConverter.ToCubicSegments(x0, y0, rx, ry, rotDeg, large, sweep, x1, y1);
+        foreach (var s in segments)
         {
-            double t = start + delta * i / segments;
-            double px = mx + rx * Math.Cos(t) * Math.Cos(rot) - ry * Math.Sin(t) * Math.Sin(rot);
-            double py = my + rx * Math.Cos(t) * Math.Sin(rot) + ry * Math.Sin(t) * Math.Cos(rot);
-            var p = canvas.ToPdf(px, py);
-            canvas.Content.LineTo(p.x, p.y);
+            if (s.IsLine)
+            {
+                var p = canvas.ToPdf(s.X3, s.Y3);
+                canvas.Content.LineTo(p.x, p.y);
+            }
+            else EmitCubic(canvas, s.X1, s.Y1, s.X2, s.Y2, s.X3, s.Y3);
         }
     }
 }

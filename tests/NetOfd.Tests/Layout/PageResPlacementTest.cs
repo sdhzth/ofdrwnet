@@ -7,7 +7,7 @@ using NetOfd.Core.BasicType;
 using NetOfd.Layout;
 using NetOfd.Layout.Engine;
 using NetOfd.Reader;
-using SkiaSharp;
+using NetOfd.Converter.ManagedSkia;
 using Xunit;
 
 namespace NetOfd.Tests.Layout;
@@ -94,6 +94,7 @@ public class PageResPlacementTest
 
         using (var doc = new OFDDoc(outPath))
         {
+            doc.SetMediaPlacement(MediaPlacement.Auto);
             doc.AddPage();          // Page_0
             doc.AddPage();          // Page_1 ← 图像画在此页
             var ctx = doc.CreateDrawContext(new STBox(0, 0, 210, 297));
@@ -140,6 +141,7 @@ public class PageResPlacementTest
 
         using (var doc = new OFDDoc(outPath))
         {
+            doc.SetMediaPlacement(MediaPlacement.Auto);
             doc.AddPage();
             doc.AddPage();
             var ctx = doc.CreateDrawContext(new STBox(0, 0, 210, 297));
@@ -173,6 +175,7 @@ public class PageResPlacementTest
 
         using (var doc = new OFDDoc(outPath))
         {
+            doc.SetMediaPlacement(MediaPlacement.Auto);
             doc.AddPage();
             doc.AddPage();
             var ctx = doc.CreateDrawContext(new STBox(0, 0, 210, 297));
@@ -239,8 +242,38 @@ public class PageResPlacementTest
     }
 
     // ──────────────────────────────────────────────────────────────
-    // 3. DocumentOnly 策略回退（Java ofdrw 基线行为）
+    // 3. 默认落位 = DocumentOnly（Java ofdrw 基线 / 旧阅读器兼容）
     // ──────────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// 不显式设置策略时，单页专用图像也一律写到文档级 DocumentRes.xml，
+    /// 与 Java ofdrw 生成侧基线行为及 ofd.js / ofdreader.net 兼容。
+    /// </summary>
+    [Fact]
+    public void DefaultPlacement_ShouldBeDocumentOnly()
+    {
+        var png = WritePng("default.png");
+        var outPath = Out("DefaultPlacement.ofd");
+
+        using (var doc = new OFDDoc(outPath))
+        {
+            doc.AddPage();
+            doc.AddPage();
+            var ctx = doc.CreateDrawContext(new STBox(0, 0, 210, 297));
+            ctx.DrawImageFromFile(png, 10, 10, 30, 20);
+            doc.Close();
+        }
+
+        using var zip = OpenOfd(outPath);
+        Assert.True(HasEntry(zip, "Doc_0/DocumentRes.xml"),
+            "默认应登记到 Doc_0/DocumentRes.xml");
+        Assert.True(HasEntry(zip, "Doc_0/Res/Image_1.png"));
+        Assert.False(HasEntry(zip, "Doc_0/Pages/Page_1/PageRes.xml"),
+            "默认不应产生 PageRes.xml（兼容不支持页级资源的阅读器）");
+        var document = ReadXmlEntry(zip, "Doc_0/Document.xml");
+        Assert.NotNull(document!.Element(XName.Get("CommonData", OfdNs))
+                              ?.Element(XName.Get("DocumentRes", OfdNs)));
+    }
 
     /// <summary>
     /// <see cref="MediaPlacement.DocumentOnly"/> 下即使单页专用也一律登记到文档级，

@@ -35,6 +35,8 @@ public sealed class OfdSigner
     /// <param name="protectFileFilter">待保护文件过滤器（可选）</param>
     /// <param name="signIdProvider">签名 ID 提供器（默认标准格式 "sNNN"）</param>
     /// <param name="relativeId">此签名基于的签名标识符（OFD 2.0 可选）</param>
+    /// <param name="checkMethod">References 摘要算法（默认 SM3；可传 SHA256/MD5 等以互操作）</param>
+    /// <param name="parameters">签名扩展属性集（OFD 2.0 SignedInfo/Parameters，可选；对齐 Java OFDSigner.setParameters）</param>
     public static void Sign(
         string inputPath, string outputPath,
         ISignContainer container,
@@ -43,10 +45,12 @@ public sealed class OfdSigner
         SignMode signMode = SignMode.WholeProtected,
         ProtectFileFilter? protectFileFilter = null,
         ISignIdProvider? signIdProvider = null,
-        string? relativeId = null)
+        string? relativeId = null,
+        string checkMethod = SignatureDigest.Sm3,
+        NetOfd.Core.Signatures.Parameters? parameters = null)
     {
         var map = ReadZip(inputPath);
-        SignContainerCore(map, container, signatureDateTime, appearances, signMode, protectFileFilter, signIdProvider, relativeId);
+        SignContainerCore(map, container, signatureDateTime, appearances, signMode, protectFileFilter, signIdProvider, relativeId, checkMethod, parameters);
         WriteZip(outputPath, map);
     }
 
@@ -59,6 +63,8 @@ public sealed class OfdSigner
     /// <param name="protectFileFilter">待保护文件过滤器（可选）</param>
     /// <param name="signIdProvider">签名 ID 提供器（默认标准格式 "sNNN"）</param>
     /// <param name="relativeId">此签名基于的签名标识符（OFD 2.0 可选）</param>
+    /// <param name="checkMethod">References 摘要算法（默认 SM3；可传 SHA256/MD5 等以互操作）</param>
+    /// <param name="parameters">签名扩展属性集（OFD 2.0 SignedInfo/Parameters，可选；对齐 Java OFDSigner.setParameters）</param>
     public static byte[] Sign(
         byte[] inputOfd,
         ISignContainer container,
@@ -67,10 +73,12 @@ public sealed class OfdSigner
         SignMode signMode = SignMode.WholeProtected,
         ProtectFileFilter? protectFileFilter = null,
         ISignIdProvider? signIdProvider = null,
-        string? relativeId = null)
+        string? relativeId = null,
+        string checkMethod = SignatureDigest.Sm3,
+        NetOfd.Core.Signatures.Parameters? parameters = null)
     {
         var map = ReadZip(inputOfd);
-        SignContainerCore(map, container, signatureDateTime, appearances, signMode, protectFileFilter, signIdProvider, relativeId);
+        SignContainerCore(map, container, signatureDateTime, appearances, signMode, protectFileFilter, signIdProvider, relativeId, checkMethod, parameters);
         return WriteZipToBytes(map);
     }
 
@@ -89,6 +97,8 @@ public sealed class OfdSigner
     /// <param name="protectFileFilter">待保护文件过滤器（可选）</param>
     /// <param name="signIdProvider">签名 ID 提供器（默认标准格式 "sNNN"）</param>
     /// <param name="relativeId">此签名基于的签名标识符（OFD 2.0 可选）</param>
+    /// <param name="checkMethod">References 摘要算法（默认 SM3；可传 SHA256/MD5 等以互操作）</param>
+    /// <param name="parameters">签名扩展属性集（OFD 2.0 SignedInfo/Parameters，可选；对齐 Java OFDSigner.setParameters）</param>
     public static void Sign(
         string inputPath, string outputPath,
         AsymmetricCipherKeyPair keyPair, X509Certificate cert,
@@ -98,10 +108,12 @@ public sealed class OfdSigner
         SignMode signMode = SignMode.WholeProtected,
         ProtectFileFilter? protectFileFilter = null,
         ISignIdProvider? signIdProvider = null,
-        string? relativeId = null)
+        string? relativeId = null,
+        string checkMethod = SignatureDigest.Sm3,
+        NetOfd.Core.Signatures.Parameters? parameters = null)
     {
         var map = ReadZip(inputPath);
-        SignKeyPairCore(map, keyPair, cert, signatureDateTime, seal, isSeal, appearances, version, timeStampHook, signMode, protectFileFilter, signIdProvider, relativeId);
+        SignKeyPairCore(map, keyPair, cert, signatureDateTime, seal, isSeal, appearances, version, timeStampHook, signMode, protectFileFilter, signIdProvider, relativeId, checkMethod, parameters);
         WriteZip(outputPath, map);
     }
 
@@ -119,6 +131,8 @@ public sealed class OfdSigner
     /// <param name="protectFileFilter">待保护文件过滤器（可选）</param>
     /// <param name="signIdProvider">签名 ID 提供器（默认标准格式 "sNNN"）</param>
     /// <param name="relativeId">此签名基于的签名标识符（OFD 2.0 可选）</param>
+    /// <param name="checkMethod">References 摘要算法（默认 SM3；可传 SHA256/MD5 等以互操作）</param>
+    /// <param name="parameters">签名扩展属性集（OFD 2.0 SignedInfo/Parameters，可选；对齐 Java OFDSigner.setParameters）</param>
     public static byte[] Sign(byte[] inputOfd,
         AsymmetricCipherKeyPair keyPair, X509Certificate cert,
         string? signatureDateTime = null, Asn1Encodable? seal = null, bool isSeal = false,
@@ -127,10 +141,12 @@ public sealed class OfdSigner
         SignMode signMode = SignMode.WholeProtected,
         ProtectFileFilter? protectFileFilter = null,
         ISignIdProvider? signIdProvider = null,
-        string? relativeId = null)
+        string? relativeId = null,
+        string checkMethod = SignatureDigest.Sm3,
+        NetOfd.Core.Signatures.Parameters? parameters = null)
     {
         var map = ReadZip(inputOfd);
-        SignKeyPairCore(map, keyPair, cert, signatureDateTime, seal, isSeal, appearances, version, timeStampHook, signMode, protectFileFilter, signIdProvider, relativeId);
+        SignKeyPairCore(map, keyPair, cert, signatureDateTime, seal, isSeal, appearances, version, timeStampHook, signMode, protectFileFilter, signIdProvider, relativeId, checkMethod, parameters);
         return WriteZipToBytes(map);
     }
 
@@ -203,12 +219,13 @@ public sealed class OfdSigner
         string? signatureDateTime,
         IReadOnlyList<SignatureModels.StampAnnot>? appearances,
         SignMode signMode, ProtectFileFilter? protectFileFilter,
-        ISignIdProvider? signIdProvider, string? relativeId)
+        ISignIdProvider? signIdProvider, string? relativeId, string checkMethod,
+        NetOfd.Core.Signatures.Parameters? parameters = null)
     {
         var dt = signatureDateTime ?? DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
         SignCore(map, container.Sign, container.SignType, container.Seal, dt,
             appearances, signMode, protectFileFilter, signIdProvider, relativeId,
-            signatureMethod: container.GetSignAlgOid());
+            signatureMethod: container.GetSignAlgOid(), checkMethod: checkMethod, parameters: parameters);
     }
 
     private static void SignKeyPairCore(
@@ -218,7 +235,8 @@ public sealed class OfdSigner
         IReadOnlyList<SignatureModels.StampAnnot>? appearances,
         int version, TimeStampHook? timeStampHook,
         SignMode signMode, ProtectFileFilter? protectFileFilter,
-        ISignIdProvider? signIdProvider, string? relativeId)
+        ISignIdProvider? signIdProvider, string? relativeId, string checkMethod,
+        NetOfd.Core.Signatures.Parameters? parameters = null)
     {
         var dt = signatureDateTime ?? DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
 
@@ -253,7 +271,8 @@ public sealed class OfdSigner
 
         var sealBytes = seal?.GetEncoded();
         SignCore(map, signFunc, "Seal", sealBytes, dt,
-            appearances, signMode, protectFileFilter, signIdProvider, relativeId);
+            appearances, signMode, protectFileFilter, signIdProvider, relativeId,
+            checkMethod: checkMethod, parameters: parameters);
     }
 
     /// <summary>
@@ -272,7 +291,9 @@ public sealed class OfdSigner
         ProtectFileFilter? protectFileFilter = null,
         ISignIdProvider? signIdProvider = null,
         string? relativeId = null,
-        string? signatureMethod = null)
+        string? signatureMethod = null,
+        string checkMethod = SignatureDigest.Sm3,
+        NetOfd.Core.Signatures.Parameters? parameters = null)
     {
         const string signsDir = "Doc_0/Signs";
         const string signaturesListFile = signsDir + "/Signatures.xml";
@@ -351,7 +372,7 @@ public sealed class OfdSigner
             map[sealFile] = sealBytes;
 
         // 7. 计算受保护文件杂凑（此时 OFD.xml、Seal.esl 与 Signatures.xml 已是最终内容）
-        var refs = BuildRefs(map, signMode, protectFileFilter, signatureFile, signedValueFile);
+        var refs = BuildRefs(map, signMode, protectFileFilter, signatureFile, signedValueFile, checkMethod);
 
         // 8. 构建签名描述文件（含可选外观注释与印章引用；签名方法取自容器）
         var descBytes = SignatureModels.BuildSignatureDescriptionBytes(
@@ -359,7 +380,8 @@ public sealed class OfdSigner
             signatureMethod: signatureMethod ?? SignatureMethod, signatureDateTime: signatureDateTime,
             references: refs, signedValueLoc: signedValueFile,
             stampAnnots: appearances,
-            sealLoc: sealBytes != null ? "/" + sealFile.Replace('\\', '/') : null);
+            sealLoc: sealBytes != null ? "/" + sealFile.Replace('\\', '/') : null,
+            checkMethod: checkMethod, parameters: parameters);
 
         // GB/T 33190-2016 §7.1 / GB/T 48666-2026 §6.2：签名描述文件根节点亦应声明 defaults:ofd。
         // 必须在计算签名值之前注入，否则签名值与文件实际字节不符。
@@ -406,7 +428,8 @@ public sealed class OfdSigner
         SignMode signMode,
         ProtectFileFilter? protectFileFilter,
         string newSignatureFile,
-        string newSignedValueFile)
+        string newSignedValueFile,
+        string checkMethod = SignatureDigest.Sm3)
     {
         var refs = new List<SignatureModels.ReferenceItem>();
         foreach (var kv in map)
@@ -417,7 +440,7 @@ public sealed class OfdSigner
                 var absPath = "/" + kv.Key.Replace('\\', '/').TrimStart('/');
                 if (!protectFileFilter(absPath)) continue;
             }
-            var hash = GmCrypto.Sm3(kv.Value);
+            var hash = SignatureDigest.Compute(checkMethod, kv.Value);
             var fileRef = "/" + kv.Key.Replace('\\', '/').TrimStart('/');
             refs.Add(new SignatureModels.ReferenceItem
             {
@@ -460,39 +483,26 @@ public sealed class OfdSigner
 
     // ---- zip 读写辅助 ----
 
-    internal static Dictionary<string, byte[]> ReadZip(string path)
+    internal static Dictionary<string, byte[]> ReadZip(string path) => ReadZip(path, null);
+
+    internal static Dictionary<string, byte[]> ReadZip(string path, NetOfd.Core.OfdInputOptions? options)
     {
         try
         {
-            var map = new Dictionary<string, byte[]>(StringComparer.Ordinal);
-            using var za = ZipFile.OpenRead(path);
-            foreach (var e in za.Entries)
-            {
-                using var s = e.Open();
-                map[e.FullName] = ReadAll(s);
-            }
-            return map;
-        }
-        catch (Exception ex) when (ex is InvalidDataException or ArgumentException or FileNotFoundException)
+            return NetOfd.Core.OfdZipGuard.ReadAll(path, options);
+        } catch (Exception ex) when (ex is InvalidDataException or ArgumentException or FileNotFoundException)
         {
             throw new InvalidOperationException($"无法读取 OFD 文件「{path}」：不是有效的 ZIP/OFD 数据", ex);
         }
     }
 
-    internal static Dictionary<string, byte[]> ReadZip(byte[] bytes)
+    internal static Dictionary<string, byte[]> ReadZip(byte[] bytes) => ReadZip(bytes, null);
+
+    internal static Dictionary<string, byte[]> ReadZip(byte[] bytes, NetOfd.Core.OfdInputOptions? options)
     {
         try
         {
-            var map = new Dictionary<string, byte[]>(StringComparer.Ordinal);
-            using var ms = new MemoryStream(bytes ?? throw new ArgumentException("输入字节为空（null）"));
-            if (bytes.Length == 0) throw new InvalidDataException("输入为空字节数组");
-            using var za = new ZipArchive(ms, ZipArchiveMode.Read);
-            foreach (var e in za.Entries)
-            {
-                using var s = e.Open();
-                map[e.FullName] = ReadAll(s);
-            }
-            return map;
+            return NetOfd.Core.OfdZipGuard.ReadAll(bytes, options);
         }
         catch (Exception ex) when (ex is InvalidDataException or ArgumentException)
         {
@@ -522,6 +532,8 @@ public sealed class OfdSigner
     private static void WriteEntry(ZipArchive za, string name, byte[] content)
     {
         var e = za.CreateEntry(name);
+        // 确定性写出：固定 DOS epoch，避免当前时间导致字节漂移（签名/摘要依赖字节稳定）。
+        e.LastWriteTime = new DateTime(1980, 1, 1, 0, 0, 0, DateTimeKind.Unspecified);
         using var s = e.Open();
         s.Write(content, 0, content.Length);
     }

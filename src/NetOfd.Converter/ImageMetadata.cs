@@ -1,5 +1,4 @@
 using System.Buffers.Binary;
-using SkiaSharp;
 
 namespace NetOfd.Converter;
 
@@ -14,17 +13,20 @@ namespace NetOfd.Converter;
 /// </summary>
 internal static class ImageMetadata
 {
-    /// <summary>写入 DPI 元数据；格式不支持或数据非法时原样返回。</summary>
-    public static byte[] WithDpi(byte[] encoded, SKEncodedImageFormat format, double ppm)
+    /// <summary>
+    /// 写入 DPI 元数据（纯托管，不依赖 SkiaSharp）：type 传 "png"/"jpg"。
+    /// 格式不支持或数据非法时原样返回。
+    /// </summary>
+    public static byte[] WithDpi(byte[] encoded, string type, double ppm)
     {
         if (encoded.Length == 0 || ppm <= 0) return encoded;
         // 限制合理范围，避免异常 ppm 产生畸形元数据
         if (ppm is < 0.001 or > 10000) return encoded;
 
-        return format switch
+        return type switch
         {
-            SKEncodedImageFormat.Png => InjectPngPhys(encoded, ppm),
-            SKEncodedImageFormat.Jpeg => InjectJfifDensity(encoded, ppm),
+            "png" => InjectPngPhys(encoded, ppm),
+            "jpg" => InjectJfifDensity(encoded, ppm),
             _ => encoded
         };
     }

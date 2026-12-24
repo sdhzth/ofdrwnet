@@ -1,3 +1,4 @@
+using NetOfd.Converter.ManagedSkia;
 using System;
 using System.IO;
 using System.IO.Compression;
@@ -19,9 +20,9 @@ namespace NetOfd.Tests.Converter;
 /// </summary>
 public class PdfConverterTest
 {
-    private readonly Xunit.Abstractions.ITestOutputHelper _output;
+    private readonly ITestOutputHelper _output;
 
-    public PdfConverterTest(Xunit.Abstractions.ITestOutputHelper output) => _output = output;
+    public PdfConverterTest(ITestOutputHelper output) => _output = output;
 
     private static string OutDir()
     {
@@ -68,13 +69,13 @@ public class PdfConverterTest
     /// <summary>生成 PNG 字节（SkiaSharp）。</summary>
     private static byte[] MakePng(int w, int h)
     {
-        using var bmp = new SkiaSharp.SKBitmap(w, h);
-        using (var canvas = new SkiaSharp.SKCanvas(bmp))
+        using var bmp = new SKBitmap(w, h);
+        using (var canvas = new SKCanvas(bmp))
         {
-            canvas.Clear(SkiaSharp.SKColors.Red);
+            canvas.Clear(SKColors.Red);
         }
-        using var img = SkiaSharp.SKImage.FromBitmap(bmp);
-        using var data = img.Encode(SkiaSharp.SKEncodedImageFormat.Png, 90);
+        using var img = SKImage.FromBitmap(bmp);
+        using var data = img.Encode(SKEncodedImageFormat.Png, 90);
         return data.ToArray();
     }
 
@@ -341,12 +342,12 @@ public class PdfConverterTest
         Assert.Equal(1, reader.GetPageCount());
         var files = ConvertHelper.ToImage(ofdPath, Path.Combine(OutDir(), "gfx_png"), "png", 3);
         Assert.Single(files);
-        using var bmp = SkiaSharp.SKBitmap.Decode(files[0]);
+        using var bmp = SKBitmap.Decode(files[0]);
         Assert.NotNull(bmp);
         int painted = 0;
         for (int y = 0; y < bmp!.Height; y++)
             for (int x = 0; x < bmp.Width; x++)
-                if (bmp.GetPixel(x, y) != SkiaSharp.SKColors.White) painted++;
+                if (bmp.GetPixel(x, y) != SKColors.White) painted++;
         Assert.True(painted > 100, $"图形化转换页应有可见内容（实际 {painted} 像素）");
     }
 

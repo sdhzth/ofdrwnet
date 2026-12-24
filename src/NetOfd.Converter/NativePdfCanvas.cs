@@ -135,16 +135,33 @@ public sealed class NativePdfCanvas
     /// ≥0.999 视为不透明，不写 ca/CA（对齐 Java ofdrw 2.5.x「未声明不透明」语义，
     /// 避免把「未设置」当成显式透明而引入半透明渲染开销）。
     /// </summary>
-    public void SetAlpha(double alpha)
+    public void SetAlpha(double alpha) => SetGraphicsState(alpha, null);
+
+    /// <summary>
+    /// P1-P7：设置混合模式（ExtGState /BM）。Normal 为 PDF 缺省，无需写出。
+    /// </summary>
+    public void SetBlendMode(string pdfBlendName) => SetGraphicsState(1.0, pdfBlendName);
+
+    /// <summary>
+    /// P1-P7：设置不透明度与混合模式到同一 ExtGState（避免同一图元写两次 gs 导致后者覆盖前者）。
+    /// <para>alpha ≥ 0.999 且 blend 为 Normal/空时整体不写（保持旧行为）。</para>
+    /// </summary>
+    /// <param name="alpha">不透明度 0~1；≥0.999 视为不透明。</param>
+    /// <param name="blendName">PDF /BM 名称；null / Normal 表示不写。</param>
+    public void SetGraphicsState(double alpha, string? blendName)
     {
         alpha = Math.Clamp(alpha, 0.0, 1.0);
-        if (alpha >= 0.999) return;
+        bool hasAlpha = alpha < 0.999;
+        bool hasBlend = !string.IsNullOrEmpty(blendName)
+            && !blendName.Equals(OfdBlendMode.Normal, StringComparison.OrdinalIgnoreCase);
+        if (!hasAlpha && !hasBlend) return;
+
         // 量化到 1/1000 去重，避免 ExtGState 对象爆炸
-        string key = "alpha:" + Math.Round(alpha, 3).ToString("0.000", System.Globalization.CultureInfo.InvariantCulture);
-        var dict = new PdfDictionary()
-            .Set("Type", "ExtGState")
-            .Set("CA", alpha)
-            .Set("ca", alpha);
+        string key = "alpha:" + (hasAlpha ? Math.Round(alpha, 3).ToString("0.000", System.Globalization.CultureInfo.InvariantCulture) : "-")
+            + "|bm:" + (hasBlend ? blendName : "-");
+        var dict = new PdfDictionary().Set("Type", "ExtGState");
+        if (hasAlpha) dict.Set("CA", alpha).Set("ca", alpha);
+        if (hasBlend) dict.Set("BM", blendName!);
         string name = AddPageResource("ExtGState", dict, key);
         Content.SetAlpha(name);
     }
@@ -161,6 +178,38 @@ public sealed class NativePdfCanvas
             .Set("PatternType", 2)
             .Set("Shading", shading);
         return AddPageResource("Pattern", pattern, dedupKey);
+    }
+
+    /// <summary>
+    /// P1-P8：登记一个以流对象形式存在的 Shading（Type 4 Gouraud 等），返回 Pattern 资源名。
+    /// </summary>
+    public string RegisterShadingPattern(PdfReference shadingStreamRef, string dedupKey)
+    {
+        string cacheKey = "Pattern|" + dedupKey;
+        if (_pageResCache.TryGetValue(cacheKey, out var cached)) return cached;
+        string name = $"P{_resCounter++}";
+        var pattern = new PdfDictionary()
+            .Set("Type", "Pattern")
+            .Set("PatternType", 2)
+            .Set("Shading", shadingStreamRef);
+        var reference = Document.Add(pattern);
+        Page.AddResource("Pattern", name, reference);
+        _pageResCache[cacheKey] = name;
+        return name;
+    }
+
+    /// <summary>
+    /// P1-P5：登记一个 Tiling Pattern（PatternType 1，本身是一个带 Pattern 字典的流对象），返回资源名。
+    /// <para>与渐变 Pattern 登记共用 P{_resCounter++} 命名与去重缓存，不冲突。</para>
+    /// </summary>
+    public string RegisterTilingPattern(PdfReference streamRef, string dedupKey)
+    {
+        string cacheKey = "Pattern|" + dedupKey;
+        if (_pageResCache.TryGetValue(cacheKey, out var cached)) return cached;
+        string name = $"P{_resCounter++}";
+        Page.AddResource("Pattern", name, streamRef);
+        _pageResCache[cacheKey] = name;
+        return name;
     }
 
     public byte[] ToBytes() => Content.ToBytes();

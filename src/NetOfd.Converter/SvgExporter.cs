@@ -1,4 +1,5 @@
 using System.Text;
+using NetOfd.Core.Rendering;
 
 namespace NetOfd.Converter;
 
@@ -16,6 +17,7 @@ namespace NetOfd.Converter;
 public class SvgExporter : IOfdExporter
 {
     private readonly OfdSvgMaker _maker;
+    private readonly ISvgBackend _svgBackend;
     private readonly string _outDir;
     private readonly List<string> _generated = new();
     private bool _disposed;
@@ -28,6 +30,7 @@ public class SvgExporter : IOfdExporter
     {
         _outDir = PrepareDir(outDir);
         _maker = new OfdSvgMaker(ofdPath, ppm);
+        _svgBackend = new DefaultSvgBackend(_maker);
     }
 
     /// <summary>从流创建导出器（流由调用方负责关闭）。</summary>
@@ -35,6 +38,27 @@ public class SvgExporter : IOfdExporter
     {
         _outDir = PrepareDir(outDir);
         _maker = new OfdSvgMaker(ofdInput, ppm);
+        _svgBackend = new DefaultSvgBackend(_maker);
+    }
+
+    /// <summary>
+    /// 注入自定义 SVG 后端（P1-API）。传入 null 时显式失败，不隐式回退到内置实现。
+    /// </summary>
+    public SvgExporter(string ofdPath, string outDir, ISvgBackend? svgBackend, double ppm = 15)
+    {
+        ArgumentNullException.ThrowIfNull(svgBackend);
+        _outDir = PrepareDir(outDir);
+        _maker = new OfdSvgMaker(ofdPath, ppm);
+        _svgBackend = svgBackend;
+    }
+
+    /// <summary>从流创建并注入自定义 SVG 后端。</summary>
+    public SvgExporter(Stream ofdInput, string outDir, ISvgBackend? svgBackend, double ppm = 15)
+    {
+        ArgumentNullException.ThrowIfNull(svgBackend);
+        _outDir = PrepareDir(outDir);
+        _maker = new OfdSvgMaker(ofdInput, ppm);
+        _svgBackend = svgBackend;
     }
 
     /// <summary>文档总页数</summary>
@@ -53,10 +77,16 @@ public class SvgExporter : IOfdExporter
         {
             foreach (int index in targets)
             {
-                string svg = _maker.MakePage(index);
+                var source = _maker.BuildSource(index);
                 // 与 Java 一致：文件名按“已生成数量”递增，而非原始页码
                 string dst = Path.Combine(_outDir, $"{_generated.Count}.svg");
-                File.WriteAllText(dst, svg, new UTF8Encoding(false));
+                using (var writer = new StringWriter())
+                {
+                    var resources = _svgBackend.RenderSvg(source, writer, SvgResourceMode.Inline);
+                    File.WriteAllText(dst, writer.ToString(), new UTF8Encoding(false));
+                    foreach (var res in resources.Files)
+                        File.WriteAllBytes(Path.Combine(_outDir, res.Name), res.Data);
+                }
                 _generated.Add(dst);
             }
         }

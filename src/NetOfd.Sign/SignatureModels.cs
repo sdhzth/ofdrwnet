@@ -16,7 +16,7 @@ public static class SignatureModels
     public sealed class ReferenceItem
     {
         public string FileRef { get; init; } = "";
-        public string CheckValue { get; init; } = ""; // base64(SM3)
+        public string CheckValue { get; init; } = ""; // base64(摘要值，算法由 References/@CheckMethod 指定)
     }
 
     /// <summary>
@@ -114,9 +114,11 @@ public static class SignatureModels
         string signatureMethod, string signatureDateTime,
         IReadOnlyList<ReferenceItem> references, string signedValueLoc,
         IReadOnlyList<StampAnnot>? stampAnnots = null,
-        string? sealLoc = null)
+        string? sealLoc = null,
+        string checkMethod = SignatureDigest.Sm3,
+        NetOfd.Core.Signatures.Parameters? parameters = null)
     {
-        var refsEl = new XElement(Ns + "References", new XAttribute("CheckMethod", "SM3"));
+        var refsEl = new XElement(Ns + "References", new XAttribute("CheckMethod", checkMethod));
         foreach (var r in references)
             refsEl.Add(new XElement(Ns + "Reference",
                 new XAttribute("FileRef", r.FileRef),
@@ -128,6 +130,8 @@ public static class SignatureModels
                 new XAttribute("Company", company),
                 new XAttribute("Version", version)),
             new XElement(Ns + "SignatureMethod", signatureMethod),
+            // OFD 2.0 签名扩展属性集（对齐 Java OFDSigner.setParameters → SignedInfo/Parameters）
+            parameters is null ? null : new XElement(parameters.Element),
             new XElement(Ns + "SignatureDateTime", signatureDateTime),
             refsEl);
 
@@ -198,6 +202,14 @@ public static class SignatureModels
             result.Add(new ReferenceItem { FileRef = fileRef, CheckValue = checkValue });
         }
         return result;
+    }
+
+    /// <summary>解析签名描述文件 <c>References/@CheckMethod</c>（摘要算法，可能为空）。</summary>
+    public static string? ParseCheckMethod(byte[] descriptionBytes)
+    {
+        var doc = XDocument.Parse(Encoding.UTF8.GetString(descriptionBytes));
+        return doc.Root?.Element(Ns + "SignedInfo")?.Element(Ns + "References")?
+            .Attribute("CheckMethod")?.Value?.Trim();
     }
 
     /// <summary>解析签名列表文件中的 MaxSignId 元素。</summary>

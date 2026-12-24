@@ -58,7 +58,7 @@ public class FeatureGapTest
         // 第 1 页仅有水印层（正文段落落在第 2 页）
         var p0 = XDocument.Parse(System.Text.Encoding.UTF8.GetString(
             ReadEntry(ofd, "Doc_0/Pages/Page_0/Content.xml")!));
-        Assert.Single(p0.Descendants().Where(e => e.Name.LocalName == "Layer"));
+        Assert.Single(p0.Descendants(), e => e.Name.LocalName == "Layer");
         Assert.Contains(p0.Descendants(), e =>
             e.Name.LocalName == "TextCode" && e.Value.Contains("绝密"));
 

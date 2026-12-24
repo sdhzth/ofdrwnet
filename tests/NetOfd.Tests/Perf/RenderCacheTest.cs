@@ -2,7 +2,7 @@ using System;
 using System.Linq;
 using System.Threading.Tasks;
 using NetOfd.Converter;
-using SkiaSharp;
+using NetOfd.Core.Rendering;
 using Xunit;
 
 namespace NetOfd.Tests.Perf;
@@ -10,23 +10,22 @@ namespace NetOfd.Tests.Perf;
 /// <summary>渲染页级位图缓存测试（分片 LRU + 预算 + 副本隔离）。</summary>
 public class RenderCacheTest
 {
-    private static SKBitmap MakeBitmap(int w = 32, int h = 24)
+    private static RasterBitmap MakeBitmap(int w = 32, int h = 24)
     {
-        var bmp = new SKBitmap(w, h, SKColorType.Bgra8888, SKAlphaType.Premul);
-        using var c = new SKCanvas(bmp);
-        c.Clear(SKColors.CornflowerBlue);
+        var bmp = new RasterBitmap(w, h);
+        var c = new RasterColor(100, 149, 237, 255); // CornflowerBlue
+        for (int i = 0; i < bmp.Pixels.Length; i += 4)
+        { bmp.Pixels[i] = c.R; bmp.Pixels[i+1] = c.G; bmp.Pixels[i+2] = c.B; bmp.Pixels[i+3] = c.A; }
         return bmp;
     }
 
-    private static bool Same(SKBitmap a, SKBitmap b)
+    private static bool Same(RasterBitmap a, RasterBitmap b)
     {
         if (a.Width != b.Width || a.Height != b.Height) return false;
-        using var pa = a.PeekPixels();
-        using var pb = b.PeekPixels();
-        return pa.GetPixelSpan().SequenceEqual(pb.GetPixelSpan());
+        return a.Pixels.SequenceEqual(b.Pixels);
     }
 
-    private static RenderCacheKey Key(int page = 0) => new(page, 15, 1.0, (uint)SKColors.White, true);
+    private static RenderCacheKey Key(int page = 0) => new(page, 15, 1.0, new RasterColor(255,255,255,255).ToArgb(), true);
 
     [Fact]
     public void PutThenGet_ReturnsIndependentCopy()
@@ -45,7 +44,7 @@ public class RenderCacheTest
         Assert.Equal(0, cache.Misses);
 
         // 修改命中副本不得污染缓存
-        first!.SetPixel(0, 0, SKColors.Red);
+        first!.Pixels[0] = 255; first!.Pixels[1] = 0; first!.Pixels[2] = 0; first!.Pixels[3] = 255;
         using var second = cache.TryGet(key);
         Assert.NotNull(second);
         Assert.Equal(src.GetPixel(0, 0).Red, second!.GetPixel(0, 0).Red);
@@ -61,10 +60,10 @@ public class RenderCacheTest
         using var bmp = MakeBitmap();
         cache.Put(Key(1), bmp);
         // 参数不同 → 不同 key，未命中
-        Assert.Null(cache.TryGet(new RenderCacheKey(1, 20, 1.0, (uint)SKColors.White, true)));
-        Assert.Null(cache.TryGet(new RenderCacheKey(1, 15, 0.5, (uint)SKColors.White, true)));
-        Assert.Null(cache.TryGet(new RenderCacheKey(1, 15, 1.0, (uint)SKColors.Black, true)));
-        Assert.Null(cache.TryGet(new RenderCacheKey(1, 15, 1.0, (uint)SKColors.White, false)));
+        Assert.Null(cache.TryGet(new RenderCacheKey(1, 20, 1.0, new RasterColor(255,255,255,255).ToArgb(), true)));
+        Assert.Null(cache.TryGet(new RenderCacheKey(1, 15, 0.5, new RasterColor(255,255,255,255).ToArgb(), true)));
+        Assert.Null(cache.TryGet(new RenderCacheKey(1, 15, 1.0, new RasterColor(0,0,0,255).ToArgb(), true)));
+        Assert.Null(cache.TryGet(new RenderCacheKey(1, 15, 1.0, new RasterColor(255,255,255,255).ToArgb(), false)));
     }
 
     [Fact]
@@ -106,7 +105,7 @@ public class RenderCacheTest
     public void EncodedCache_HitAndBudget()
     {
         var cache = new EncodedPageCache(maxBytes: 100);
-        var key = new EncodedPageKey(1, "png", 15, true, PngFilterStrategy.Speed, PngColorMode.Rgba, true, true, true);
+        var key = new EncodedPageKey("src", 1, "png", 15, true, PngFilterStrategy.Speed, PngColorMode.Rgba, true, true, true);
         Assert.Null(cache.TryGet(key));
         Assert.Equal(1, cache.Misses);
         byte[] bytes = new byte[40];
@@ -116,7 +115,7 @@ public class RenderCacheTest
         Assert.Equal(40, cache.Bytes);
 
         // 放入超过预算的第二项 → 淘汰最久未访问的第一项
-        cache.Put(new EncodedPageKey(2, "png", 15, true, PngFilterStrategy.Speed, PngColorMode.Rgba, true, true, true), new byte[70]);
+        cache.Put(new EncodedPageKey("src", 2, "png", 15, true, PngFilterStrategy.Speed, PngColorMode.Rgba, true, true, true), new byte[70]);
         Assert.True(cache.Evictions >= 1);
         Assert.True(cache.Bytes <= 100);
         cache.Clear();

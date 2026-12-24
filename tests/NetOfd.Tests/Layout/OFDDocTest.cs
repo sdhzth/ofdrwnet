@@ -1,3 +1,4 @@
+using NetOfd.Converter.ManagedSkia;
 using System;
 using System.IO;
 using System.IO.Compression;
@@ -766,12 +767,12 @@ public class OFDDocTest
     {
         // 生成一张测试图片
         var imgPath = Path.Combine(OutDir(), "test.png");
-        using (var bmp = new SkiaSharp.SKBitmap(50, 30))
-        using (var canvas = new SkiaSharp.SKCanvas(bmp))
+        using (var bmp = new SKBitmap(50, 30))
+        using (var canvas = new SKCanvas(bmp))
         {
-            canvas.Clear(SkiaSharp.SKColors.Red);
-            using var img = SkiaSharp.SKImage.FromBitmap(bmp);
-            using var data = img.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+            canvas.Clear(SKColors.Red);
+            using var img = SKImage.FromBitmap(bmp);
+            using var data = img.Encode(SKEncodedImageFormat.Png, 100);
             using var fs = File.Create(imgPath);
             data.SaveTo(fs);
         }

@@ -3,12 +3,13 @@ using NetOfd.Core.BasicStructure.PageObj;
 using NetOfd.Core.BasicStructure.PageObj.Layer;
 using NetOfd.Core.BasicType;
 using NetOfd.Core.CompositeObj;
+using NetOfd.Core.Rendering;
 using NetOfd.Core.PageDescription;
 using NetOfd.Core.PageDescription.Color;
 using NetOfd.Core.PageDescription.DrawParam;
 using NetOfd.Reader;
 using NetOfd.Reader.Model;
-using SkiaSharp;
+using NetOfd.Converter.ManagedSkia;
 using System.Globalization;
 using System.Xml.Linq;
 
@@ -43,21 +44,63 @@ public static class OfdPageRenderer
         return records;
     }
 
-    // ── 字形路径缓存：SVG 输出用。key = (字体对象, 字号, glyphId)；
-    // GetGlyphPath 返回的路径已应用字号缩放（实测 size 翻倍边界 2.0x），
-    // 因此字号必须参与 key。字体对象以引用相等参与 key（OfdFontCache/EmbeddedFonts
-    // 缓存常驻，不会出现同 handle 复用串字形）。共享 SKPath 仅被只读绘制，并发安全。
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<(SKTypeface Typeface, float Size, ushort GlyphId), SKPath> GlyphPathCache = new();
+    // ── 字形路径缓存：SVG / text-as-path 输出用（P1-PERF1）────────────
+    // 旧实现用 (SKTypeface 引用, 字号, glyphId) 作 key 且无界：
+    //   · 字体对象引用相等作 key —— OfdFontCache 对内嵌字体有意不缓存 SKTypeface 实例
+    //     （防 Dispose 后 UAF），每次 GetTypeface 返回新对象，导致路径缓存永不命中；
+    //   · 无任何预算，随文档数/字号无限膨胀。
+    // 改为：key 用字体身份（内码名 + 样式），而非托管对象引用；纳入 BoundedLruCache
+    // 条目预算，淘汰只移出字典不 Dispose（并发绘制可能仍持有路径，防 UAF）。
+    // 保留字号参与 key：GetGlyphPath 返回路径已按字号缩放，若改 EM 单位需同步缩放描边宽度，
+    // 语义变更风险高，这里维持原有绘制行为，仅修复命中率与有界性。
+    private static BoundedLruCache<(string Family, int Style, float Size, ushort GlyphId), SKPath>? _glyphPathCache;
+    // P1-D：当前全局缓存策略（默认 Default）；ConfigureGlyphCache 更新后新建的缓存按新预算创建。
+    private static CachePolicy s_cachePolicy = CachePolicy.Default;
+    internal static BoundedLruCache<(string Family, int Style, float Size, ushort GlyphId), SKPath> GlyphPathCache
+        => _glyphPathCache ??= new(
+            s_cachePolicy.MaxGlyphPathEntries,
+            static _ => 1,
+            capacity: Math.Max(64, s_cachePolicy.MaxGlyphPathEntries));
+
+    /// <summary>
+    /// 按给定策略重建字形缓存（切换策略时调用）。旧缓存只 Clear 不 Dispose，
+    /// 避免并发渲染仍持有 SKPath 时 UAF；后续访问按新预算惰性创建新实例。
+    /// </summary>
+    internal static void ConfigureGlyphCache(CachePolicy policy)
+    {
+        if (policy is null) throw new ArgumentNullException(nameof(policy));
+        if (ReferenceEquals(s_cachePolicy, policy) && _glyphPathCache is not null) return;
+        s_cachePolicy = policy;
+        // P1-F：原地更新预算（实例引用不变），避免并发写入被替换的旧缓存。
+        // 首次调用时惰性创建的缓存会按 s_cachePolicy 的新预算构造。
+        _glyphPathCache?.Reconfigure(policy.MaxGlyphPathEntries);
+    }
 
     private static SKPath GetGlyphPathCached(SKFont font, ushort glyphId)
-        => GlyphPathCache.GetOrAdd((font.Typeface, font.Size, glyphId),
+    {
+        var style = font.Typeface.FontStyle;
+        int styleKey = ((int)style.Weight << 4) | (int)style.Slant;
+        var key = (font.Typeface.FamilyName, styleKey, font.Size, glyphId);
+        return GlyphPathCache.GetOrAdd(key,
             _ => font.GetGlyphPath(glyphId) ?? new SKPath());
+    }
 
-    // 图片解码缓存：按资源管理器实例（每文档单例）分组，key = 多媒体资源 ID。
+    // 图片解码缓存：按资源管理器实例（每文档单例）分组，key = 多媒体资源 ID（P1-PERF2 加预算）。
     // 不同文档的资源 ID 可能重复，静态平铺会串图；ConditionalWeakTable 随
     // ResourceManage（即 OFDReader）释放而回收，不泄漏。SKBitmap 只读共享绘制，并发安全。
+    // 每文档 LRU 按字节预算淘汰（ weigh = Width×Height×4 ）；淘汰不 Dispose（并发安全）。
+    // J2：键含蒙版资源 ID —— 同一主图配不同 ImageMask 必须各自缓存，避免串图。
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<
-        ResourceManage, System.Collections.Concurrent.ConcurrentDictionary<long, SKBitmap?>> ImageDecodeCache = new();
+        ResourceManage, BoundedLruCache<(long ResourceId, long MaskId), SKBitmap?>> ImageDecodeCache = new();
+
+    internal static BoundedLruCache<(long ResourceId, long MaskId), SKBitmap?> GetImageDecodeCache(ResourceManage resMgt)
+    {
+        var budget = s_cachePolicy.MaxImageDecodeBytes;
+        return ImageDecodeCache.GetValue(resMgt, _ => new(
+            budget,
+            static bmp => bmp is null ? 0 : (long)bmp.Width * bmp.Height * 4,
+            capacity: 64));
+    }
     /// <summary>
     /// 将指定页渲染为位图。
     /// </summary>
@@ -87,7 +130,7 @@ public static class OfdPageRenderer
 
         var bitmap = new SKBitmap(w, h);
         using var canvas = new SKCanvas(bitmap);
-        canvas.Clear(opts.Background);
+        canvas.Clear(new SKColor(opts.Background.R, opts.Background.G, opts.Background.B, opts.Background.A));
         RenderTo(canvas, page, resMgt, opts, annots, templates, stamps);
         return bitmap;
     }
@@ -243,27 +286,48 @@ public static class OfdPageRenderer
             if (obj is null) continue;
 
             // 图元级 DrawParam 级联（继承图层级 α）
-            double objAlpha = layerAlpha;
-            bool objVisible = true;
-            CT_DrawParam? dp = null;
-            if (obj.DrawParam is not null)
-            {
-                dp = resMgt.GetDrawParamResolved(obj.DrawParam);
-                if (dp is not null)
-                {
-                    if (!dp.Visible) objVisible = false;
-                    if (dp.RawAlpha is not null) objAlpha *= dp.RawAlpha.Value / 255.0;
-                }
-            }
-            // 图元自身 Visible（缺省 true）与 Alpha（缺省 255）
-            if (!obj.Visible) objVisible = false;
-            var ownAlpha = obj.Alpha;
-            if (ownAlpha is not null) objAlpha *= ownAlpha.Value / 255.0;
-
-            if (!objVisible || objAlpha <= 0) continue;
+            if (!TryResolveGraphicUnitStyle(obj, resMgt, layerAlpha,
+                    out double objAlpha, out bool objVisible, out var dp))
+                continue;
 
             DrawGraphicUnit(canvas, obj, resMgt, opts, objAlpha, dp);
         }
+    }
+
+    /// <summary>
+    /// 解析单个图元的有效样式：DrawParam（含 ParentID 继承链）α × 图元自身 Alpha，
+    /// 以及 Visible 级联。供页面图层与复合对象内部的图元共用，保证两处语义一致。
+    /// </summary>
+    /// <param name="unit">图元（文字/路径/图像/复合对象）</param>
+    /// <param name="resMgt">资源管理器</param>
+    /// <param name="parentAlpha">父级已累积的有效不透明度（图层 α 或复合对象 α）</param>
+    /// <param name="effAlpha">输出：有效不透明度</param>
+    /// <param name="visible">输出：是否可见</param>
+    /// <param name="dp">输出：已解析（含继承链）的绘制参数，可为 null</param>
+    /// <returns>可见且 α&gt;0 时为 true，否则 false（调用方应跳过绘制）</returns>
+    private static bool TryResolveGraphicUnitStyle(CTGraphicUnit unit, ResourceManage resMgt,
+        double parentAlpha, out double effAlpha, out bool visible, out CT_DrawParam? dp)
+    {
+        effAlpha = parentAlpha;
+        visible = true;
+        dp = null;
+
+        if (unit.DrawParam is not null)
+        {
+            dp = resMgt.GetDrawParamResolved(unit.DrawParam);
+            if (dp is not null)
+            {
+                if (!dp.Visible) visible = false;
+                if (dp.RawAlpha is not null) effAlpha *= dp.RawAlpha.Value / 255.0;
+            }
+        }
+
+        // 图元自身 Visible（缺省 true）与 Alpha（缺省 255）
+        if (!unit.Visible) visible = false;
+        var ownAlpha = unit.Alpha;
+        if (ownAlpha is not null) effAlpha *= ownAlpha.Value / 255.0;
+
+        return visible && effAlpha > 0;
     }
 
     /// <summary>
@@ -391,21 +455,37 @@ public static class OfdPageRenderer
                 DrawImage(canvas, image, resMgt, obj.Boundary, obj.CTM is { Count: >= 6 }, objAlpha);
                 break;
             case CT_Composite composite:
-                // 复合对象：矩阵/裁剪已由上方统一施加，此处只需解引用并递归其内容
-                RenderCompositeContent(canvas, composite, resMgt, opts, 0);
+                // 复合对象：矩阵/裁剪已由上方统一施加，此处只需解引用并递归其内容。
+                // 累积的 objAlpha 向下传递，使内部图元继承复合对象的 α（P0-1 复合对象继承修复）。
+                RenderCompositeContent(canvas, composite, resMgt, opts, 0, objAlpha);
                 break;
         }
 
         canvas.Restore();
     }
 
-    /// <summary>应用图元的裁剪区域（页坐标 mm；同一 Clip 内多 Area 取并集，PPM 烘焙进路径）。</summary>
+    /// <summary>
+    /// 应用图元裁剪区域（P0-B）：同一 Clip 内多 Area 取<b>布尔并集</b>，多个 Clip 之间取交集。
+    /// <para>
+    /// 标准 OFD 的 Area/Path 坐标位于对象空间，需经
+    /// <c>Scale(PPM) · Translate(Boundary.TopLeft) · [obj.CTM if TransFlag] · AreaCTM</c>
+    /// 变换到设备像素；归一化 CTM（线性项约等于 Boundary 宽高倒数）时再乘回 Boundary 宽高。
+    /// 与 Java AWTMaker.clipShape / Go DefaultBackend.Clip 对齐。
+    /// </para>
+    /// <para>
+    /// 兼容 NetOfd.Layout / Graphics2D 历史写法：Area 直属 Boundary/AbbreviatedData 且无 Path 子节点，
+    /// 其坐标已是页面绝对 mm，保持旧行为（仅乘 PPM），不叠加 Boundary 偏移。
+    /// </para>
+    /// </summary>
     private static void ApplyClips(SKCanvas canvas, CTGraphicUnit obj, ConverterOptions opts)
     {
-        // 注意：本渲染器不设全局缩放，各图元矩阵自带 PPM——
-        // 因此这里把 PPM 直接烘焙进裁剪路径，再以像素坐标应用。
         var clips = obj.GetClips();
         if (clips is null) return;
+        var boundary = obj.Boundary;
+        float ppm = (float)opts.PPM;
+
+        // TransFlag=true 时裁剪区受对象外层 CTM 影响（旧式扩展，Go usesObjectMatrix）。
+        bool useObjCtm = clips.TransFlag && obj.CTM is { Count: >= 6 };
 
         foreach (var clip in clips.Clips)
         {
@@ -413,24 +493,67 @@ public static class OfdPageRenderer
             foreach (var area in clip.Areas)
             {
                 if (string.IsNullOrWhiteSpace(area.AbbreviatedData)) continue;
-                using var sp = OfdPathParser.Parse(area.AbbreviatedData);
-                if (sp.IsEmpty) continue;
+                using var src = OfdPathParser.Parse(area.AbbreviatedData);
+                if (src.IsEmpty) continue;
+
+                var m = SKMatrix.CreateScale(ppm, ppm);
+                var clipObj = area.ClipObject;
+                if (clipObj is not null)
+                {
+                    // 标准写法：Area/Path 在对象空间，需叠加 Boundary 原点与各级 CTM。
+                    if (useObjCtm) m = SKMatrix.Concat(m, ToSKMatrix(obj.CTM!));
+
+                    var areaCtm = area.CTM ?? (clipObj as CTPath)?.CTM;
+                    bool normalized = false;
+                    if (areaCtm is { Count: >= 6 } && boundary is not null &&
+                        boundary.Width > 0 && boundary.Height > 0)
+                    {
+                        // Java isNormalizedClipCtm：|a|·w≈1 且 |d|·h≈1 → CTM 把页面坐标归一化到 [0,1]。
+                        normalized = Math.Abs(Math.Abs(areaCtm[0]) * boundary.Width - 1) < 0.05
+                                 && Math.Abs(Math.Abs(areaCtm[3]) * boundary.Height - 1) < 0.05;
+                        m = SKMatrix.Concat(m, ToSKMatrix(areaCtm));
+                        if (normalized)
+                            m = SKMatrix.Concat(m, SKMatrix.CreateScale((float)boundary.Width, (float)boundary.Height));
+                    }
+                    else if (areaCtm is { Count: >= 6 })
+                    {
+                        m = SKMatrix.Concat(m, ToSKMatrix(areaCtm));
+                    }
+                    else if (clipObj is CTPath cp && cp.Boundary is { } cb &&
+                             Math.Abs(cb.Width - 1) < 1e-3 && Math.Abs(cb.Height - 1) < 1e-3 &&
+                             boundary is not null && boundary.Width > 0 && boundary.Height > 0)
+                    {
+                        // Java isUnitClipBox：无 CTM 但裁剪盒为 1×1 → 归一化坐标，按 Boundary 放大。
+                        m = SKMatrix.Concat(m, SKMatrix.CreateScale((float)boundary.Width, (float)boundary.Height));
+                    }
+
+                    // 平移到图元原点（Java MatrixUtils.move）。归一化 CTM 的平移分量已把
+                    // 页面坐标映射到原点附近，再叠加 Boundary 原点即恢复页面绝对坐标。
+                    if (boundary is not null &&
+                        !(boundary.TopLeftX < 0 || boundary.TopLeftY < 0)) // 负原点：裁剪框本身已从页面外开始（Java pageAbsoluteClip）
+                        m = SKMatrix.Concat(m, SKMatrix.CreateTranslation(
+                            (float)boundary.TopLeftX, (float)boundary.TopLeftY));
+                }
+                // else 历史写法：坐标已是页面绝对 mm，仅 PPM。
+
+                using var mapped = new SKPath();
+                src.Transform(m, mapped);
+                if (mapped.IsEmpty) continue;
+
                 if (union is null)
                 {
-                    union = new SKPath(sp);
+                    union = new SKPath(mapped);
                 }
                 else
                 {
-                    using var merged = OpUnion(union, sp);
+                    using var merged = union.Op(mapped, SKPathOp.Union);
                     union.Dispose();
-                    union = new SKPath(merged);
+                    union = merged is null ? new SKPath() : new SKPath(merged);
                 }
             }
             if (union is not null)
             {
-                using var scaled = new SKPath();
-                union.Transform(SKMatrix.CreateScale((float)opts.PPM, (float)opts.PPM), scaled);
-                canvas.ClipPath(scaled, SKClipOperation.Intersect, opts.AntiAlias);
+                canvas.ClipPath(union, SKClipOperation.Intersect, opts.AntiAlias);
                 union.Dispose();
             }
         }
@@ -499,6 +622,23 @@ public static class OfdPageRenderer
                 img = SKImage.FromEncodedData(picture);
             if (img is null && vectorBmp is null) return;
 
+            // 印章白底清理（Java ImageUtils.clearWhiteBackground）：SKImage 不可写像素，转位图后处理。
+            if (opts.ClearStampBackground)
+            {
+                if (img is not null)
+                {
+                    var cleanedBmp = SKBitmap.FromImage(img);
+                    img.Dispose();
+                    img = null;
+                    StampBackgroundCleaner.Clear(cleanedBmp, opts.StampBackgroundGrayThreshold);
+                    vectorBmp = cleanedBmp;
+                }
+                else
+                {
+                    StampBackgroundCleaner.Clear(vectorBmp!, opts.StampBackgroundGrayThreshold);
+                }
+            }
+
             double scale = img is not null
                 ? Math.Min(boundary.Width / img.Width, boundary.Height / img.Height)
                 : Math.Min(boundary.Width / vectorBmp!.Width, boundary.Height / vectorBmp.Height);
@@ -546,7 +686,7 @@ public static class OfdPageRenderer
             var stampOpts = new ConverterOptions
             {
                 PPM = opts.PPM * factor,
-                Background = SKColors.Transparent,
+                Background = new RasterColor(0, 0, 0, 0),
             };
             return Render(page, reader.GetResourceManager(), wmm, hmm, stampOpts);
         }
@@ -599,8 +739,9 @@ public static class OfdPageRenderer
     /// <param name="resMgt">资源管理器，用于解引用复合对象等资源引用。</param>
     /// <param name="opts">转换选项（PPM 等）。</param>
     /// <param name="depth">当前递归深度，用于防御自引用或超深嵌套。</param>
+    /// <param name="parentAlpha">父容器（复合对象）已累积的有效不透明度，内部图元在此基础上继续级联。</param>
     private static void RenderBlockChildren(SKCanvas canvas, OFDElement block,
-        ResourceManage resMgt, ConverterOptions opts, int depth)
+        ResourceManage resMgt, ConverterOptions opts, int depth, double parentAlpha = 1.0)
     {
         // 防御：异常文件可能构造出自引用或超深嵌套
         if (depth > 32) return;
@@ -611,22 +752,27 @@ public static class OfdPageRenderer
             switch (local)
             {
                 case "TextObject":
-                    DrawGraphicUnit(canvas, new CTText(e), resMgt, opts, 1.0, null);
-                    break;
                 case "ImageObject":
-                    DrawGraphicUnit(canvas, new CTImage(e), resMgt, opts, 1.0, null);
-                    break;
                 case "PathObject":
-                    DrawGraphicUnit(canvas, new CTPath(e), resMgt, opts, 1.0, null);
+                case "CompositeObject":
+                    // 与页面图层图元走同一套样式解析：DrawParam（含继承链）× 自身 Alpha/Visible。
+                    // 修复前这里硬编码 alpha=1.0、dp=null，导致复合对象内部的 alpha/DrawParam 全部丢失。
+                    CTGraphicUnit unit = local switch
+                    {
+                        "TextObject" => new CTText(e),
+                        "ImageObject" => new CTImage(e),
+                        "PathObject" => new CTPath(e),
+                        _ => new CT_Composite(e)
+                    };
+                    if (!TryResolveGraphicUnitStyle(unit, resMgt, parentAlpha,
+                            out var objAlpha, out var visible, out var dp))
+                        break;
+                    DrawGraphicUnit(canvas, unit, resMgt, opts, objAlpha, dp);
                     break;
                 case "PageBlock":
                 case "Content":
                 case "Layer":
-                    RenderBlockChildren(canvas, new CT_PageBlock(e), resMgt, opts, depth + 1);
-                    break;
-                case "CompositeObject":
-                    // 复合对象经 DrawGraphicUnit 统一路径：施加自身矩阵/裁剪后解引用内容
-                    DrawGraphicUnit(canvas, new CT_Composite(e), resMgt, opts, 1.0, null);
+                    RenderBlockChildren(canvas, new CT_PageBlock(e), resMgt, opts, depth + 1, parentAlpha);
                     break;
             }
         }
@@ -646,7 +792,7 @@ public static class OfdPageRenderer
     /// 缩放由图元自身 CTM 承担。
     /// </summary>
     private static void RenderCompositeContent(SKCanvas canvas, CT_Composite composite,
-        ResourceManage resMgt, ConverterOptions opts, int depth)
+        ResourceManage resMgt, ConverterOptions opts, int depth, double parentAlpha = 1.0)
     {
         var refId = composite.ResourceID;
         if (refId is null) return;
@@ -654,7 +800,7 @@ public static class OfdPageRenderer
         var vectorG = resMgt.GetCompositeGraphicUnit(refId);
         if (vectorG is null) return;
 
-        RenderBlockChildren(canvas, vectorG.GetContent(), resMgt, opts, depth + 1);
+        RenderBlockChildren(canvas, vectorG.GetContent(), resMgt, opts, depth + 1, parentAlpha);
     }
 
     // ── 文字 ────────────────────────────────────────────────
@@ -685,7 +831,9 @@ public static class OfdPageRenderer
         {
             IsAntialias = opts.AntiAlias,
             Style = SKPaintStyle.Fill,
-            Typeface = OfdFontCache.GetTypeface(ctFont, bold, italic),
+            // 内嵌/子集字体（CT_Font.FontFile）优先于系统同名字体，避免票据/医疗 OFD 缺字方框。
+            Typeface = OfdFontCache.GetTypeface(ctFont, bold, italic,
+                ctFont is null ? null : resMgt.GetFontFileBytes(ctFont)),
             TextSize = (float)(text.Size * opts.TextSizeScale),
             Color = fillColor,
             TextAlign = SKTextAlign.Left,
@@ -721,10 +869,26 @@ public static class OfdPageRenderer
             strokePaint.TextAlign = SKTextAlign.Center;
         }
 
-        foreach (var tc in text.GetTextCodes())
+        // CGTransform 显式字形映射（模型有、渲染必须消费）：一次性构造并校验，
+        // 非法映射整体回退 Unicode cmap；heap 分配仅在文本对象确实含 CGTransform 时发生。
+        var codes = text.GetTextCodes();
+        var glyphMap = GlyphTransformMap.TryCreate(
+            text,
+            codes.Select(c => (c.Text ?? "").Replace("\r", "").Replace("\n", "").Length).ToList(),
+            fillPaint.Typeface?.GlyphCount ?? 0);
+        using var glyphFont = glyphMap is null ? null : FontOf(fillPaint);
+        int globalOffset = 0;
+
+        foreach (var tc in codes)
         {
             var content = (tc.Text ?? "").Replace("\r", "").Replace("\n", "");
+            int codeGlobalOffset = globalOffset;
+            globalOffset += content.Length;
             if (content.Length == 0) continue;
+
+            // 显式 GID（未命中映射处用字体 cmap）；null 表示整段无显式映射，保留原有绘制路径与字节。
+            var explicitIds = glyphMap is null ? null
+                : BuildExplicitGlyphIds(glyphMap, content, codeGlobalOffset, glyphFont!);
 
             double x = tc.X;
             double y = tc.Y;
@@ -774,7 +938,7 @@ public static class OfdPageRenderer
                     cys[i] = (float)centerY;
                 }
                 DrawCharsVertical(canvas, chars, cxs, cys,
-                    fillPaint, strokePaint, doFill, doStroke, charDir, vCenterOff);
+                    fillPaint, strokePaint, doFill, doStroke, charDir, vCenterOff, explicitIds);
             }
             else
             {
@@ -794,11 +958,31 @@ public static class OfdPageRenderer
                                 cumDy += (k < dy.Count) ? dy[k] : dy[^1];
                         pts[i] = new SKPoint((float)gx, (float)(y + cumDy));
                     }
-                    DrawChars(canvas, content, pts, fillPaint, strokePaint, doFill, doStroke);
+                    DrawChars(canvas, content, pts, fillPaint, strokePaint, doFill, doStroke, explicitIds);
                 }
                 else if (dx.Count == 0 && dy.Count == 0)
                 {
-                    if (PreferTextAsPath && !UsePerCharText)
+                    // 显式 GID 时不能用 DrawText(string)（会按 Unicode 查表），改走 blob/path 逐字形。
+                    if (explicitIds is not null)
+                    {
+                        using var fontN = FontOf(fillPaint);
+                        var pts = new SKPoint[content.Length];
+                        var widths = new float[content.Length];
+                        var bounds = new SKRect[content.Length];
+                        fontN.GetGlyphWidths(explicitIds.AsSpan(), widths.AsSpan(), bounds.AsSpan());
+                        float sx = fillPaint.TextScaleX;
+                        float cur = (float)x;
+                        for (int i = 0; i < pts.Length; i++)
+                        {
+                            pts[i] = new SKPoint(cur, (float)y);
+                            cur += widths[i] * sx;
+                        }
+                        if (PreferTextAsPath)
+                            DrawCharsAsPath(canvas, content, pts, fillPaint, strokePaint, doFill, doStroke, explicitIds);
+                        else
+                            DrawChars(canvas, content, pts, fillPaint, strokePaint, doFill, doStroke, explicitIds);
+                    }
+                    else if (PreferTextAsPath && !UsePerCharText)
                         DrawSegmentAsPath(canvas, content, (float)x, (float)y, fillPaint, strokePaint, doFill, doStroke);
                     else
                         DrawTextSegment(canvas, content, (float)x, (float)y, fillPaint, strokePaint, doFill, doStroke);
@@ -819,7 +1003,7 @@ public static class OfdPageRenderer
                         if (i < n - 1)
                             curY += (i < dy.Count) ? dy[i] : dy[^1];
                     }
-                    DrawChars(canvas, content, vpts, fillPaint, strokePaint, doFill, doStroke);
+                    DrawChars(canvas, content, vpts, fillPaint, strokePaint, doFill, doStroke, explicitIds);
                 }
                     else
                     {
@@ -833,7 +1017,7 @@ public static class OfdPageRenderer
                             if (dy.Count > 0)
                                 curY += (i < dy.Count) ? dy[i] : dy[^1];
                         }
-                        DrawChars(canvas, content, pts, fillPaint, strokePaint, doFill, doStroke);
+                        DrawChars(canvas, content, pts, fillPaint, strokePaint, doFill, doStroke, explicitIds);
                     }
             }
         }
@@ -890,9 +1074,19 @@ public static class OfdPageRenderer
     /// 先描边后填充，与 <see cref="DrawTextSegment"/> 顺序一致。
     /// </summary>
     private static void DrawChars(SKCanvas canvas, string text, SKPoint[] pts,
-        SKPaint fillPaint, SKPaint strokePaint, bool doFill, bool doStroke)
+        SKPaint fillPaint, SKPaint strokePaint, bool doFill, bool doStroke,
+        ushort[]? explicitIds = null)
     {
         if (text.Length == 0) return;
+        // CGTransform 显式 GID：一次 blob 调用按给定字形索引绘制（各画布后端通用，
+        // 包括 SKSvgCanvas——单次调用只序列化一次，无逐字 path 的固定开销）。
+        if (explicitIds is not null)
+        {
+            using var fontE = FontOf(fillPaint);
+            if (doStroke) DrawTextBlob(canvas, fontE, explicitIds, pts, strokePaint);
+            if (doFill) DrawTextBlob(canvas, fontE, explicitIds, pts, fillPaint);
+            return;
+        }
         if (UsePerCharText)
         {
             for (int i = 0; i < text.Length; i++)
@@ -907,10 +1101,39 @@ public static class OfdPageRenderer
         }
 
         using var font = FontOf(fillPaint);
-        var ids = new ushort[text.Length];
-        font.GetGlyphs(text, ids);
+        var ids = explicitIds ?? new ushort[text.Length];
+        if (explicitIds is null) font.GetGlyphs(text, ids);
         if (doStroke) DrawTextBlob(canvas, font, ids, pts, strokePaint);
         if (doFill) DrawTextBlob(canvas, font, ids, pts, fillPaint);
+    }
+
+    /// <summary>
+    /// 构造每个字符的实际 GID：命中 CGTransform 显式映射处用映射 GID，其余用字体 cmap（Unicode）。
+    /// 返回 null 表示整段无显式映射（调用方走原路径，字节不变）。
+    /// </summary>
+    private static ushort[]? BuildExplicitGlyphIds(GlyphTransformMap map, string content, int globalOffset, SKFont font)
+    {
+        var ids = new ushort[content.Length];
+        bool mapped = false;
+        int i = 0;
+        while (i < content.Length)
+        {
+            if (map.TryGet(globalOffset + i, out var gids, out var cc)
+                && gids.Length == cc && i + cc <= content.Length)
+            {
+                for (int k = 0; k < cc; k++) ids[i + k] = gids[k];
+                i += cc;
+                mapped = true;
+            }
+            else
+            {
+                var one = new ushort[1];
+                font.GetGlyphs(content[i].ToString(), one);
+                ids[i] = one[0];
+                i++;
+            }
+        }
+        return mapped ? ids : null;
     }
 
     /// <summary>
@@ -919,11 +1142,11 @@ public static class OfdPageRenderer
     /// HScale（paint.TextScaleX）以画布 X 缩放表达，视觉等价。
     /// </summary>
     private static void DrawCharsAsPath(SKCanvas canvas, string text, SKPoint[] pts,
-        SKPaint fillPaint, SKPaint strokePaint, bool doFill, bool doStroke)
+        SKPaint fillPaint, SKPaint strokePaint, bool doFill, bool doStroke, ushort[]? explicitIds = null)
     {
         using var font = FontOf(fillPaint);
-        var ids = new ushort[text.Length];
-        font.GetGlyphs(text, ids);
+        var ids = explicitIds ?? new ushort[text.Length];
+        if (explicitIds is null) font.GetGlyphs(text, ids);
         float sx = fillPaint.TextScaleX;
         bool scaleX = Math.Abs(sx - 1f) > 0.001f;
         for (int i = 0; i < ids.Length; i++)
@@ -982,7 +1205,7 @@ public static class OfdPageRenderer
     /// </summary>
     private static void DrawCharsVertical(SKCanvas canvas, char[] chars, float[] cxs, float[] cys,
         SKPaint fillPaint, SKPaint strokePaint, bool doFill, bool doStroke,
-        int charDirDeg, float vCenterOff)
+        int charDirDeg, float vCenterOff, ushort[]? explicitIds = null)
     {
         int n = chars.Length;
         if (n == 0) return;
@@ -997,9 +1220,9 @@ public static class OfdPageRenderer
         }
 
         using var font = FontOf(fillPaint);
-        var ids = new ushort[n];
-        var text = new string(chars);
-        font.GetGlyphs(text, ids);
+        var ids = explicitIds ?? new ushort[n];
+        if (explicitIds is null)
+            font.GetGlyphs(new string(chars), ids);
 
         double rad = charDirDeg * Math.PI / 180.0;
         float cos = (float)Math.Cos(rad), sin = (float)Math.Sin(rad);
@@ -1026,16 +1249,6 @@ public static class OfdPageRenderer
         builder.AddRotationScaleRun(ids, font, mats);
         using var blob = builder.Build();
         canvas.DrawText(blob, 0, 0, paint);
-    }
-
-    // ── 路径 ────────────────────────────────────────────────
-    /// <summary>两个路径的并集（用于 Clip 内多 Area 合成）。</summary>
-    private static SKPath OpUnion(SKPath a, SKPath b)
-    {
-        var result = new SKPath();
-        result.AddPath(a);
-        result.AddPath(b);
-        return result;
     }
 
     private static void DrawPath(SKCanvas canvas, CTPath path, ResourceManage resMgt, ConverterOptions opts,
@@ -1182,9 +1395,64 @@ public static class OfdPageRenderer
             NetOfd.Core.PageDescription.Color.Point b,
             NetOfd.Core.PageDescription.Color.Point c)
         {
-            ps.Add(new SKPoint((float)((a.X ?? 0) - ox), (float)((a.Y ?? 0) - oy)));
-            ps.Add(new SKPoint((float)((b.X ?? 0) - ox), (float)((b.Y ?? 0) - oy)));
-            ps.Add(new SKPoint((float)((c.X ?? 0) - ox), (float)((c.Y ?? 0) - oy)));
+            var pa = new SKPoint((float)((a.X ?? 0) - ox), (float)((a.Y ?? 0) - oy));
+            var pb = new SKPoint((float)((b.X ?? 0) - ox), (float)((b.Y ?? 0) - oy));
+            var pc = new SKPoint((float)((c.X ?? 0) - ox), (float)((c.Y ?? 0) - oy));
+
+            // P0-3 续：Gouraud 顶点色原本先转 RGB 再由 Skia 在 RGB 空间插值。
+            // 若三顶点均为无 ICC 的 CMYK，则在 CMYK 源空间对三角形做重心细分，
+            // 子顶点色先 CMYK 插值再转 RGB，使 Skia 仅在很小的子三角形内做 RGB 插值，
+            // 从而逼近源空间插值曲线。非 CMYK 三角形保持原有单三角形行为（零开销）。
+            if (OfdColorUtil.TryGetCmykComponents(a.Color, resMgt, out var ca) &&
+                OfdColorUtil.TryGetCmykComponents(b.Color, resMgt, out var cb) &&
+                OfdColorUtil.TryGetCmykComponents(c.Color, resMgt, out var cc))
+            {
+                // 细分级别：按三顶点 CMYK 最大分量差自适应，上限 16（避免顶点数爆炸）
+                double maxDiff = 0;
+                for (int ch = 0; ch < 4; ch++)
+                    maxDiff = Math.Max(maxDiff,
+                        Math.Max(Math.Abs(ca[ch] - cb[ch]), Math.Abs(cb[ch] - cc[ch])));
+                int n = Math.Clamp((int)Math.Ceiling(maxDiff * 16), 1, 16);
+
+                // 重心坐标网格：P(i,j) = pa*(1-u-v) + pb*u + pc*v
+                var grid = new SKPoint[n + 1, n + 1];
+                var cgrid = new SKColor[n + 1, n + 1];
+                for (int i = 0; i <= n; i++)
+                    for (int j = 0; j <= n - i; j++)
+                    {
+                        double u = (double)i / n, v = (double)j / n;
+                        grid[i, j] = new SKPoint(
+                            pa.X * (float)(1 - u - v) + pb.X * (float)u + pc.X * (float)v,
+                            pa.Y * (float)(1 - u - v) + pb.Y * (float)u + pc.Y * (float)v);
+                        var comp = new double[4];
+                        for (int ch = 0; ch < 4; ch++)
+                            comp[ch] = ca[ch] * (1 - u - v) + cb[ch] * u + cc[ch] * v;
+                        int[] rgb;
+                        if (OfdColorUtil.TryIccCmykToRgb(a.Color, resMgt, comp[0], comp[1], comp[2], comp[3], out var iccRgb))
+                            rgb = iccRgb;
+                        else
+                            rgb = ColorConvert.CmykToRgb(
+                                (int)Math.Round(comp[0] * 255), (int)Math.Round(comp[1] * 255),
+                                (int)Math.Round(comp[2] * 255), (int)Math.Round(comp[3] * 255));
+                        cgrid[i, j] = ApplyAlpha(
+                            new SKColor((byte)rgb[0], (byte)rgb[1], (byte)rgb[2], 255), effAlpha);
+                    }
+                void Tri(int i1, int j1, int i2, int j2, int i3, int j3)
+                {
+                    ps.Add(grid[i1, j1]); cs.Add(cgrid[i1, j1]);
+                    ps.Add(grid[i2, j2]); cs.Add(cgrid[i2, j2]);
+                    ps.Add(grid[i3, j3]); cs.Add(cgrid[i3, j3]);
+                }
+                for (int i = 0; i < n; i++)
+                    for (int j = 0; j < n - i; j++)
+                    {
+                        Tri(i, j, i + 1, j, i, j + 1);
+                        if (j < n - i - 1) Tri(i + 1, j, i + 1, j + 1, i, j + 1);
+                    }
+                return;
+            }
+
+            ps.Add(pa); ps.Add(pb); ps.Add(pc);
             cs.Add(ApplyAlpha(OfdColorUtil.ToSKColor(a.Color, SKColors.Black, resMgt), effAlpha));
             cs.Add(ApplyAlpha(OfdColorUtil.ToSKColor(b.Color, SKColors.Black, resMgt), effAlpha));
             cs.Add(ApplyAlpha(OfdColorUtil.ToSKColor(c.Color, SKColors.Black, resMgt), effAlpha));
@@ -1397,17 +1665,51 @@ public static class OfdPageRenderer
         if (multimedia is null) return;
 
         // 解码缓存：同一图片资源（模板背景 / 印章等）在多页重复引用时避免重复读盘+解码。
-        var perDocCache = ImageDecodeCache.GetOrCreateValue(resMgt);
+        var perDocCache = GetImageDecodeCache(resMgt);
         long rid = image.ResourceID.Value;
-        var bmp = perDocCache.GetOrAdd(rid, static (id, ctx) =>
+        long maskId = image.ImageMask?.Value ?? 0;
+        var bmp = perDocCache.GetOrAdd((rid, maskId), _ =>
         {
             byte[]? raw;
-            try { raw = ctx.resMgt.GetImageData(ctx.multimedia); }
+            try { raw = resMgt.GetImageData(multimedia); }
             catch { return null; }
             if (raw is null || raw.Length == 0) return null;
-            try { return SKBitmap.Decode(raw); } // 畸形图会抛异常或返回 null，缓存空值避免反复重试
+            SKBitmap? decoded;
+            try { decoded = SKBitmap.Decode(raw); } // 畸形图会抛异常或返回 null，缓存空值避免反复重试
             catch { return null; }
-        }, (resMgt, multimedia));
+            if (decoded is null || decoded.Width == 0 || decoded.Height == 0) return decoded;
+
+            // J2：ImageMask 合成（对齐 Java ResourceManage.getImage + ImageUtils.renderMask）。
+            // Java 语义为二值抠图：尺寸不一致返回原图；尺寸一致时蒙版灰度 (r+g+b)/3 > 244 的像素置透明，
+            // 其余保留原图像素。PDF 路径（P1-P6）用的是灰度软蒙版 /SMask，二者语义不同，此处按 Java/OFD 渲染路径对齐。
+            if (image.ImageMask is null) return decoded;
+            var maskMm = resMgt.GetMultiMedia(image.ImageMask.Value);
+            if (maskMm is null) return decoded;
+            byte[]? maskRaw;
+            try { maskRaw = resMgt.GetImageData(maskMm); }
+            catch { maskRaw = null; }
+            if (maskRaw is null || maskRaw.Length == 0) return decoded;
+            SKBitmap? maskBmp;
+            try { maskBmp = SKBitmap.Decode(maskRaw); }
+            catch { maskBmp = null; }
+            if (maskBmp is null || maskBmp.Width != decoded.Width || maskBmp.Height != decoded.Height)
+            {
+                maskBmp?.Dispose();
+                return decoded;
+            }
+
+            var result = new SKBitmap(decoded.Width, decoded.Height, SKColorType.Bgra8888, SKAlphaType.Premul);
+            for (int x = 0; x < decoded.Width; x++)
+                for (int y = 0; y < decoded.Height; y++)
+                {
+                    var m = maskBmp.GetPixel(x, y);
+                    int gray = (m.Red + m.Green + m.Blue) / 3;
+                    result.SetPixel(x, y, gray > 244 ? SKColors.Transparent : decoded.GetPixel(x, y));
+                }
+            maskBmp.Dispose();
+            decoded.Dispose();
+            return result;
+        });
         if (bmp is null || bmp.Width == 0 || bmp.Height == 0) return;
 
         // SVG 直通：用同尺寸全透明位图占位（几何 defs/use 与真实位图完全一致），

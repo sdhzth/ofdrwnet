@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Linq;
 using System.Text;
 
 namespace NetOfd.PdfWriter;
@@ -116,6 +117,19 @@ public sealed class PdfContentStream
     public PdfContentStream FillEvenOdd() { Emit("f*"); return this; }
     public PdfContentStream Stroke() { Emit("S"); return this; }
     public PdfContentStream FillAndStroke() { Emit("B"); return this; }
+    /// <summary>填充+描边（奇偶规则）：B*。</summary>
+    public PdfContentStream FillAndStrokeEvenOdd() { Emit("B*"); return this; }
+    /// <summary>斜接限制：MiterLimit（默认 10）。</summary>
+    public PdfContentStream SetMiterLimit(double limit) { Emit($"{N(limit)} M"); return this; }
+    /// <summary>
+    /// 虚线样式：[array] phase d。array 为空表示复位为实线（避免继承上一图元虚线）。
+    /// </summary>
+    public PdfContentStream SetLineDashPattern(IReadOnlyList<double> array, double phase)
+    {
+        if (array is null || array.Count == 0) Emit($"[] {N(phase)} d");
+        else Emit($"[{string.Join(" ", array.Select(v => N(v)))}] {N(phase)} d");
+        return this;
+    }
 
     /// <summary>绘制矩形：x y w h re。</summary>
     public PdfContentStream Rectangle(double x, double y, double w, double h)
@@ -128,6 +142,8 @@ public sealed class PdfContentStream
 
     /// <summary>裁剪路径（非零环绕规则）。</summary>
     public PdfContentStream Clip() { Emit("W n"); return this; }
+    /// <summary>裁剪路径（奇偶环绕规则）。</summary>
+    public PdfContentStream ClipEvenOdd() { Emit("W* n"); return this; }
 
     public byte[] ToBytes() => Encoding.ASCII.GetBytes(_sb.ToString());
 }

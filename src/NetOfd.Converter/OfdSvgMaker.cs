@@ -1,6 +1,7 @@
+using NetOfd.Core.Rendering;
 using NetOfd.Reader;
 using NetOfd.Reader.Model;
-using SkiaSharp;
+using NetOfd.Converter.ManagedSkia;
 using System.Text;
 using System.Text.RegularExpressions;
 
@@ -72,22 +73,16 @@ public class OfdSvgMaker : IDisposable
     }
 
     /// <summary>
-    /// 渲染指定页为 SVG 字符串。
+    /// 组装指定页的后端无关 SVG 渲染输入（供 SvgExporter / 自定义后端共用）。
     /// </summary>
-    /// <param name="pageIndex">页码（0 起）</param>
-    /// <returns>完整的 SVG 文档文本</returns>
-    /// <exception cref="GeneralConvertException">页码越界或渲染失败</exception>
-    public string MakePage(int pageIndex)
+    public SvgRenderSource BuildSource(int pageIndex)
     {
         if (pageIndex < 0 || pageIndex >= PageCount)
             throw new GeneralConvertException($"{pageIndex} 不是有效的页码索引");
 
         var page = _reader.GetPage(pageIndex)
             ?? throw new GeneralConvertException($"第 {pageIndex} 页内容为空");
-
         var (wmm, hmm) = GetPageSize(pageIndex);
-        int w = PixelOf(wmm, Options.PPM);
-        int h = PixelOf(hmm, Options.PPM);
 
         // 模板层与签名印章：与 OfdImageMaker.MakePage 保持同一合成规则
         // （模板按引用 ZOrder 合成；SES 印章最后盖在最上层）
@@ -95,27 +90,87 @@ public class OfdSvgMaker : IDisposable
         var pageId = _reader.GetPageObjectId(pageIndex + 1)?.Value.ToString();
         var stamps = StampExtractor.ExtractForPage(_reader, pageId);
 
-        using var ms = new MemoryStream();
+        return new SvgRenderSource(page, _reader.GetResourceManager(), wmm, hmm,
+            Options.PPM, Options.SvgImagePassthrough, _annots, null, stamps, _reader);
+    }
+
+    /// <summary>
+    /// 渲染指定页为 SVG 字符串。
+    /// </summary>
+    /// <param name="pageIndex">页码（0 起）</param>
+    /// <returns>完整的 SVG 文档文本</returns>
+    /// <exception cref="GeneralConvertException">页码越界或渲染失败</exception>
+    public string MakePage(int pageIndex)
+    {
+        var source = BuildSource(pageIndex);
+        using var writer = new StringWriter();
+        RenderSvg(source, writer);
+        return writer.ToString();
+    }
+
+    /// <summary>
+    /// SVG 后端入口：复用与 <see cref="MakePage"/> 完全相同的 SKSvgCanvas 绘制链路。
+    /// <para>source.Templates 若为空则由 Page 自行解析模板；此处保持与旧版相同行为。</para>
+    /// </summary>
+    public void RenderSvg(SvgRenderSource source, TextWriter writer)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        ArgumentNullException.ThrowIfNull(writer);
+
+        if (source.Page is not Core.BasicStructure.PageObj.PageObject page)
+            throw new ArgumentException("SVG 渲染需要 PageObject", nameof(source));
+        if (source.Resources is not ResourceManage resources)
+            throw new ArgumentException("SVG 渲染需要 ResourceManage", nameof(source));
+
+        int w = PixelOf(source.WidthMm, source.PixelsPerMillimeter);
+        int h = PixelOf(source.HeightMm, source.PixelsPerMillimeter);
+
+        var options = new ConverterOptions
+        {
+            PPM = source.PixelsPerMillimeter,
+            SvgImagePassthrough = source.ImagePassthrough,
+            Background = Options.Background,
+            SvgTextAsPath = Options.SvgTextAsPath,
+            TextSizeScale = Options.TextSizeScale,
+            AntiAlias = Options.AntiAlias,
+        };
+
+        IReadOnlyList<(Core.BasicStructure.PageObj.Layer.LayerType ZOrder, Core.BasicStructure.PageObj.PageObject Page)>? templates = null;
+        if (source.Templates is { Count: > 0 })
+        {
+            templates = source.Templates.Cast<object>().Select(t =>
+            {
+                if (t is ValueTuple<Core.BasicStructure.PageObj.Layer.LayerType, Core.BasicStructure.PageObj.PageObject> tuple)
+                    return (tuple.Item1, tuple.Item2);
+                throw new ArgumentException("SVG 模板需要 (ZOrder, PageObject) 元组", nameof(source));
+            }).ToArray();
+        }
+
+        var annots = source.Annotations as IReadOnlyList<AnnotionEntity>;
+        var stamps = source.Stamps as IReadOnlyList<(Core.BasicType.STBox Boundary, byte[] Picture, string PictureType)>;
+
         // 注意：SVG 的结尾标签在 canvas / wstream 释放时才写出，
         // 因此必须先离开 using 块再读取 MemoryStream，否则拿到的是残缺 XML。
+        using var ms = new MemoryStream();
         using (var wstream = new SKManagedWStream(ms, disposeManagedStream: false))
         using (var canvas = SKSvgCanvas.Create(new SKRect(0, 0, w, h), wstream))
         {
             // SVG 画布没有 Clear 语义，背景需要显式绘制成一个矩形
-            if (Options.Background.Alpha != 0)
+            if (options.Background.A != 0)
             {
-                using var bg = new SKPaint { Style = SKPaintStyle.Fill, Color = Options.Background };
+                var bgColor = options.Background;
+                using var bg = new SKPaint { Style = SKPaintStyle.Fill, Color = new SKColor(bgColor.R, bgColor.G, bgColor.B, bgColor.A) };
                 canvas.DrawRect(new SKRect(0, 0, w, h), bg);
             }
 
-            OfdPageRenderer.RenderTo(canvas, page, _reader.GetResourceManager(), Options,
-                _annots, ResolveTemplates(page), stamps, svgCanvas: true);
+            OfdPageRenderer.RenderTo(canvas, page, resources, options,
+                annots, templates ?? ResolveTemplates(page), stamps, svgCanvas: true);
         }
 
         string svg = Encoding.UTF8.GetString(ms.ToArray());
-        if (Options.SvgImagePassthrough && OfdPageRenderer.EndSvgImageRecords() is { } records)
+        if (options.SvgImagePassthrough && OfdPageRenderer.EndSvgImageRecords() is { } records)
             svg = ReplaceImageHrefs(svg, records);
-        return svg;
+        writer.Write(svg);
     }
 
     /// <summary>

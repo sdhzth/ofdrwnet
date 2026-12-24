@@ -8,9 +8,7 @@
     <RootNamespace>OfdWriter</RootNamespace>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="SkiaSharp" />
-  </ItemGroup>
-  <ItemGroup>
     <ProjectReference Include="..\..\src\NetOfd.Layout\NetOfd.Layout.csproj" />
+    <ProjectReference Include="..\..\src\NetOfd.Converter\NetOfd.Converter.csproj" />
   </ItemGroup>
 </Project>

@@ -9,10 +9,10 @@
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="BouncyCastle.Cryptography" />
-    <PackageReference Include="SkiaSharp" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\NetOfd.Core\NetOfd.Core.csproj" />
+    <ProjectReference Include="..\NetOfd.Converter\NetOfd.Converter.csproj" />
     <ProjectReference Include="..\NetOfd.Layout\NetOfd.Layout.csproj" />
     <ProjectReference Include="..\NetOfd.Reader\NetOfd.Reader.csproj" />
     <ProjectReference Include="..\NetOfd.Font\NetOfd.Font.csproj" />

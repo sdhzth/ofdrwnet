@@ -110,8 +110,8 @@ public sealed class NativePdfExporter : IDisposable
         if (Options.PdfDocumentStructure)
             NativePdfStructureWriter.Write(_doc, _reader, target);
 
-        byte[] pdf = _doc.Save();
-        output.Write(pdf, 0, pdf.Length);
+        // P1-P9：直接流式写出到目标流，避免整文档 MemoryStream + ToArray 的 2× 内存峰值。
+        _doc.SaveTo(output);
     }
 
     public void Dispose()

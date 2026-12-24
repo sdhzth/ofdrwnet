@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using NetOfd.Converter;
+using NetOfd.Core.Rendering;
 using NetOfd.Core.Annotation;
 using NetOfd.Core.Annotation.PageAnnot;
 using NetOfd.Layout.Edit;
@@ -13,7 +14,6 @@ using NetOfd.Sign;
 using NetOfd.Tool;
 using Org.BouncyCastle.Crypto;
 using Xunit;
-using Xunit.Abstractions;
 
 namespace NetOfd.Tests.Perf;
 
@@ -171,7 +171,7 @@ public class PerfSmokeTest
         var opts = new ConverterOptions { PPM = 15, AntiAlias = true };
 
         long makeMs = 0, pngMs = 0, jpgMs = 0;
-        var bitmaps = new List<SkiaSharp.SKBitmap>();
+        var bitmaps = new List<RasterBitmap>();
         for (int i = 0; i < 5; i++)
         {
             var sw = Stopwatch.StartNew();
@@ -182,15 +182,13 @@ public class PerfSmokeTest
 
         foreach (var bmp in bitmaps)
         {
-            using var img = SkiaSharp.SKImage.FromBitmap(bmp);
-
             var sw = Stopwatch.StartNew();
-            using (var data = img.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100)) _ = data.ToArray();
+            _ = ManagedPngEncoder.Encode(bmp);
             sw.Stop();
             pngMs += sw.ElapsedMilliseconds;
 
             sw.Restart();
-            using (var data = img.Encode(SkiaSharp.SKEncodedImageFormat.Jpeg, 90)) _ = data.ToArray();
+            _ = ManagedJpegEncoder.Encode(bmp, 90);
             sw.Stop();
             jpgMs += sw.ElapsedMilliseconds;
 

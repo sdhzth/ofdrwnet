@@ -1,6 +1,7 @@
+using NetOfd.Core.Rendering;
 using NetOfd.Reader;
 using NetOfd.Reader.Model;
-using SkiaSharp;
+using NetOfd.Converter.ManagedSkia;
 
 namespace NetOfd.Converter;
 
@@ -29,6 +30,9 @@ public class OfdPdfMaker : IDisposable
 
     /// <summary>渲染配置（可在调用 <see cref="MakePage"/> 前调整）。</summary>
     public ConverterOptions Options { get; }
+
+    /// <summary>底层读者（供纯托管 PDF 后端复用页码映射；本类仍负责其生命周期）。</summary>
+    public OFDReader Reader => _reader;
 
     /// <summary>从文件路径创建。</summary>
     public OfdPdfMaker(string ofdPath)
@@ -63,33 +67,59 @@ public class OfdPdfMaker : IDisposable
     public (double Width, double Height) GetPageSize(int pageIndex)
         => PageSizeUtil.GetPageSize(_reader, pageIndex);
 
+    /// <summary>组装指定页的后端无关 PDF 页面输入（供 PdfExporter / 自定义后端共用）。</summary>
+    public PdfPageSource BuildPageSource(int pageIndex)
+    {
+        if (pageIndex < 0 || pageIndex >= PageCount)
+            throw new GeneralConvertException($"{pageIndex} 不是有效的页码索引");
+        var page = _reader.GetPage(pageIndex)
+            ?? throw new GeneralConvertException($"第 {pageIndex} 页内容为空");
+        var (wmm, hmm) = GetPageSize(pageIndex);
+        _annots ??= _reader.GetAnnotationEntities();
+        var pageId = _reader.GetPageObjectId(pageIndex + 1)?.Value.ToString();
+        var stamps = StampExtractor.ExtractForPage(_reader, pageId);
+        return new PdfPageSource(page, _reader.GetResourceManager(), wmm, hmm,
+            _annots, null, stamps);
+    }
+
     /// <summary>
     /// 将指定页渲染并追加到 PDF 文档。
     /// </summary>
     /// <param name="doc">PDF 文档（由调用方创建和管理）</param>
     /// <param name="pageIndex">页码（0 起）</param>
     /// <exception cref="GeneralConvertException">页码越界或渲染失败</exception>
-    public void MakePage(SKDocument doc, int pageIndex)
+    public void MakePage(SKDocument doc, int pageIndex) => RenderPage(doc, BuildPageSource(pageIndex));
+
+    /// <summary>基于后端无关页面输入渲染一页（保留 Skia 路径的全部合成规则）。</summary>
+    public void RenderPage(SKDocument doc, PdfPageSource source)
     {
-        if (pageIndex < 0 || pageIndex >= PageCount)
-            throw new GeneralConvertException($"{pageIndex} 不是有效的页码索引");
+        ArgumentNullException.ThrowIfNull(doc);
+        ArgumentNullException.ThrowIfNull(source);
+        if (source.Page is not Core.BasicStructure.PageObj.PageObject page)
+            throw new ArgumentException("PDF 渲染需要 PageObject", nameof(source));
+        if (source.Resources is not ResourceManage resources)
+            throw new ArgumentException("PDF 渲染需要 ResourceManage", nameof(source));
 
-        var page = _reader.GetPage(pageIndex)
-            ?? throw new GeneralConvertException($"第 {pageIndex} 页内容为空");
-
-        var (wmm, hmm) = GetPageSize(pageIndex);
         // PDF 单位为点（1pt = 1/72 inch），1mm = 72/25.4 pt
-        float wpt = (float)(wmm * 72.0 / 25.4);
-        float hpt = (float)(hmm * 72.0 / 25.4);
-
-        // 模板层与签名印章：与 OfdImageMaker.MakePage 保持同一合成规则
-        _annots ??= _reader.GetAnnotationEntities();
-        var pageId = _reader.GetPageObjectId(pageIndex + 1)?.Value.ToString();
-        var stamps = StampExtractor.ExtractForPage(_reader, pageId);
+        float wpt = (float)(source.WidthMm * 72.0 / 25.4);
+        float hpt = (float)(source.HeightMm * 72.0 / 25.4);
+        var annots = source.Annotations as IReadOnlyList<AnnotionEntity>;
+        var stamps = source.Stamps as IReadOnlyList<(Core.BasicType.STBox Boundary, byte[] Picture, string PictureType)>;
+        IReadOnlyList<(Core.BasicStructure.PageObj.Layer.LayerType ZOrder, Core.BasicStructure.PageObj.PageObject Page)> templates =
+            source.Templates is { Count: > 0 }
+                ? source.Templates.Cast<object>().Select(t =>
+                {
+                    if (t is ValueTuple<Core.BasicStructure.PageObj.Layer.LayerType, Core.BasicStructure.PageObj.PageObject> tuple)
+                        return (tuple.Item1, tuple.Item2);
+                    throw new ArgumentException("PDF 模板需要 (ZOrder, PageObject) 元组", nameof(source));
+                }).ToArray()
+                : ResolveTemplates(page);
 
         using var canvas = doc.BeginPage(wpt, hpt);
-        OfdPageRenderer.RenderTo(canvas, page, _reader.GetResourceManager(), Options,
-            _annots, ResolveTemplates(page), stamps, pdfCanvas: true, tplCache: _tplCache);
+        // 兼容层：登记页面输入，Close 时由自研 NativePdfExporter 统一写出。
+        doc.Attach(source);
+        OfdPageRenderer.RenderTo(canvas, page, resources, Options,
+            annots, templates, stamps, pdfCanvas: true, tplCache: _tplCache);
         doc.EndPage();
     }
 
@@ -116,6 +146,20 @@ public class OfdPdfMaker : IDisposable
     /// </summary>
     public void MakeAll(Stream outputStream)
     {
+        // 兼容层 PDF：自研 NativePdfExporter（零 SkiaSharp）。
+        // 逐页缓存的 SKDocument 页输入由桥接器按索引导出，保持 MakePage(SKDocument) 公共 API 不变。
+        var readerRef = _reader;
+        var optionsRef = Options;
+        SKDocumentPdfWriter.Handler = (output, pages) =>
+        {
+            using var exporter = new NativePdfExporter(readerRef);
+            exporter.Options.PPM = optionsRef.PPM;
+            exporter.Options.PdfTextAsPath = optionsRef.PdfTextAsPath;
+            exporter.Options.PdfFlateCompression = optionsRef.PdfFlateCompression;
+            exporter.Options.PdfDocumentStructure = optionsRef.PdfDocumentStructure;
+            var indexes = pages.Select((_, i) => i).ToArray();
+            exporter.Export(output, indexes);
+        };
         using var doc = SKDocument.CreatePdf(outputStream);
         for (int i = 0; i < PageCount; i++)
         {

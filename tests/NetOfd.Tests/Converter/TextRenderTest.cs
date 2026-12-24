@@ -1,3 +1,4 @@
+using NetOfd.Core.Rendering;
 using NetOfd.Converter;
 using NetOfd.Core.BasicStructure.Doc;
 using NetOfd.Core.BasicStructure.PageObj;
@@ -7,7 +8,7 @@ using NetOfd.Core.PageDescription.Font;
 using NetOfd.Core.BasicType;
 using NetOfd.Pkg.Container;
 using NetOfd.Reader;
-using SkiaSharp;
+using NetOfd.Converter.ManagedSkia;
 using System.Xml.Linq;
 using Xunit;
 
@@ -151,7 +152,7 @@ public class TextRenderTest
         var document = new Document();
         var resMgt = new ResourceManage(docDir, document);
 
-        var opts = new ConverterOptions { PPM = 8, Background = SKColors.White };
+        var opts = new ConverterOptions { PPM = 8, Background = new RasterColor(255, 255, 255, 255) };
         using var bmp = OfdPageRenderer.Render(page, resMgt, 120, 30, opts);
         Assert.NotNull(bmp);
         Assert.True(bmp!.Width > 0 && bmp.Height > 0);
@@ -225,7 +226,7 @@ public class TextRenderTest
 
         using var docDir = new DocDir("Doc_0", null);
         var resMgt = new ResourceManage(docDir, new Document());
-        var opts = new ConverterOptions { PPM = 6, Background = SKColors.White };
+        var opts = new ConverterOptions { PPM = 6, Background = new RasterColor(255, 255, 255, 255) };
         using var bmp = OfdPageRenderer.Render(page, resMgt, 120, 120, opts);
         Assert.NotNull(bmp);
 
@@ -253,7 +254,7 @@ public class TextRenderTest
 
         using var docDir = new DocDir("Doc_0", null);
         var resMgt = new ResourceManage(docDir, new Document());
-        var opts = new ConverterOptions { PPM = 6, Background = SKColors.White };
+        var opts = new ConverterOptions { PPM = 6, Background = new RasterColor(255, 255, 255, 255) };
         using var bmp = OfdPageRenderer.Render(page, resMgt, 120, 120, opts);
         Assert.NotNull(bmp);
 
@@ -327,7 +328,7 @@ public class TextRenderTest
 
         using var docDir = new DocDir("Doc_0", null);
         var resMgt = new ResourceManage(docDir, new Document());
-        var opts = new ConverterOptions { PPM = 6, Background = SKColors.White };
+        var opts = new ConverterOptions { PPM = 6, Background = new RasterColor(255, 255, 255, 255) };
         using var bmp = OfdPageRenderer.Render(page, resMgt, 120, 60, opts);
         Assert.NotNull(bmp);
 
@@ -360,7 +361,7 @@ public class TextRenderTest
 
             using var docDir = new DocDir("Doc_0", null);
             var resMgt = new ResourceManage(docDir, new Document());
-            var opts = new ConverterOptions { PPM = 6, Background = SKColors.White };
+            var opts = new ConverterOptions { PPM = 6, Background = new RasterColor(255, 255, 255, 255) };
             using var bmp = OfdPageRenderer.Render(page, resMgt, pageWmm, 60, opts);
             var bbox = NonWhiteBoundingBox(bmp!);
             return bbox.Width / (double)opts.PPM;
@@ -391,7 +392,7 @@ public class TextRenderTest
 
             using var docDir = new DocDir("Doc_0", null);
             var resMgt = new ResourceManage(docDir, new Document());
-            var opts = new ConverterOptions { PPM = 6, Background = SKColors.White };
+            var opts = new ConverterOptions { PPM = 6, Background = new RasterColor(255, 255, 255, 255) };
             using var bmp = OfdPageRenderer.Render(page, resMgt, 60, 200, opts);
             var bbox = NonWhiteBoundingBox(bmp!);
             return bbox.Height / (double)opts.PPM;
@@ -420,7 +421,7 @@ public class TextRenderTest
 
         using var docDir = new DocDir("Doc_0", null);
         var resMgt = new ResourceManage(docDir, new Document());
-        var opts = new ConverterOptions { PPM = 6, Background = SKColors.White };
+        var opts = new ConverterOptions { PPM = 6, Background = new RasterColor(255, 255, 255, 255) };
         using var bmp = OfdPageRenderer.Render(page, resMgt, 120, 120, opts);
         Assert.NotNull(bmp);
 

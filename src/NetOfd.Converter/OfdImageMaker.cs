@@ -1,9 +1,9 @@
 using NetOfd.Core.BasicStructure.Doc;
 using NetOfd.Core.BasicStructure.PageObj;
 using NetOfd.Core.BasicType;
+using NetOfd.Core.Rendering;
 using NetOfd.Reader;
 using NetOfd.Reader.Model;
-using SkiaSharp;
 
 namespace NetOfd.Converter;
 
@@ -88,10 +88,10 @@ public class OfdImageMaker : IDisposable
     }
 
     /// <summary>获取指定页（0-based）的位图；页码越界返回 null。</summary>
-    public SKBitmap? MakePage(int pageIndex, ConverterOptions? opts = null)
+    public RasterBitmap? MakePage(int pageIndex, ConverterOptions? opts = null)
     {
         opts ??= new ConverterOptions();
-        RenderCacheKey key = new(pageIndex, opts.PPM, opts.TextSizeScale, (uint)opts.Background, opts.AntiAlias);
+        RenderCacheKey key = new(pageIndex, opts.PPM, opts.TextSizeScale, opts.Background.ToArgb(), opts.AntiAlias);
         if (Cache is { } cache && cache.TryGet(key) is { } hit)
             return hit;
 
@@ -106,7 +106,8 @@ public class OfdImageMaker : IDisposable
         // 页面内容文件根节点通常不带 ID，须经 GetPageObjectId（1-based）获取。
         var pageId = _reader.GetPageObjectId(pageIndex + 1)?.Value.ToString();
         var stamps = StampExtractor.ExtractForPage(_reader, pageId);
-        var bitmap = OfdPageRenderer.Render(page, _reader.GetResourceManager(), w, h, opts, _annots, ResolveTemplates(page), stamps);
+        using var skBitmap = OfdPageRenderer.Render(page, _reader.GetResourceManager(), w, h, opts, _annots, ResolveTemplates(page), stamps);
+        var bitmap = DefaultPageCompiler.ToRasterBitmap(skBitmap);
         if (Cache is { } outCache && bitmap is not null)
             outCache.Put(key, bitmap);
         return bitmap;

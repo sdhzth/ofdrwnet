@@ -73,6 +73,12 @@ public class TextExporter : IOfdExporter
     /// </summary>
     public bool PageSeparator { get; set; }
 
+    /// <summary>
+    /// 布局判定选项（P1-R2）。非 null 时按几何相邻性还原段落/换行，
+    /// 为 null 时保持旧行为（每个 TextCode 一行）。
+    /// </summary>
+    public TextLayoutOptions? Layout { get; set; }
+
     /// <inheritdoc/>
     public void Export(params int[] indexes)
     {
@@ -86,8 +92,18 @@ public class TextExporter : IOfdExporter
                 first = false;
 
                 var page = _reader.GetPage(index);
-                foreach (string line in ContentExtractor.ExtractPageTextItems(page))
-                    _out.WriteLine(line);
+                if (Layout is not null)
+                {
+                    // P1-R2：按几何还原段落/换行，一次写出整个页面文本
+                    string text = ContentExtractor.ExtractPageLines(page, Layout);
+                    if (text.Length > 0) _out.Write(text);
+                    if (!text.EndsWith('\n')) _out.WriteLine();
+                }
+                else
+                {
+                    foreach (string line in ContentExtractor.ExtractPageTextItems(page))
+                        _out.WriteLine(line);
+                }
             }
             _out.Flush();
         }

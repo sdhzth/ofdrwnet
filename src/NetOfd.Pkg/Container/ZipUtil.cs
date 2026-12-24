@@ -34,12 +34,17 @@ public static class ZipUtil
     /// <param name="descDir">解压目标目录</param>
     /// <exception cref="IOException">压缩包不存在，或条目名非法（路径穿越）</exception>
     public static void UnZipFiles(string zipPath, string descDir)
+        => UnZipFiles(zipPath, descDir, null);
+
+    /// <summary>解压到指定目录（按文件路径，带资源上限）。</summary>
+    public static void UnZipFiles(string zipPath, string descDir, NetOfd.Core.OfdInputOptions? options)
     {
         if (!File.Exists(zipPath))
             throw new IOException("解压文件不存在: " + zipPath);
 
+        (options ?? NetOfd.Core.OfdInputOptions.Default).CheckInputSize(new FileInfo(zipPath).Length);
         using var fs = File.OpenRead(zipPath);
-        UnZipFiles(fs, descDir);
+        UnZipFiles(fs, descDir, options);
     }
 
     /// <summary>解压到指定目录（按流）。</summary>
@@ -47,9 +52,14 @@ public static class ZipUtil
     /// <param name="descDir">解压目标目录</param>
     /// <exception cref="IOException">条目名非法（路径穿越）</exception>
     public static void UnZipFiles(Stream src, string descDir)
+        => UnZipFiles(src, descDir, (NetOfd.Core.OfdInputOptions?)null);
+
+    /// <summary>解压到指定目录（按流，带资源上限）。</summary>
+    public static void UnZipFiles(Stream src, string descDir, NetOfd.Core.OfdInputOptions? options)
     {
         if (src is null) throw new ArgumentNullException(nameof(src));
         if (string.IsNullOrWhiteSpace(descDir)) throw new ArgumentException("解压目标目录不能为空", nameof(descDir));
+        var opt = options ?? NetOfd.Core.OfdInputOptions.Default;
 
         // 规范化解压根目录（去结尾分隔符），用于后续路径穿越判定
         var root = Path.GetFullPath(descDir);
@@ -57,8 +67,21 @@ public static class ZipUtil
 
         using var za = new ZipArchive(src, ZipArchiveMode.Read, leaveOpen: true, entryNameEncoding: DefaultEncoding);
 
+        long total = 0;
+        int count = 0;
         foreach (var entry in za.Entries)
         {
+            if (opt.MaxEntries is int maxEntries && count >= maxEntries)
+                throw new NetOfd.Core.OfdInputLimitException($"ZIP 条目数超过上限 {maxEntries}（MaxEntries）");
+            count++;
+            var size = entry.Length;
+            if (opt.MaxEntryBytes is long maxEntry && size > maxEntry)
+                throw new NetOfd.Core.OfdInputLimitException(
+                    $"ZIP 条目「{entry.FullName}」声明长度 {size} 字节，超过上限 {maxEntry} 字节（MaxEntryBytes）");
+            if (opt.MaxTotalUncompressedBytes is long maxTotal && total + size > maxTotal)
+                throw new NetOfd.Core.OfdInputLimitException(
+                    $"ZIP 解压总量将超过上限 {maxTotal} 字节（MaxTotalUncompressedBytes）");
+            total += size;
             string name = entry.FullName;
             if (string.IsNullOrEmpty(name)) continue;
 
@@ -89,11 +112,30 @@ public static class ZipUtil
 
             try
             {
-                entry.ExtractToFile(dest, overwrite: true);
+                // P1-I：实际解压字节有界化，不再裸用 ExtractToFile（只查声明长度）。
+                // 逐条写入并在读取流上计数字节；超出上限立即抛，避免 zip bomb 打爆磁盘。
+                using var entryStream = entry.Open();
+                using var dst = new FileStream(dest, FileMode.Create, FileAccess.Write, FileShare.None);
+                var buf = new byte[81920];
+                long written = 0;
+                int n;
+                while ((n = entryStream.Read(buf, 0, buf.Length)) > 0)
+                {
+                    written += n;
+                    if (opt.MaxEntryBytes is long maxEntryBytes && written > maxEntryBytes)
+                        throw new NetOfd.Core.OfdInputLimitException(
+                            $"ZIP 条目「{entry.FullName}」实际解压 {written} 字节，超过单条目上限 {maxEntryBytes}（MaxEntryBytes），疑似 zip bomb");
+                    if (opt.MaxTotalUncompressedBytes is long totalLimit && total - size + written > totalLimit)
+                        throw new NetOfd.Core.OfdInputLimitException(
+                            $"ZIP 解压总量将超过上限 {totalLimit} 字节（MaxTotalUncompressedBytes）");
+                    dst.Write(buf, 0, n);
+                }
+                total = total - size + written; // 用实际字节修正总量记账
             }
-            catch (Exception e) when (IsTruncatedTail(e))
+            catch (Exception e) when (e is EndOfStreamException || (e is InvalidDataException && IsTruncatedTailOnly(e)))
             {
-                // 部分 OFD 压缩包结尾不完整：忽略异常结尾，保留已解压内容继续可用。
+                // 仅"压缩包结尾不完整"可容错；CRC 错误等 InvalidDataException 必须冒泡，
+                // 否则损坏/篡改内容会被静默当成正常解压结果。
                 break;
             }
         }
@@ -112,14 +154,24 @@ public static class ZipUtil
     }
 
     /// <summary>
-    /// 是否为"压缩包结尾不完整"类异常。
-    /// <para>对应 Java 版捕获 <c>EOFException</c> 的处理：忽略异常结尾以期继续处理该 OFD 文件。</para>
+    /// P1-I：仅当异常链中明确是"结尾不完整"时才容错。
+    /// <para>CRC 校验失败（"CRC"/"checksum"）代表数据损坏或篡改，必须冒泡，不能当结尾忽略。</para>
     /// </summary>
-    private static bool IsTruncatedTail(Exception e)
+    private static bool IsTruncatedTailOnly(Exception e)
     {
         for (Exception? cur = e; cur is not null; cur = cur.InnerException)
         {
-            if (cur is EndOfStreamException or InvalidDataException) return true;
+            var msg = cur.Message;
+            if (msg.Contains("CRC", StringComparison.OrdinalIgnoreCase) ||
+                msg.Contains("checksum", StringComparison.OrdinalIgnoreCase))
+                return false;
+            if (cur is EndOfStreamException) return true;
+            if (cur is InvalidDataException &&
+                (msg.Contains("end of", StringComparison.OrdinalIgnoreCase) ||
+                 msg.Contains("truncat", StringComparison.OrdinalIgnoreCase) ||
+                 msg.Contains("central directory", StringComparison.OrdinalIgnoreCase) ||
+                 msg.Contains("catalog", StringComparison.OrdinalIgnoreCase)))
+                return true;
         }
         return false;
     }

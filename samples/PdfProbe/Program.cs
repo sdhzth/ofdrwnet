@@ -1,5 +1,5 @@
 using NetOfd.Converter;
-using SkiaSharp;
+using NetOfd.Converter.ManagedSkia;
 using System.Xml.Linq;
 using System.IO.Compression;
 string pdf = @"E:/电子病历/ofdrw-master/ofdrw-converter/src/test/resources/pdf-match/1.pdf";

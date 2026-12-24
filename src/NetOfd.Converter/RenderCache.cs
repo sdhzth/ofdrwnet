@@ -1,4 +1,4 @@
-using SkiaSharp;
+using NetOfd.Core.Rendering;
 
 namespace NetOfd.Converter;
 
@@ -6,7 +6,7 @@ namespace NetOfd.Converter;
 /// 渲染页级位图缓存（对齐 ofdgo <c>render_cache.go</c> 的分片 LRU + 内存预算）。
 /// <para>
 /// 同一页 + 同一组渲染参数重复渲染时直接复用已绘制的位图，省去整页图元解析与 Skia 绘制。
-/// 缓存项以<b>像素副本</b>保存（<see cref="SKBitmap.Copy()"/>）：调用方对 MakePage 返回的位图
+/// 缓存项以<b>像素副本</b>保存（<c>(byte[])Pixels.Clone()</c>）：调用方对 MakePage 返回的位图
 /// 拥有所有权并会 Dispose，因此命中时必须返回拷贝，避免共享可变位图导致释放后悬空。
 /// </para>
 /// <para>线程安全：分片独立锁（默认 16 片），读写只锁命中片；预算逐片按比例分配，超限按 LRU 淘汰。</para>
@@ -58,7 +58,7 @@ public sealed class RenderCache : IDisposable
     public int Count { get { int n = 0; foreach (var s in _shards) n += s.Count; return n; } }
 
     /// <summary>尝试取缓存位图的副本；未命中返回 null。</summary>
-    public SKBitmap? TryGet(RenderCacheKey key)
+    public RasterBitmap? TryGet(RenderCacheKey key)
     {
         if (_disposed) return null;
         var shard = _shards[ShardIndex(key)];
@@ -71,18 +71,18 @@ public sealed class RenderCache : IDisposable
             }
             shard.Touch(node);
             Interlocked.Increment(ref _hits);
-            return node.Value.Bitmap.Copy();
+            var src = node.Value.Bitmap;
+            return new RasterBitmap(src.Width, src.Height, (byte[])src.Pixels.Clone());
         }
     }
 
     /// <summary>放入一份位图副本；调用方可随后释放传入位图。</summary>
-    public void Put(RenderCacheKey key, SKBitmap bitmap)
+    public void Put(RenderCacheKey key, RasterBitmap bitmap)
     {
         if (_disposed || bitmap is null) return;
         var shard = _shards[ShardIndex(key)];
-        var copy = bitmap.Copy();
-        if (copy is null) return;
-        long bytes = (long)copy.RowBytes * copy.Height;
+        var copy = new RasterBitmap(bitmap.Width, bitmap.Height, (byte[])bitmap.Pixels.Clone());
+        long bytes = copy.Pixels.LongLength;
         if (bytes > shard.MaxBytes) { copy.Dispose(); return; } // 单片超预算：不缓存
         lock (shard.Sync)
         {
@@ -129,10 +129,10 @@ public sealed class RenderCache : IDisposable
         GC.SuppressFinalize(this);
     }
 
-    private sealed class Entry(RenderCacheKey key, SKBitmap bitmap, long bytes)
+    private sealed class Entry(RenderCacheKey key, RasterBitmap bitmap, long bytes)
     {
         public readonly RenderCacheKey Key = key;
-        public readonly SKBitmap Bitmap = bitmap;
+        public readonly RasterBitmap Bitmap = bitmap;
         public readonly long Bytes = bytes;
     }
 
@@ -151,7 +151,7 @@ public sealed class RenderCache : IDisposable
             List.Remove(node);
             List.AddFirst(node);
         }
-        public void AddFirst(RenderCacheKey key, SKBitmap bitmap, long bytes)
+        public void AddFirst(RenderCacheKey key, RasterBitmap bitmap, long bytes)
         {
             var node = List.AddFirst(new Entry(key, bitmap, bytes));
             Map[key] = node;

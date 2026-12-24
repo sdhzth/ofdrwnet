@@ -33,6 +33,23 @@ internal static class OfdZip
         return map;
     }
 
+    /// <summary>从 OFD 字节流读取包内所有条目为 路径→字节 字典。</summary>
+    public static Dictionary<string, byte[]> ReadZip(byte[] ofdBytes)
+    {
+        var map = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+        using var ms = new MemoryStream(ofdBytes);
+        using var za = new ZipArchive(ms, ZipArchiveMode.Read);
+        foreach (var e in za.Entries)
+        {
+            if (e.FullName.EndsWith("/")) continue;
+            using var s = e.Open();
+            using var buf = new MemoryStream();
+            s.CopyTo(buf);
+            map[NormalizeKey(e.FullName)] = buf.ToArray();
+        }
+        return map;
+    }
+
     /// <summary>将 路径→字节 字典写入 OFD 包字节流（mimetype 不压缩且置于首位以兼容规范）。</summary>
     public static byte[] WriteZip(Dictionary<string, byte[]> entries)
     {

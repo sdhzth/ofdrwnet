@@ -1,6 +1,6 @@
 using NetOfd.Converter;
 using NetOfd.Reader;
-using SkiaSharp;
+using NetOfd.Converter.ManagedSkia;
 using System.Diagnostics;
 
 var ticket = @"D:/ofd-fixtures-main/testdata/ofdrw/999_test.ofd";

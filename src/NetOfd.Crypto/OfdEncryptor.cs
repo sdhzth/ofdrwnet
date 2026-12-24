@@ -42,6 +42,33 @@ public class OfdEncryptor : IDisposable
         return this;
     }
 
+    /// <summary>
+    /// 设置加密操作的附加描述集合（写入 Encryptions/EncryptInfo/Parameters，
+    /// 对齐 Java OFDEncryptor.setParameters）；null 表示不写入。
+    /// </summary>
+    public OfdEncryptor SetParameters(NetOfd.Core.Signatures.Parameters? parameters)
+    {
+        _parameters = parameters;
+        return this;
+    }
+    private NetOfd.Core.Signatures.Parameters? _parameters;
+
+    /// <summary>
+    /// 容器文件过滤器：决定哪些包内文件参与加密（对齐 Java OFDEncryptor.setContainerFileFilter）。
+    /// <paramref name="containerPath"/> 为包内路径（如 "/Doc_0/Pages/Page_0/Content.xml"），
+    /// <paramref name="absPath"/> 为解压工作区绝对路径（本端口直接处理内存映射，传容器路径去掉前导 '/' 的形式）；
+    /// 返回 true 保留加密，false 跳过.
+    /// </summary>
+    public delegate bool ContainerFileFilter(string containerPath, string absPath);
+
+    /// <summary>设置容器文件过滤器（null 表示全部加密）。</summary>
+    public OfdEncryptor SetContainerFileFilter(ContainerFileFilter? filter)
+    {
+        _fileFilter = filter;
+        return this;
+    }
+    private ContainerFileFilter? _fileFilter;
+
     public OfdEncryptor Encrypt()
     {
         if (_users.Count == 0)
@@ -64,6 +91,9 @@ public class OfdEncryptor : IDisposable
         foreach (var kv in map.ToList())
         {
             if (IsMetadata(kv.Key)) continue;
+            if (_fileFilter is not null &&
+                !_fileFilter(kv.Key, kv.Key.TrimStart('/').Replace('\\', '/')))
+                continue; // 过滤器返回 false：该文件不加密
             var encPath = EncPathFor(kv.Key);
             map[encPath] = Sm4Cbc.Encrypt(kv.Value, fek, iv);
             map.Remove(kv.Key);
@@ -100,6 +130,7 @@ public class OfdEncryptor : IDisposable
         info.SetEncryptDate(DateTime.Now);
         info.SetDecryptSeedLoc(decryptSeedLoc);
         info.SetEntriesMapLoc(entriesMapLoc);
+        if (_parameters is not null) info.SetParameters(_parameters);
         encryptions.AddEncryptInfo(info);
         map["/Encryptions.xml"] = ZipIO.ToBytes(encryptions.Element);
 

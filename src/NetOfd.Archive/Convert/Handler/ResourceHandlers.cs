@@ -3,7 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Xml.Linq;
-using SkiaSharp;
+using NetOfd.Converter;
 
 namespace NetOfd.Archive.Convert.Handler;
 
@@ -166,7 +166,7 @@ public sealed class ImageResourceRegHandler : ArchiveHandler
 
 /// <summary>
 /// 处理器 13：非许可图像格式转码为 PNG（GB/T 42133-2022 6.2.6e）。
-/// <para>按魔数判定格式；不在 BMP/JPEG/PNG/JBIG2/JPEG2000/TIFF 之列时用 SkiaSharp 解码后重编码为 PNG，
+/// <para>按魔数判定格式；不在 BMP/JPEG/PNG/JBIG2/JPEG2000/TIFF 之列时用纯托管解码器解码后重编码为 PNG，
 /// 并同步更新 MediaFile 与 Format。无法解码时保持原样，交由检查器报告。</para>
 /// 对应 Java: ImageConvertHandler
 /// </summary>
@@ -233,17 +233,17 @@ public sealed class ImageConvertHandler : ArchiveHandler
 
     private static byte[]? TryEncodePng(byte[] src)
     {
+        // 纯托管：ManagedImageUtil 按魔数解码 PNG/JPEG/BMP/GIF，
+        // ManagedPngEncoder 输出无损 PNG（零 SkiaSharp）。
         try
         {
-            using var bmp = SKBitmap.Decode(src);
+            var bmp = ManagedImageUtil.Decode(src);
             if (bmp == null) return null;
-            using var img = SKImage.FromBitmap(bmp);
-            using var enc = img.Encode(SKEncodedImageFormat.Png, 100);
-            return enc?.ToArray();
+            return ManagedPngEncoder.Encode(bmp);
         }
         catch (Exception)
         {
-            // 解码器缺失或图像损坏：不中断管道
+            // 图像损坏：不中断管道
             return null;
         }
     }

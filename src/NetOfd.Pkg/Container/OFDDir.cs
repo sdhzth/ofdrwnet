@@ -51,6 +51,18 @@ public class OFDDir : VirtualContainer, IDisposable
         return new OFDDir(tempDir);
     }
 
+    /// <summary>
+    /// P1-J：直接以已解压的 OFD 目录构造根容器（对应 Java OFDReader(File dir)）。
+    /// 不复制文件、不建临时目录；目录内容须为 OFD ZIP 解压后的原始结构（含 OFD.xml）。
+    /// </summary>
+    public static OFDDir FromDirectory(string directory)
+    {
+        if (string.IsNullOrWhiteSpace(directory)) throw new ArgumentException("目录不能为空", nameof(directory));
+        var full = Path.GetFullPath(directory);
+        if (!Directory.Exists(full)) throw new DirectoryNotFoundException($"OFD 解压目录不存在：{full}");
+        return new OFDDir(full);
+    }
+
     /// <summary>从 Stream 解包 OFD（流式读取）</summary>
     public static OFDDir FromStream(Stream stream)
     {

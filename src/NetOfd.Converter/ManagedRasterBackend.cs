@@ -1,0 +1,538 @@
+using System;
+using System.Collections.Generic;
+using NetOfd.Core.Rendering;
+
+namespace NetOfd.Converter;
+
+/// <summary>
+/// 纯托管光栅后端（P0：去 SkiaSharp 第一步）。消费后端无关的 <see cref="RasterPage"/>，
+/// 以 4× 超采样扫描输出 <see cref="RasterBitmap"/>（RGBA8888）。
+/// <para>不调用任何平台图形 API、不依赖 SkiaSharp 任何类型，Windows/Linux/macOS 结果一致。</para>
+/// </summary>
+public sealed class ManagedRasterBackend : IRasterBackend, IRasterSceneBackend
+{
+    public string Name => RenderBackendNames.ManagedRaster;
+
+    private readonly RasterColorSpace _colorSpace;
+    public ManagedRasterBackend(RasterColorSpace? colorSpace = null)
+        => _colorSpace = colorSpace ?? RasterColorSpace.Default;
+
+    public RasterBitmap? Render(RasterPage page)
+    {
+        ArgumentNullException.ThrowIfNull(page);
+        int w = page.PixelWidth, h = page.PixelHeight;
+        if (w <= 0 || h <= 0) return null;
+        var result = new RasterBitmap(w, h);
+        RenderCore(page, result.Pixels, w, h);
+        return result;
+    }
+
+    public bool RenderInto(RasterPage page, RasterBitmap target)
+    {
+        if (page is null || target is null) return false;
+        int w = page.PixelWidth, h = page.PixelHeight;
+        if (target.Width != w || target.Height != h) return false;
+        Array.Clear(target.Pixels);
+        RenderCore(page, target.Pixels, w, h);
+        return true;
+    }
+
+    public IRasterScene Prepare(RasterPage page, RasterColorSpace colorSpace)
+        => new ManagedRasterScene(page.Clone(), colorSpace);
+
+    private const int Sub = 4;
+    private const double FlatStep = 0.5;
+
+    private readonly record struct Pt(double X, double Y);
+
+    private static void RenderCore(RasterPage page, byte[] dst, int w, int h)
+    {
+        // 编译器（GraphicLevelCompiler / DefaultPageCompiler）已在命令 Transform 中完成 mm→px 缩放，
+        // 此处不得重复乘 page.Dpi/25.4（否则图元飞出画布，整页全黑）。
+        foreach (var cmd in page.Commands)
+        {
+            // 整页背景：对应 Skia canvas.Clear，直接清屏为纯色，
+            // 不走多边形超采样（否则边界像素会变成半透明，与 Skia 不一致）。
+            if (cmd.IsBackground)
+            {
+                var bc = cmd.Paint.Color;
+                for (int i = 0; i + 3 < dst.Length; i += 4)
+                { dst[i] = bc.R; dst[i + 1] = bc.G; dst[i + 2] = bc.B; dst[i + 3] = bc.A; }
+                continue;
+            }
+            if (cmd.Group != RasterGroupKind.None) continue;
+            var m = cmd.Transform;
+            // ClipIsPixel：SKCanvas.ClipPath 已把段变换到像素坐标，后端不得再乘命令矩阵。
+            List<List<Pt>>? clip = cmd.Clip is { Count: > 0 }
+                ? Flatten(cmd.Clip, cmd.ClipIsPixel ? RasterMatrix.Identity : m)
+                : null;
+            if (cmd.Clip is not null && cmd.Clip.Count == 0) continue;
+
+            if (cmd.Image is { Width: > 0, Height: > 0 } img)
+                DrawImage(dst, img, m, clip, cmd.Interpolate != false, w, h);
+            // 高洛德网格命令只有 Gradient.Mesh、没有 Path（DrawVertices 直接发指令），
+            // 必须在路径分支之前独立处理，否则整块网格被跳过（输出全白）。
+            else if (cmd.Paint.Gradient?.Mesh is { } standaloneMesh && cmd.Stroke is null)
+                DrawMesh(dst, standaloneMesh, RasterMatrix.Scale(page.Dpi / 25.4, page.Dpi / 25.4), w, h);
+            else if (cmd.Path is { Count: > 0 } path)
+            {
+            var contours = Flatten(path, m);
+            // 描边只需两点（开放直线），不可套用填充路径的 ≥3 点门槛。
+            if (cmd.Stroke is null && CountPoints(contours) < 3) continue;
+            if (cmd.Paint.Gradient?.Mesh is { } mesh && cmd.Stroke is null)
+                DrawMesh(dst, mesh, RasterMatrix.Scale(page.Dpi / 25.4, page.Dpi / 25.4), w, h);
+            else if (cmd.Stroke is null)
+                FillPolygon(dst, contours, cmd.Paint, cmd.EvenOdd, clip, w, h);
+            else
+                DrawStroke(dst, contours, cmd, m, clip, w, h);
+            }
+        }
+    }
+
+    private static List<List<Pt>> Flatten(IReadOnlyList<RasterSegment> segs, RasterMatrix m)
+    {
+        // 一条路径可含多个子轮廓（Move 开始新轮廓；字形的外框与内孔各是一个轮廓）。
+        // 必须分别闭合，再统一按 winding/even-odd 判定，否则孔会被连边错误填充。
+        var contours = new List<List<Pt>>();
+        var result = new List<Pt>();
+        Pt cur = default;
+        bool hasCur = false;
+        void NewContour(Pt p)
+        {
+            if (result.Count > 0) contours.Add(result);
+            result = new List<Pt> { p };
+            cur = p; hasCur = true;
+        }
+        foreach (var s in segs)
+        {
+            var rp = m.Transform(s.End);
+            var p = new Pt(rp.X, rp.Y);
+            switch (s.Verb)
+            {
+                case RasterVerb.Move:
+                    NewContour(p); break;
+                case RasterVerb.Line:
+                    if (!hasCur) NewContour(p); else { result.Add(p); cur = p; }
+                    break;
+                case RasterVerb.Quad:
+                {
+                    if (!hasCur) break;
+                    var cp = m.Transform(s.Control1); var c = new Pt(cp.X, cp.Y);
+                    int n = Math.Max(1, (int)Math.Ceiling((Dist(cur, c) + Dist(c, new Pt(p.X, p.Y))) / FlatStep));
+                    for (int i = 1; i <= n; i++)
+                    {
+                        double t = i / (double)n, u = 1 - t;
+                        result.Add(new Pt(u * u * cur.X + 2 * u * t * c.X + t * t * p.X,
+                                          u * u * cur.Y + 2 * u * t * c.Y + t * t * p.Y));
+                    }
+                    cur = new Pt(p.X, p.Y); break;
+                }
+                case RasterVerb.Cubic:
+                {
+                    if (!hasCur) break;
+                    var t1 = m.Transform(s.Control1); var t2 = m.Transform(s.Control2);
+                    var c1 = new Pt(t1.X, t1.Y); var c2 = new Pt(t2.X, t2.Y);
+                    int n = Math.Max(1, (int)Math.Ceiling((Dist(cur, c1) + Dist(c1, c2) + Dist(c2, new Pt(p.X, p.Y))) / FlatStep));
+                    for (int i = 1; i <= n; i++)
+                    {
+                        double t = i / (double)n, u = 1 - t;
+                        result.Add(new Pt(u * u * u * cur.X + 3 * u * u * t * c1.X + 3 * u * t * t * c2.X + t * t * t * p.X,
+                                          u * u * u * cur.Y + 3 * u * u * t * c1.Y + 3 * u * t * t * c2.Y + t * t * t * p.Y));
+                    }
+                    cur = new Pt(p.X, p.Y); break;
+                }
+                case RasterVerb.Close:
+                    // 闭合段必须显式补回本轮廓起点（DrawStroke 逐边描边需要最后一条边）。
+                    if (hasCur && result.Count > 1 && Dist(cur, result[0]) > 1e-9)
+                        result.Add(result[0]);
+                    break;
+            }
+        }
+        if (result.Count > 0) contours.Add(result);
+        return contours;
+    }
+
+    private static int CountPoints(IReadOnlyList<IReadOnlyList<Pt>> contours)
+    {
+        int n = 0; foreach (var c in contours) n += c.Count; return n;
+    }
+
+    private static double Dist(Pt a, Pt b) => Math.Abs(a.X - b.X) + Math.Abs(a.Y - b.Y);
+
+    private static (int X0, int Y0, int X1, int Y1) Bounds(IReadOnlyList<IReadOnlyList<Pt>> contours)
+    {
+        double x0 = double.MaxValue, y0 = double.MaxValue, x1 = double.MinValue, y1 = double.MinValue;
+        foreach (var poly in contours)
+        foreach (var p in poly)
+        {
+            if (p.X < x0) x0 = p.X; if (p.X > x1) x1 = p.X;
+            if (p.Y < y0) y0 = p.Y; if (p.Y > y1) y1 = p.Y;
+        }
+        return (X0: (int)Math.Floor(x0), Y0: (int)Math.Floor(y0), X1: (int)Math.Ceiling(x1), Y1: (int)Math.Ceiling(y1));
+    }
+
+    private static bool InPolygon(IReadOnlyList<IReadOnlyList<Pt>> contours, double x, double y, bool evenOdd)
+    {
+        bool inside = false; int winding = 0;
+        foreach (var poly in contours)
+            for (int i = 0, j = poly.Count - 1; i < poly.Count; j = i++)
+            {
+                var a = poly[j]; var b = poly[i];
+                if ((b.Y > y) != (a.Y > y))
+                {
+                    double xc = a.X + (y - a.Y) * (b.X - a.X) / (b.Y - a.Y);
+                    if (x < xc) { inside = !inside; winding += b.Y > a.Y ? 1 : -1; }
+                }
+            }
+        return evenOdd ? inside : winding != 0;
+    }
+
+    /// <summary>
+    /// 扫描线边：规范化为 y 递增（a.Y &lt;= b.Y），记录 y 区间与 x 斜率。
+    /// </summary>
+    private readonly struct ScanEdge
+    {
+        public readonly double YMin, YMax, XAtMin, InvSlope;
+        public readonly int Dir; // +1 上行，-1 下行；与 InPolygon 的 winding 符号一致
+
+        public ScanEdge(Pt a, Pt b)
+        {
+            if (a.Y <= b.Y)
+            {
+                YMin = a.Y; YMax = b.Y; XAtMin = a.X;
+                InvSlope = (b.X - a.X) / (b.Y - a.Y);
+                Dir = 1;
+            }
+            else
+            {
+                YMin = b.Y; YMax = a.Y; XAtMin = b.X;
+                InvSlope = (a.X - b.X) / (a.Y - b.Y);
+                Dir = -1;
+            }
+        }
+
+        public double XAt(double y) => XAtMin + (y - YMin) * InvSlope;
+    }
+
+    /// <summary>
+    /// 预构建扫描线边表：按 y 区间分桶，避免每行重复遍历全部边。
+    /// 数学上与原 RowEdges + InPolygonEdges 等价（半开区间 [YMin, YMax) 与 (b.Y &gt; y) != (a.Y &gt; y) 一致）。
+    /// </summary>
+    private sealed class EdgeTable
+    {
+        private readonly List<ScanEdge>[] _buckets;
+        private readonly int _yBase;
+        private readonly int _rows;
+
+        public EdgeTable(IReadOnlyList<IReadOnlyList<Pt>> contours, int yBase, int rows)
+        {
+            _yBase = yBase;
+            _rows = Math.Max(1, rows);
+            _buckets = new List<ScanEdge>[_rows];
+            foreach (var poly in contours)
+                for (int i = 0, j = poly.Count - 1; i < poly.Count; j = i++)
+                {
+                    var a = poly[j]; var b = poly[i];
+                    if (a.Y == b.Y) continue; // 水平边永不满足 (b.Y > y) != (a.Y > y)
+                    var e = new ScanEdge(a, b);
+                    int yStart = (int)Math.Floor(e.YMin) - yBase;
+                    int yEnd = (int)Math.Ceiling(e.YMax) - yBase;
+                    if (yStart < 0) yStart = 0;
+                    if (yEnd >= _rows) yEnd = _rows - 1;
+                    if (yStart > yEnd) continue;
+                    for (int r = yStart; r <= yEnd; r++)
+                        (_buckets[r] ??= new List<ScanEdge>()).Add(e);
+                }
+        }
+
+        public List<ScanEdge>? ForRow(int py)
+        {
+            int r = py - _yBase;
+            return r >= 0 && r < _rows ? _buckets[r] : null;
+        }
+    }
+
+    /// <summary>
+    /// 某子采样行按 X 排序的交点表 + 前缀统计，O(log K) 判定 Inside。
+    /// </summary>
+    private readonly struct CrossingRow
+    {
+        public readonly double[] X;
+        public readonly bool[] SuffixOdd;
+        public readonly int[] SuffixWinding;
+        public int Count => X.Length;
+
+        public CrossingRow(List<ScanEdge>? edges, double y)
+        {
+            var list = new List<(double X, int Dir)>();
+            if (edges is not null)
+                foreach (var e in edges)
+                    if (y >= e.YMin && y < e.YMax)
+                        list.Add((e.XAt(y), e.Dir));
+            list.Sort(static (a, b) => a.X.CompareTo(b.X));
+            int n = list.Count;
+            X = new double[n];
+            SuffixOdd = new bool[n];
+            SuffixWinding = new int[n];
+            bool odd = false; int wind = 0;
+            for (int i = n - 1; i >= 0; i--)
+            {
+                X[i] = list[i].X;
+                odd = !odd;
+                wind += list[i].Dir;
+                SuffixOdd[i] = odd;
+                SuffixWinding[i] = wind;
+            }
+        }
+
+        /// <summary>等价于原 InPolygonEdges：累加所有 xc &gt; x 的交点。</summary>
+        public bool Contains(double x, bool evenOdd)
+        {
+            int lo = 0, hi = X.Length;
+            while (lo < hi)
+            {
+                int mid = (lo + hi) >> 1;
+                if (X[mid] > x) hi = mid; else lo = mid + 1;
+            }
+            return lo < X.Length && (evenOdd ? SuffixOdd[lo] : SuffixWinding[lo] != 0);
+        }
+
+        /// <summary>用已求出的交点下标直接判定（配合单调游标避免重复二分）。</summary>
+        public bool ContainsAt(int idx, bool evenOdd) =>
+            idx < X.Length && (evenOdd ? SuffixOdd[idx] : SuffixWinding[idx] != 0);
+    }
+
+    private static RasterColor GradientColor(RasterGradient g, double x, double y)
+    {
+        if (g.Stops.Count == 0) return default;
+        double t;
+        if (g.Kind == RasterGradientKind.Radial)
+        {
+            double dx = x - g.Start.X, dy = y - g.Start.Y;
+            double r0 = Math.Max(0, g.R0), r1 = Math.Max(1, g.R1);
+            t = (Math.Sqrt(dx * dx + dy * dy) - r0) / (r1 - r0);
+        }
+        else
+        {
+            double dx = g.End.X - g.Start.X, dy = g.End.Y - g.Start.Y;
+            double len2 = dx * dx + dy * dy;
+            t = len2 <= 1e-12 ? 0 : ((x - g.Start.X) * dx + (y - g.Start.Y) * dy) / len2;
+        }
+        int ext = g.Spread?.Extend ?? 0;
+        if (ext == 1 || ext == 2)
+        {
+            double f = Math.Floor(t); t -= f;
+            if (ext == 2 && ((int)f & 1) != 0) t = 1 - t;
+            if (t < 0) t += 1;
+        }
+        else t = Math.Clamp(t, 0, 1);
+        var stops = g.Stops;
+        if (t <= stops[0].Position) return stops[0].Color;
+        for (int i = 1; i < stops.Count; i++)
+        {
+            if (t > stops[i].Position) continue;
+            var a = stops[i - 1]; var b = stops[i];
+            double u = b.Position <= a.Position ? 0 : (t - a.Position) / (b.Position - a.Position);
+            return new RasterColor(
+                (byte)Math.Round(a.Color.R + (b.Color.R - a.Color.R) * u),
+                (byte)Math.Round(a.Color.G + (b.Color.G - a.Color.G) * u),
+                (byte)Math.Round(a.Color.B + (b.Color.B - a.Color.B) * u),
+                (byte)Math.Round(a.Color.A + (b.Color.A - a.Color.A) * u));
+        }
+        return stops[^1].Color;
+    }
+
+    private static void Blend(byte[] px, int x, int y, int w, RasterColor c, double alpha)
+    {
+        if (alpha <= 0 || c.A == 0) return;
+        int k = (y * w + x) * 4;
+        if (k < 0 || k + 3 >= px.Length) return;
+        // Porter-Duff source-over，非预乘 RGBA8888。
+        // 背景 alpha=0 时结果 alpha 必须等于源 alpha（半透明图元画在透明背景上），
+        // 而不是旧实现那样强行把 dst alpha 推向 255。
+        double sa = c.A / 255.0 * alpha;
+        if (sa <= 0) return;
+        double da = px[k + 3] / 255.0;
+        if (da <= 0)
+        {
+            px[k] = c.R; px[k + 1] = c.G; px[k + 2] = c.B;
+            px[k + 3] = (byte)Math.Clamp(Math.Round(sa * 255), 0, 255);
+            return;
+        }
+        double combined = sa + da * (1 - sa);
+        if (combined <= 0) return;
+        double ws = sa / combined, wb = da * (1 - sa) / combined;
+        px[k]     = (byte)Math.Clamp(Math.Round(px[k] * wb + c.R * ws), 0, 255);
+        px[k + 1] = (byte)Math.Clamp(Math.Round(px[k + 1] * wb + c.G * ws), 0, 255);
+        px[k + 2] = (byte)Math.Clamp(Math.Round(px[k + 2] * wb + c.B * ws), 0, 255);
+        px[k + 3] = (byte)Math.Clamp(Math.Round(combined * 255), 0, 255);
+    }
+
+    private static void FillPolygon(byte[] dst, IReadOnlyList<IReadOnlyList<Pt>> contours,
+        RasterPaint paint, bool evenOdd, IReadOnlyList<IReadOnlyList<Pt>>? clip, int w, int h)
+    {
+        var (x0, y0, x1, y1) = Bounds(contours);
+        x0 = Math.Max(0, x0 - 1); y0 = Math.Max(0, y0 - 1);
+        x1 = Math.Min(w - 1, x1 + 1); y1 = Math.Min(h - 1, y1 + 1);
+        if (y0 > y1 || x0 > x1) return;
+
+        var edgeTable = new EdgeTable(contours, y0, y1 - y0 + 1);
+        var clipTable = clip is null ? null : new EdgeTable(clip, y0, y1 - y0 + 1);
+        var grad = paint.Gradient;
+        var contourRows = new CrossingRow[Sub];
+        var clipRows = clip is null ? null : new CrossingRow[Sub];
+        var lo = new int[Sub];
+        var clo = new int[Sub];
+        for (int py = y0; py <= y1; py++)
+        {
+            var rowEdges = edgeTable.ForRow(py);
+            var clipEdges = clipTable?.ForRow(py);
+            // 4 个子采样行的有序交点表：每行 O(E_row log E_row)，像素内用单调游标 O(1) 判定。
+            bool anyEdge = false;
+            for (int sy = 0; sy < Sub; sy++)
+            {
+                double y = py + (sy + 0.5) / Sub;
+                contourRows[sy] = new CrossingRow(rowEdges, y);
+                if (clipRows is not null)
+                    clipRows[sy] = new CrossingRow(clipEdges, y);
+                lo[sy] = 0; clo[sy] = 0;
+                anyEdge |= contourRows[sy].Count > 0;
+            }
+            if (!anyEdge) continue;
+
+            // 子采样点 x = px + (sx+0.5)/Sub 随 (px, sx) 严格递增，
+            // 因此各行交点下标 lo[sy] / clo[sy] 单调右移，摊还 O(1)/采样点。
+            for (int px = x0; px <= x1; px++)
+            {
+                int hits = 0; double r = 0, g = 0, b = 0, a = 0;
+                for (int sx = 0; sx < Sub; sx++)
+                {
+                    double x = px + (sx + 0.5) / Sub;
+                    for (int sy = 0; sy < Sub; sy++)
+                    {
+                        var cr = contourRows[sy];
+                        int n = cr.X.Length;
+                        int li = lo[sy];
+                        while (li < n && cr.X[li] <= x) li++;
+                        lo[sy] = li;
+                        if (!cr.ContainsAt(li, evenOdd)) continue;
+                        if (clipRows is not null)
+                        {
+                            var cl = clipRows[sy];
+                            int m = cl.X.Length;
+                            int ci = clo[sy];
+                            while (ci < m && cl.X[ci] <= x) ci++;
+                            clo[sy] = ci;
+                            if (!cl.ContainsAt(ci, false)) continue;
+                        }
+                        double y = py + (sy + 0.5) / Sub;
+                        var c = grad is null ? paint.Color : GradientColor(grad, x, y);
+                        hits++; r += c.R; g += c.G; b += c.B; a += c.A;
+                    }
+                }
+                if (hits > 0)
+                {
+                    byte cr = (byte)Math.Round(r / hits);
+                    byte cg = (byte)Math.Round(g / hits);
+                    byte cb = (byte)Math.Round(b / hits);
+                    byte ca = (byte)Math.Round(a / hits);
+                    Blend(dst, px, py, w, new RasterColor(cr, cg, cb, ca), hits / (double)(Sub * Sub));
+                }
+            }
+        }
+    }
+    private static void DrawStroke(byte[] dst, IReadOnlyList<IReadOnlyList<Pt>> contours,
+        RasterCommand cmd, RasterMatrix m, IReadOnlyList<IReadOnlyList<Pt>>? clip, int w, int h)
+    {
+        double half = Math.Max(0.5, cmd.Stroke!.Width * Math.Max(m.A, m.D) / 2.0);
+        foreach (var poly in contours)
+        for (int i = 1; i < poly.Count; i++)
+        {
+            var a = poly[i - 1]; var b = poly[i];
+            double dx = b.X - a.X, dy = b.Y - a.Y, len = Math.Sqrt(dx * dx + dy * dy);
+            if (len < 1e-9) continue;
+            double nx = -dy / len * half, ny = dx / len * half;
+            var quad = new[] { new[] { new Pt(a.X + nx, a.Y + ny), new Pt(b.X + nx, b.Y + ny),
+                               new Pt(b.X - nx, b.Y - ny), new Pt(a.X - nx, a.Y - ny) } };
+            FillPolygon(dst, quad, cmd.Stroke.Paint ?? cmd.Paint, cmd.EvenOdd, clip, w, h);
+        }
+    }
+
+    private static void DrawImage(byte[] dst, RasterBitmap img, RasterMatrix m,
+        IReadOnlyList<IReadOnlyList<Pt>>? clip, bool interpolate, int w, int h)
+    {
+        var o = m.Transform(new RasterPoint(0, 0));
+        var ux = m.Transform(new RasterPoint(1, 0));
+        var uy = m.Transform(new RasterPoint(0, 1));
+        double ax = ux.X - o.X, ay = ux.Y - o.Y, bx = uy.X - o.X, by = uy.Y - o.Y;
+        double det = ax * by - ay * bx;
+        if (Math.Abs(det) < 1e-12) return;
+        var corners = new[] { o, m.Transform(new RasterPoint(img.Width, 0)),
+            m.Transform(new RasterPoint(img.Width, img.Height)), m.Transform(new RasterPoint(0, img.Height)) };
+        var box = Bounds(new[] { System.Linq.Enumerable.Select(corners, p => new Pt(p.X, p.Y)).ToList() });
+        int x0 = Math.Max(0, box.X0 - 1), y0 = Math.Max(0, box.Y0 - 1);
+        int x1 = Math.Min(w - 1, box.X1 + 1), y1 = Math.Min(h - 1, box.Y1 + 1);
+        for (int py = y0; py <= y1; py++)
+        for (int px = x0; px <= x1; px++)
+        {
+            double dx = px - o.X, dy = py - o.Y;
+            double sx = (dx * by - dy * bx) / det, sy = (dy * ax - dx * ay) / det;
+            if (sx < 0 || sy < 0 || sx >= img.Width || sy >= img.Height) continue;
+            if (clip is not null && !InPolygon(clip, px, py, false)) continue;
+            Blend(dst, px, py, w, interpolate ? Bilinear(img, sx, sy) : Nearest(img, sx, sy), 1);
+        }
+    }
+
+    private static RasterColor Nearest(RasterBitmap img, double x, double y)
+    {
+        int ix = Math.Clamp((int)x, 0, img.Width - 1), iy = Math.Clamp((int)y, 0, img.Height - 1);
+        int k = (iy * img.Width + ix) * 4;
+        return new RasterColor(img.Pixels[k], img.Pixels[k + 1], img.Pixels[k + 2], img.Pixels[k + 3]);
+    }
+    private static RasterColor Bilinear(RasterBitmap img, double x, double y)
+    {
+        int x0 = (int)Math.Floor(x), y0 = (int)Math.Floor(y);
+        int x1 = Math.Min(x0 + 1, img.Width - 1), y1 = Math.Min(y0 + 1, img.Height - 1);
+        double fx = x - x0, fy = y - y0;
+        var a = Nearest(img, x0, y0); var b = Nearest(img, x1, y0);
+        var c = Nearest(img, x0, y1); var d = Nearest(img, x1, y1);
+        static double L(double p, double q, double t) => p + (q - p) * t;
+        return new RasterColor(
+            (byte)Math.Round(L(L(a.R, b.R, fx), L(c.R, d.R, fx), fy)),
+            (byte)Math.Round(L(L(a.G, b.G, fx), L(c.G, d.G, fx), fy)),
+            (byte)Math.Round(L(L(a.B, b.B, fx), L(c.B, d.B, fx), fy)),
+            (byte)Math.Round(L(L(a.A, b.A, fx), L(c.A, d.A, fx), fy)));
+    }
+
+    private static void DrawMesh(byte[] dst, RasterMesh mesh, RasterMatrix pageMatrix, int w, int h)
+    {
+        double maxX = 0, maxY = 0;
+        foreach (var t in mesh.Triangles)
+        {
+            maxX = Math.Max(maxX, Math.Max(t.A.Position.X, Math.Max(t.B.Position.X, t.C.Position.X)));
+            maxY = Math.Max(maxY, Math.Max(t.A.Position.Y, Math.Max(t.B.Position.Y, t.C.Position.Y)));
+        }
+        int mw = Math.Max(1, (int)Math.Ceiling(maxX)), mh = Math.Max(1, (int)Math.Ceiling(maxY));
+        var raster = MeshRasterizer.Rasterize(mesh, mw, mh);
+        // MeshRasterizer 输出 BGRA8888，转为 RGBA8888 后作为普通图像绘制。
+        var rgba = new byte[raster.Pixels.Length];
+        for (int i = 0; i < rgba.Length; i += 4)
+        {
+            rgba[i] = raster.Pixels[i + 2]; rgba[i + 1] = raster.Pixels[i + 1];
+            rgba[i + 2] = raster.Pixels[i]; rgba[i + 3] = raster.Pixels[i + 3];
+        }
+        var pix = new RasterBitmap(raster.Width, raster.Height, rgba);
+        // 网格坐标已是页面毫米；转到像素：按页 scale 放大到覆盖整个目标区域。
+        var scale = RasterMatrix.Scale(pageMatrix.A, pageMatrix.D);
+        DrawImage(dst, pix, scale, null, false, w, h);
+    }
+}
+
+internal sealed class ManagedRasterScene : IRasterScene
+{
+    private readonly RasterPage _page;
+    private readonly RasterColorSpace _colorSpace;
+    internal ManagedRasterScene(RasterPage page, RasterColorSpace colorSpace)
+    { _page = page; _colorSpace = colorSpace; }
+    public RasterBitmap Render() => new ManagedRasterBackend(_colorSpace).Render(_page)!;
+}

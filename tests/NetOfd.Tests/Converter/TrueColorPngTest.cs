@@ -4,7 +4,7 @@ using System.IO;
 using NetOfd.Converter;
 using NetOfd.Layout;
 using NetOfd.Layout.Element;
-using SkiaSharp;
+using NetOfd.Core.Rendering;
 using Xunit;
 
 namespace NetOfd.Tests.Converter;
@@ -77,8 +77,8 @@ public class TrueColorPngTest
         AssertValidCrc(png, "pHYs");
         AssertValidCrc(png, "tEXt");
         AssertValidCrc(png, "IDAT");
-        // Skia 可正常解码
-        using var bmp = SKBitmap.Decode(png);
+        // 自研解码器可正常解码
+        using var bmp = ManagedPngDecoder.Decode(png);
         Assert.NotNull(bmp);
         Assert.True(bmp!.Width > 0 && bmp.Height > 0);
     }
@@ -93,12 +93,10 @@ public class TrueColorPngTest
         Assert.NotNull(bmp);
 
         byte[] color = TrueColorPngEncoder.Encode(bmp);
-        using var pix = bmp.PeekPixels();
-        var opts = new SKPngEncoderOptions(SKPngEncoderFilterFlags.Sub | SKPngEncoderFilterFlags.Up, 3);
-        byte[] rgba = pix.Encode(opts)!.ToArray();
+        byte[] rgba = ManagedPngEncoder.Encode(bmp);
 
-        using var dc = SKBitmap.Decode(color);
-        using var dr = SKBitmap.Decode(rgba);
+        using var dc = ManagedPngDecoder.Decode(color);
+        using var dr = ManagedPngDecoder.Decode(rgba);
         Assert.NotNull(dc); Assert.NotNull(dr);
         Assert.Equal(dr!.Width, dc!.Width);
         Assert.Equal(dr.Height, dc.Height);
@@ -116,12 +114,13 @@ public class TrueColorPngTest
     [Fact]
     public void TrueColor_IsOpaque_AndTransparentFallback()
     {
-        using var opaque = new SKBitmap(8, 8, SKColorType.Bgra8888, SKAlphaType.Premul);
-        using (var c = new SKCanvas(opaque)) c.Clear(SKColors.CornflowerBlue);
+        var opaque = new RasterBitmap(8, 8);
+        var oc = new RasterColor(100, 149, 237, 255); // CornflowerBlue
+        for (int i = 0; i < opaque.Pixels.Length; i += 4)
+        { opaque.Pixels[i] = oc.R; opaque.Pixels[i+1] = oc.G; opaque.Pixels[i+2] = oc.B; opaque.Pixels[i+3] = oc.A; }
         Assert.True(TrueColorPngEncoder.IsOpaque(opaque));
 
-        using var transparent = new SKBitmap(8, 8, SKColorType.Bgra8888, SKAlphaType.Premul);
-        using (var c = new SKCanvas(transparent)) c.Clear(SKColors.Transparent);
+        var transparent = new RasterBitmap(8, 8); // 全 0 = 透明
         Assert.False(TrueColorPngEncoder.IsOpaque(transparent));
 
         // 透明位图经 ImageExporter 必须回退 Skia（color type 6，保留 alpha）

@@ -215,26 +215,54 @@ public sealed class PdfDocument
     public static PdfDictionary LaunchAction(PdfReference fileSpec) =>
         new PdfDictionary().Set("S", "Launch").Set("F", fileSpec);
 
-    /// <summary>序列化整个文档。</summary>
+    /// <summary>序列化整个文档到字节数组。</summary>
     public byte[] Save()
     {
+        using var output = new MemoryStream();
+        SaveTo(output);
+        return output.ToArray();
+    }
+
+    /// <summary>
+    /// P1-P9：流式序列化整个文档到 <paramref name="output"/>。
+    /// <para>
+    /// 与 <see cref="Save"/> 字节完全一致；区别是对象直接写入目标流，不再先构造整文档
+    /// <c>MemoryStream</c> 再 <c>ToArray()</c> + 二次 Write，导出大文档时内存峰值从约 2× 文档降到约 1×。
+    /// xref 偏移量表仍在内存累积（每对象 8 字节，可忽略）。
+    /// </para>
+    /// </summary>
+    public void SaveTo(Stream output)
+    {
+        if (output is null) throw new ArgumentNullException(nameof(output));
         // 先创建页面树和 Catalog（此时每个 Page 的内容流、资源字典已就绪）
         EnsureCatalog();
-        var output = new MemoryStream();
+        // 自己维护写入计数，不依赖 output.Position —— 支持网络/管道等不可 Seek 的只写流。
+        long written = 0;
         void WriteText(string text)
         {
             byte[] bytes = Encoding.ASCII.GetBytes(text);
             output.Write(bytes, 0, bytes.Length);
+            written += bytes.Length;
+        }
+        void WriteBytes(byte[] bytes, int offset, int count)
+        {
+            output.Write(bytes, offset, count);
+            written += count;
+        }
+        void WriteByteValue(byte b)
+        {
+            output.WriteByte(b);
+            written++;
         }
 
         WriteText("%PDF-1.7\n%");
-        output.WriteByte(0xE2); output.WriteByte(0xE3); output.WriteByte(0xCF); output.WriteByte(0xD3);
-        output.WriteByte((byte)'\n'); // 二进制标记行
+        WriteByteValue(0xE2); WriteByteValue(0xE3); WriteByteValue(0xCF); WriteByteValue(0xD3);
+        WriteByteValue((byte)'\n'); // 二进制标记行
 
         var offsets = new List<long>(_objects.Count + 1) { 0 }; // 对象号从 1 开始
         foreach (var obj in _objects)
         {
-            offsets.Add(output.Position);
+            offsets.Add(written);
             WriteText($"{obj.ObjectNumber} 0 obj\n");
             if (obj is PdfStream stream)
             {
@@ -244,7 +272,7 @@ public sealed class PdfDocument
                 stream.WriteTo(sb);
                 WriteText(sb.ToString());
                 WriteText("\nstream\n");
-                output.Write(data, 0, data.Length);
+                WriteBytes(data, 0, data.Length);
                 WriteText("\nendstream\n");
             }
             else
@@ -257,7 +285,7 @@ public sealed class PdfDocument
             WriteText("endobj\n");
         }
 
-        long xrefOffset = output.Position;
+        long xrefOffset = written;
         var xref = new StringBuilder();
         xref.Append($"xref\n0 {_objects.Count + 1}\n");
         xref.Append("0000000000 65535 f \n");
@@ -271,7 +299,6 @@ public sealed class PdfDocument
         trailer.WriteTo(xref);
         xref.Append($"\nstartxref\n{xrefOffset}\n%%EOF\n");
         WriteText(xref.ToString());
-        return output.ToArray();
     }
 
     private byte[] CompressIfNeeded(PdfStream stream)

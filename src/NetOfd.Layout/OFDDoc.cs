@@ -394,14 +394,15 @@ public class OFDDoc : IDisposable
     /// <summary>
     /// 设置媒体资源（图像等）的落位策略。
     /// <list type="bullet">
-    ///   <item><description><see cref="MediaPlacement.Auto"/>（默认）：仅被单个页面引用的资源
+    ///   <item><description><see cref="MediaPlacement.DocumentOnly"/>（默认）：全部登记到文档级
+    ///   <c>DocumentRes.xml</c>（Java ofdrw 生成侧基线行为，兼容 ofd.js 等不支持页级资源的阅读器）。</description></item>
+    ///   <item><description><see cref="MediaPlacement.Auto"/>：仅被单个页面引用的资源
     ///   下沉到 <c>Page_N/PageRes.xml</c> + <c>Page_N/Res/</c>；多页共用的留在
     ///   <c>DocumentRes.xml</c> + <c>Doc_0/Res/</c>。</description></item>
-    ///   <item><description><see cref="MediaPlacement.DocumentOnly"/>：全部登记到文档级
-    ///   <c>DocumentRes.xml</c>（Java ofdrw 生成侧基线行为）。</description></item>
     /// </list>
     /// <para>对应 GB/T 48666-2026 §7.2 a)：多页共用资源「应」在文档资源列表注册；
-    /// 仅在一个页面内使用的资源「一般」在页面资源列表（Page_N/PageRes.xml）注册。</para>
+    /// 仅在一个页面内使用的资源「一般」在页面资源列表（Page_N/PageRes.xml）注册（推荐性条款）。
+    /// 默认取文档级以保证与 Java/Go 产物及旧版阅读器的最大兼容性。</para>
     /// </summary>
     public OFDDoc SetMediaPlacement(MediaPlacement placement)
     {

@@ -89,20 +89,39 @@ public class ResourceManage
     /// <summary>
     /// 枚举文档中声明的全部资源文件：公共资源 + 文档资源 + 页面资源。
     /// </summary>
-    private List<ResFile> ResFiles => _resFiles ??= EnumerateResFiles();
+    // P1-F：兼容策略切换后，按旧策略比较器构造的资源列表必须重算。
+    private int _resCacheVersion = VirtualContainer.CompatibilityVersion;
+    private void EnsureResCacheCurrent()
+    {
+        if (_resCacheVersion == VirtualContainer.CompatibilityVersion) return;
+        _resCacheVersion = VirtualContainer.CompatibilityVersion;
+        _resFiles = null;
+        _commonResFiles = null;
+    }
+    private List<ResFile> ResFiles
+    {
+        get { EnsureResCacheCurrent(); return _resFiles ??= EnumerateResFiles(); }
+    }
 
     /// <summary>
     /// 只枚举公共/文档资源（不含页面资源）。字体/多媒体/颜色空间绝大多数定义在此；
     /// 逐页 PageRes 需解析全部页 Content.xml（308 页 OFD 实测 4.5s），
     /// 仅当上述资源池找不到目标 ID 时才按需回退到全量枚举。
     /// </summary>
-    private List<ResFile> CommonResFiles => _commonResFiles ??= EnumerateCommonResFiles();
+    private List<ResFile> CommonResFiles
+    {
+        get { EnsureResCacheCurrent(); return _commonResFiles ??= EnumerateCommonResFiles(); }
+    }
     private List<ResFile>? _commonResFiles;
 
     private List<ResFile> EnumerateCommonResFiles()
     {
         var result = new List<ResFile>();
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seen = new HashSet<string>(VirtualContainer.Compatibility.PathComparison switch
+        {
+            StringComparison.Ordinal => StringComparer.Ordinal,
+            _ => StringComparer.OrdinalIgnoreCase,
+        });
         var commonData = _document.CommonData;
         if (commonData is not null)
         {
@@ -135,7 +154,11 @@ public class ResourceManage
     private List<ResFile> EnumerateResFiles()
     {
         var result = new List<ResFile>();
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seen = new HashSet<string>(VirtualContainer.Compatibility.PathComparison switch
+        {
+            StringComparison.Ordinal => StringComparer.Ordinal,
+            _ => StringComparer.OrdinalIgnoreCase,
+        });
 
         // ① 公共资源 / 文档资源（登记在 Document.xml 的 CommonData 中）
         var commonData = _document.CommonData;
@@ -201,7 +224,11 @@ public class ResourceManage
         if (fileNameOnly.Length > 0)
         {
             string alt = CombinePkg(baseAbs, fileNameOnly, DocPkgName);
-            if (!candidates.Contains(alt, StringComparer.OrdinalIgnoreCase)) candidates.Add(alt);
+            if (!candidates.Contains(alt, VirtualContainer.Compatibility.PathComparison switch
+            {
+                StringComparison.Ordinal => StringComparer.Ordinal,
+                _ => StringComparer.OrdinalIgnoreCase,
+            })) candidates.Add(alt);
         }
 
         foreach (var path in candidates)
@@ -241,7 +268,7 @@ public class ResourceManage
         if (_fontMap is null)
         {
             _fontMap = new Dictionary<long, CT_Font>();
-            AddFonts(_fontMap, CommonResFiles);
+            AddFonts(_fontMap, CommonResFiles, _fontSources);
         }
         if (!_fontMapIncludesPageRes)
         {
@@ -250,18 +277,24 @@ public class ResourceManage
             foreach (var resFile in ResFiles)
             {
                 if (CommonResFiles.Contains(resFile)) continue;
-                AddFonts(_fontMap, new[] { resFile });
+                AddFonts(_fontMap, new[] { resFile }, _fontSources);
             }
             _fontMapIncludesPageRes = true;
         }
         return _fontMap;
     }
 
-    private static void AddFonts(Dictionary<long, CT_Font> map, IEnumerable<ResFile> files)
+    /// <summary>CT_Font 对象 → 其所在资源文件（用于解析 FontFile 相对路径）。引用相等：同一字体对象始终来自同一资源文件。</summary>
+    private readonly Dictionary<CT_Font, ResFile> _fontSources = new(ReferenceEqualityComparer.Instance);
+
+    private static void AddFonts(Dictionary<long, CT_Font> map, IEnumerable<ResFile> files, Dictionary<CT_Font, ResFile>? sources = null)
     {
         foreach (var resFile in files)
             foreach (var font in resFile.Res.GetFonts())
+            {
                 map[font.ID.Value] = font;
+                if (sources is not null) sources[font] = resFile;
+            }
     }
 
     /// <summary>
@@ -277,7 +310,7 @@ public class ResourceManage
         else
         {
             _fontMap = new Dictionary<long, CT_Font>();
-            AddFonts(_fontMap, CommonResFiles);
+            AddFonts(_fontMap, CommonResFiles, _fontSources);
             var hit = _fontMap.GetValueOrDefault(id);
             if (hit is not null) return hit;
         }
@@ -355,24 +388,54 @@ public class ResourceManage
         if (_mediaPaths.TryGetValue(mm.ID.Value, out var paths))
         {
             var bytes = GetRawByPath(paths.Primary);
-            if (bytes is not null) return bytes;
+            if (bytes is not null) return DecodeIfNeeded(bytes);
 
             // BaseLoc 指向的目录缺失时回退到「资源文件目录/MediaFile」（宽容策略）
+            if (!string.Equals(paths.Fallback, paths.Primary, StringComparison.Ordinal))
+            {
+                bytes = GetRawByPath(paths.Fallback);
+                if (bytes is not null) return DecodeIfNeeded(bytes);
+            }
+        }
+
+        // ② 回退：文档级 Res 目录（保持历史行为）
+        var resDir = _docDir.ObtainRes();
+        return DecodeIfNeeded(resDir.GetResource(mm.MediaFile.GetFileName()));
+    }
+
+    /// <summary>
+    /// 获取图像资源的原始字节（不解码 JBIG2、不重编码）——供 P1-R12 原始流提取使用。
+    /// </summary>
+    public byte[]? GetRawImageData(long id)
+    {
+        GetMultiMediaMap();
+        if (_mediaPaths.TryGetValue(id, out var paths))
+        {
+            var bytes = GetRawByPath(paths.Primary);
+            if (bytes is not null) return bytes;
             if (!string.Equals(paths.Fallback, paths.Primary, StringComparison.Ordinal))
             {
                 bytes = GetRawByPath(paths.Fallback);
                 if (bytes is not null) return bytes;
             }
         }
+        if (_multiMediaMap is not null && _multiMediaMap.TryGetValue(id, out var mm) && mm.MediaFile is not null)
+            return _docDir.ObtainRes().GetResource(mm.MediaFile.GetFileName());
+        return null;
+    }
 
-        // ② 回退：文档级 Res 目录（保持历史行为）
-        var resDir = _docDir.ObtainRes();
-        return resDir.GetResource(mm.MediaFile.GetFileName());
+    /// <summary>J1：JBIG2 原始字节解码为 PNG（Java ResourceManage.readJB2 等价点）；非 JBIG2 原样返回。</summary>
+    private static byte[]? DecodeIfNeeded(byte[]? raw)
+    {
+        if (raw is null || !Jb2ImageDecoder.IsJbig2(raw)) return raw;
+        return Jb2ImageDecoder.TryDecodeToPng(raw) ?? raw;
     }
 
     // ── 颜色空间资源 ─────────────────────────────────────────
 
     private bool _colorSpaceMapIncludesPageRes;
+    /// <summary>颜色空间 ID → 其所在资源文件（用于解析 Profile 相对路径）。</summary>
+    private readonly Dictionary<long, ResFile> _colorSpaceSources = new();
 
     /// <summary>获取所有颜色空间（ID → CT_ColorSpace）。公共/文档资源优先，页面资源按需补充。</summary>
     public Dictionary<long, CT_ColorSpace> GetColorSpaceMap()
@@ -394,11 +457,51 @@ public class ResourceManage
         return _colorSpaceMap;
     }
 
-    private static void AddColorSpaces(Dictionary<long, CT_ColorSpace> map, IEnumerable<ResFile> files)
+    private void AddColorSpaces(Dictionary<long, CT_ColorSpace> map, IEnumerable<ResFile> files)
     {
         foreach (var resFile in files)
             foreach (var cs in resFile.Res.GetColorSpaces())
-                if (cs.ID is not null) map[(long)cs.ID] = cs;
+                if (cs.ID is not null)
+                {
+                    map[(long)cs.ID] = cs;
+                    _colorSpaceSources[(long)cs.ID] = resFile;
+                }
+    }
+
+    /// <summary>
+    /// 读取颜色空间引用的 ICC Profile 字节（用于完整 ICC→sRGB 转换）。
+    /// <para>Profile 路径按与 MediaFile 相同的 Res/@BaseLoc 规则解析；文件缺失/读取失败返回 null。</para>
+    /// </summary>
+    public byte[]? GetColorSpaceProfileBytes(STRefID? id)
+    {
+        if (id is null) return null;
+        long key = (long)id;
+        var profile = GetColorSpace(id)?.Profile;
+        if (string.IsNullOrWhiteSpace(profile) || !_colorSpaceSources.TryGetValue(key, out var resFile))
+            return null;
+        var path = ResolveResFilePath(resFile.DirPath, resFile.BaseLoc, profile!);
+        if (path.Length == 0) return null;
+        var bytes = GetRawByPath(path);
+        if (bytes is not null) return bytes;
+        var fallback = ResolveResFilePath(resFile.DirPath, null, profile!);
+        return fallback == path ? null : GetRawByPath(fallback);
+    }
+
+    /// <summary>
+    /// 读取字体资源引用 <c>FontFile</c> 的字节（用于内嵌/子集字体的位图渲染，对齐 Go MatchFontFiles / Java AWTMaker）。
+    /// <para>路径按与 MediaFile/Profile 相同的 Res/@BaseLoc 规则解析；文件缺失/读取失败返回 null。</para>
+    /// </summary>
+    public byte[]? GetFontFileBytes(CT_Font font)
+    {
+        var file = font.FontFile;
+        if (string.IsNullOrWhiteSpace(file?.Value) || !_fontSources.TryGetValue(font, out var resFile))
+            return null;
+        var path = ResolveResFilePath(resFile.DirPath, resFile.BaseLoc, file!.Value);
+        if (path.Length == 0) return null;
+        var bytes = GetRawByPath(path);
+        if (bytes is not null) return bytes;
+        var fallback = ResolveResFilePath(resFile.DirPath, null, file.Value);
+        return fallback == path ? null : GetRawByPath(fallback);
     }
 
     /// <summary>
@@ -571,8 +674,8 @@ public class ResourceManage
         if (p.StartsWith('/')) return NormalizeAbs(p);
 
         if (docName.Length > 0 &&
-            (p.Equals(docName, StringComparison.OrdinalIgnoreCase) ||
-             p.StartsWith(docName + "/", StringComparison.OrdinalIgnoreCase)))
+            (VirtualContainer.Compatibility.PathEquals(p, docName) ||
+             VirtualContainer.Compatibility.PathStartsWith(p, docName + "/")))
         {
             return NormalizeAbs("/" + p);
         }

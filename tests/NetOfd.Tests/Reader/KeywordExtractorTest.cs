@@ -11,7 +11,7 @@ namespace NetOfd.Tests.Reader;
 /// </summary>
 public class KeywordExtractorTest
 {
-    private const string Res = "E:/电子病历/ofdrw-master/ofdrw-reader/src/test/resources";
+    private static string Res => TestCorpus.ReaderRes;
 
     private static string ResFile(string name) => Path.Combine(Res, name);
 
@@ -19,7 +19,7 @@ public class KeywordExtractorTest
 
     private static void SkipIfMissing(string name)
     {
-        if (!Has(name)) Assert.True(true, $"Java 测试资源 {name} 不存在，跳过。");
+        if (!Has(name)) Assert.Skip($"[CORPUS-SKIP] Java 测试资源 {name} 不存在");
     }
 
     // ── 单 TextCode 内多次出现（Java: multiKeywordInTextCode.ofd 「打发」→ 7）──

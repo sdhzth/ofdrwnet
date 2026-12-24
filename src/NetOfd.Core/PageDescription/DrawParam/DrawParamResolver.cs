@@ -49,6 +49,9 @@ public static class DrawParamResolver
             merged.RawSetCap(dp.RawCap ?? merged.RawCap);
             merged.RawSetAlpha(dp.RawAlpha ?? merged.RawAlpha);
             merged.RawSetVisible(dp.RawVisible ?? merged.RawVisible);
+            // P1-P7：混合模式继承（子参数未声明时取最近祖先值）
+            if (merged.Composite is null && dp.RawComposite is not null)
+                merged.Composite = dp.RawComposite;
             if (merged.RawStrokeColor is null && dp.RawStrokeColor is not null)
                 merged.StrokeColor = dp.StrokeColor;
             if (merged.RawFillColor is null && dp.RawFillColor is not null)

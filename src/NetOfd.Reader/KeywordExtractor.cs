@@ -410,6 +410,11 @@ public class KeywordExtractor
             if (string.IsNullOrWhiteSpace(nextText)) continue; // Java: 空白段跳过
             if (next.Page != currentPage) break;               // 跨页不拼接
 
+            // P1-R1：跨 TextCode 几何相邻判定（对齐 Go adjacentTextRuns）：
+            // 仅当下一个 TextCode 与当前段在同一直线上且间距在合理范围才拼接，
+            // 避免竖排/旋转/多栏文档把不同行的文本误拼成假命中或漏检。
+            if (merge.Count > 0 && !AreAdjacent(merge[^1], next)) break;
+
             mergeText.Append(nextText);
             string merged = mergeText.ToString();
             if (merged.Equals(keyword, StringComparison.Ordinal)
@@ -427,6 +432,77 @@ public class KeywordExtractor
                 break;
             }
         }
+    }
+
+    /// <summary>
+    /// P1-R1：判定两个绘制顺序相邻的 TextCode 是否属于同一行连续文本。
+    /// <para>移植 Go ofdgo_search.go adjacentTextRuns 的核心判定：基线方向点积 ≥0.9、
+    /// 垂直偏移 ≤ minH×0.25、沿方向间距在 [-minH×0.15, minH×0.35] 内。
+    /// 方向取 CTM 线性部分（a,b）作用于 X 轴的方向；无 CTM 时取 (1,0) 横排。</para>
+    /// <para>坐标口径：TextCode.X/Y 是 Text 对象空间（mm），先经 CTM 变换，
+    /// 再叠加 Text.Boundary 左上角得到页面 mm 坐标（与 KeywordPosition 一致）。</para>
+    /// </summary>
+    private static bool AreAdjacent(CodeCtx before, CodeCtx after)
+    {
+        if (string.IsNullOrEmpty(before.Code.Text) || string.IsNullOrEmpty(after.Code.Text)) return false;
+        var a = GetRunGeometry(before);
+        var b = GetRunGeometry(after);
+        if (a is null || b is null) return false;
+        var (asx, asy, aex, aey, ah, aux, auy) = a.Value;
+        var (bsx, bsy, bex, bey, bh, bux, buy) = b.Value;
+
+        // 方向一致性（横排/竖排/旋转都覆盖）
+        if (aux * bux + auy * buy < 0.9) return false;
+        double minH = Math.Min(ah, bh), maxH = Math.Max(ah, bh);
+        if (minH <= 0 || maxH > minH * 2.2) return false;
+
+        double dx = bsx - aex, dy = bsy - aey;
+        double along = dx * aux + dy * auy;
+        double perp = Math.Abs(-dx * auy + dy * aux);
+        return perp <= minH * 0.25
+            && along >= -minH * 0.15 && along <= minH * 0.35
+            && (bsx != asx || bsy != asy);
+    }
+
+    /// <summary>计算 TextCode 的页面起点/终点（mm）、字高与单位方向向量。失败返回 null。</summary>
+    private static (double sx, double sy, double ex, double ey, double h, double ux, double uy)? GetRunGeometry(CodeCtx ctx)
+    {
+        var b = ctx.Text.Boundary;
+        if (b is null) return null;
+        string content = ctx.Code.Text ?? string.Empty;
+        if (content.Length == 0) return null;
+
+        double h = ctx.Text.Size;
+        if (h <= 0) return null;
+        var dx = DeltaTool.GetDelta(ctx.Code.DeltaX, content.Length);
+        var dy = DeltaTool.GetDelta(ctx.Code.DeltaY, content.Length);
+
+        // 文本宽度：DeltaX 绝对值累加；无 DeltaX 时按字数×字号近似
+        double width = dx.Count > 0 ? dx.Sum(v => Math.Abs(v)) : content.Length * h;
+        if (width <= 0) width = h * 0.5;
+
+        // 方向：CTM 线性部分 (a,b) 归一化；无 CTM 取横排 (1,0)
+        double ux = 1, uy = 0;
+        var ctm = ctx.Text.CTM;
+        if (ctm is { Count: >= 6 } && ctm.Items is { Count: >= 2 } items)
+        {
+            double a = items[0], bb = items[1];
+            double len = Math.Sqrt(a * a + bb * bb);
+            if (len > 1e-9) { ux = a / len; uy = bb / len; }
+        }
+
+        // 起点/终点：TextCode.X/Y 经 CTM 变换（无 CTM 原样），再叠加 Boundary 左上角。
+        var (sx, sy) = ApplyPoint(ctm, ctx.Code.X, ctx.Code.Y);
+        sx += b.TopLeftX; sy += b.TopLeftY;
+        var (ex, ey) = ApplyPoint(ctm, ctx.Code.X + width * ux, ctx.Code.Y + width * uy);
+        ex += b.TopLeftX; ey += b.TopLeftY;
+        return (sx, sy, ex, ey, h, ux, uy);
+    }
+    private static (double x, double y) ApplyPoint(STArray? ctm, double x, double y)
+    {
+        if (ctm is { Count: >= 6 } && ctm.Items is { Count: >= 6 } m)
+            return (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
+        return (x, y);
     }
 
     /// <summary>检查内容尾部是否与关键字头重合；返回重合起始索引，否则 -1。</summary>

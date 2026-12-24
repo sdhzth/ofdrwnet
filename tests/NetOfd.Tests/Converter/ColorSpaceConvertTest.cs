@@ -10,7 +10,7 @@ using NetOfd.Core.PageDescription.Color.colorSpace;
 using NetOfd.Core.Resources;
 using NetOfd.Pkg.Container;
 using NetOfd.Reader;
-using SkiaSharp;
+using NetOfd.Converter.ManagedSkia;
 using Xunit;
 
 namespace NetOfd.Tests.Converter;
@@ -161,6 +161,27 @@ public class ColorSpaceConvertTest
         Assert.Null(OfdColorUtil.ToSKColorOrNull(null));
         // 透明兜底色视为“无颜色”
         Assert.Null(OfdColorUtil.ToSKColorOrNull(new CT_Color(), resMgt: null));
+    }
+
+    [Fact]
+    public void ToRasterColor_MatchesToSKColor_ForAllValueForms()
+    {
+        var fbSk = SKColors.Black;
+        var fbMg = new NetOfd.Core.Rendering.RasterColor(0, 0, 0, 255);
+        var values = new (string? value, int? alpha)[]
+        {
+            ("255 0 0", null), ("0 128 255", null), ("128", null),
+            ("0, 0, 255, 0", null), ("#FF0000", null), ("#f00", null),
+            ("#80FF0000", null), ("255 0 0", 128),
+            (null, null), ("garbage", null)
+        };
+        foreach (var (value, alpha) in values)
+        {
+            var c = new CT_Color { Value = value, Alpha = alpha };
+            var sk = OfdColorUtil.ToSKColor(c, fbSk);
+            var mg = OfdColorUtil.ToRasterColor(c, fbMg);
+            Assert.Equal((sk.Red, sk.Green, sk.Blue, sk.Alpha), (mg.R, mg.G, mg.B, mg.A));
+        }
     }
 
     // ── 6. 端到端：ResourceManage 解析 ColorSpace + 调色板索引 ──

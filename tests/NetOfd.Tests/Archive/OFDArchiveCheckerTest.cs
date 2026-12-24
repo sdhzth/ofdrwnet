@@ -235,6 +235,45 @@ public class OFDArchiveCheckerTest
         Assert.True(Has(vs, "COLOR_PROFILE", ArchiveViolation.Severity.Info));
     }
 
+    /// <summary>构造最小 ICC 文件：132 字节，偏移 16 处为 data colour space 签名。</summary>
+    private static byte[] Icc(string sig)
+    {
+        var b = new byte[132];
+        var s = Encoding.ASCII.GetBytes(sig);
+        Array.Copy(s, 0, b, 16, Math.Min(4, s.Length));
+        return b;
+    }
+
+    [Fact]
+    public void ColorProfile_MatchingIcc_NoWarn()
+    {
+        var f = Skeleton();
+        f["Doc_0/PublicRes.xml"] = $@"<?xml version=""1.0"" encoding=""UTF-8""?>
+<Res xmlns=""{Ns}""><ColorSpaces><ColorSpace ID=""1"" Type=""RGB"" Profile=""Res/srgb.icc""/></ColorSpaces></Res>";
+        var vs = Check(f, new Dictionary<string, byte[]> { ["Doc_0/Res/srgb.icc"] = Icc("RGB ") });
+        Assert.False(Has(vs, "COLOR_PROFILE")); // 一致：无 ICC 相关违规（且不再误报"缺失"）
+    }
+
+    [Fact]
+    public void ColorProfile_MismatchedIcc_Warns()
+    {
+        var f = Skeleton();
+        f["Doc_0/PublicRes.xml"] = $@"<?xml version=""1.0"" encoding=""UTF-8""?>
+<Res xmlns=""{Ns}""><ColorSpaces><ColorSpace ID=""1"" Type=""CMYK"" Profile=""Res/bad.icc""/></ColorSpaces></Res>";
+        var vs = Check(f, new Dictionary<string, byte[]> { ["Doc_0/Res/bad.icc"] = Icc("RGB ") });
+        Assert.True(Has(vs, "COLOR_PROFILE", ArchiveViolation.Severity.Warn));
+    }
+
+    [Fact]
+    public void ColorProfile_MissingIccFile_Warns()
+    {
+        var f = Skeleton();
+        f["Doc_0/PublicRes.xml"] = $@"<?xml version=""1.0"" encoding=""UTF-8""?>
+<Res xmlns=""{Ns}""><ColorSpaces><ColorSpace ID=""1"" Type=""RGB"" Profile=""Res/missing.icc""/></ColorSpaces></Res>";
+        var vs = Check(f);
+        Assert.True(Has(vs, "COLOR_PROFILE", ArchiveViolation.Severity.Warn));
+    }
+
     [Fact]
     public void ResourcePlacement_MultiMediaInPublicRes_Warns()
     {

@@ -31,7 +31,14 @@ public sealed class ColorSpaceRule : ArchiveRule
     }
 }
 
-/// <summary>规则 24：颜色空间建议带 ICC 颜色配置文件（GB/T 42133-2022 6.3.1c，INFO 级提示）。</summary>
+/// <summary>
+/// 规则 24：颜色空间建议带 ICC 颜色配置文件（GB/T 42133-2022 6.3.1c）。
+/// <para>
+/// 除存在性提示（INFO）外，P0-2 增加<b>模型一致性校验</b>：读取包内 ICC 文件头偏移 16 的
+/// data colour space 签名（GRAY / "RGB " / CMYK），与 ColorSpace.Type 比对；不一致时 WARN。
+/// 对齐 Go ofdgo <c>parseColorProfile</c>，但不引入完整色彩引擎（仅诊断，不参与渲染）。
+/// </para>
+/// </summary>
 public sealed class ColorProfileRule : ArchiveRule
 {
     public override string RuleName => "COLOR_PROFILE";
@@ -43,16 +50,49 @@ public sealed class ColorProfileRule : ArchiveRule
         {
             foreach (var cs in res.LocalDescendants("ColorSpace"))
             {
-                if (cs.LocalElem("Profile") == null)
+                var id = cs.AttrTrim("ID") ?? "?";
+                // 规范（含 Java CT_ColorSpace.setProfile）中 Profile 是【属性】而非子元素。
+                var profile = cs.AttrTrim("Profile");
+                if (string.IsNullOrEmpty(profile))
                 {
-                    var id = cs.AttrTrim("ID") ?? "?";
                     violations.Add(new ArchiveViolation(RuleName, ArchiveViolation.Severity.Info,
                         "建议为颜色空间添加 ICC 颜色配置文件 (ID=" + id + ")", path, "缺失", "ICC Profile"));
+                    continue;
+                }
+
+                var type = (cs.AttrTrim("Type") ?? "").Trim().ToUpperInvariant();
+                var expected = type switch
+                {
+                    "GRAY" => "GRAY",
+                    "RGB" => "RGB ", // ICC 规范的 RGB 签名含尾部空格
+                    "CMYK" => "CMYK",
+                    _ => null
+                };
+                if (expected is null) continue; // 类型未知由 COLOR_SPACE 规则负责
+
+                var bytes = ctx.ResolveResBytes(path, res, profile);
+                if (bytes is null)
+                {
+                    violations.Add(new ArchiveViolation(RuleName, ArchiveViolation.Severity.Warn,
+                        "ICC 颜色配置文件无法读取 (ID=" + id + ")", path, profile, "可读取的 ICC 文件"));
+                    continue;
+                }
+                // ICC 文件头至少 132 字节；data colour space 签名固定位于偏移 16..19。
+                var sig = bytes.Length >= 20
+                    ? System.Text.Encoding.ASCII.GetString(bytes, 16, 4)
+                    : "";
+                if (!string.Equals(sig, expected, StringComparison.Ordinal))
+                {
+                    violations.Add(new ArchiveViolation(RuleName, ArchiveViolation.Severity.Warn,
+                        "ICC 配置源模型与颜色空间声明不一致 (ID=" + id + ")", path,
+                        $"Type={type}, ICC={Trim(sig)}", $"ICC 签名={Trim(expected)}"));
                 }
             }
         }
         return violations;
     }
+
+    private static string Trim(string s) => string.IsNullOrEmpty(s) ? "<空>" : $"\"{s}\"";
 }
 
 /// <summary>规则 10：图像格式仅限 BMP/JPEG/PNG/JBIG2/JPEG2000/TIFF（GB/T 42133-2022 6.2.6e，魔数检测）。</summary>

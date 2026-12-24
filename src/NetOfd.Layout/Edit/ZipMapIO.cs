@@ -73,17 +73,13 @@ internal static class ZipMapIO
     // ── zip 读写 ─────────────────────────────────────────────────
 
     public static Dictionary<string, byte[]> ReadZip(string path)
+        => ReadZip(path, NetOfd.Core.OfdInputOptions.Default);
+
+    public static Dictionary<string, byte[]> ReadZip(string path, NetOfd.Core.OfdInputOptions options)
     {
         try
         {
-            var map = new Dictionary<string, byte[]>(StringComparer.Ordinal);
-            using var za = ZipFile.OpenRead(path);
-            foreach (var e in za.Entries)
-            {
-                using var s = e.Open();
-                map[e.FullName] = ReadAll(s);
-            }
-            return map;
+            return NetOfd.Core.OfdZipGuard.ReadAll(path, options);
         }
         catch (Exception ex) when (ex is InvalidDataException or ArgumentException or FileNotFoundException)
         {
@@ -92,19 +88,13 @@ internal static class ZipMapIO
     }
 
     public static Dictionary<string, byte[]> ReadZip(byte[] bytes)
+        => ReadZip(bytes, NetOfd.Core.OfdInputOptions.Default);
+
+    public static Dictionary<string, byte[]> ReadZip(byte[] bytes, NetOfd.Core.OfdInputOptions options)
     {
         try
         {
-            var map = new Dictionary<string, byte[]>(StringComparer.Ordinal);
-            using var ms = new MemoryStream(bytes ?? throw new ArgumentException("输入字节为空（null）"));
-            if (bytes.Length == 0) throw new InvalidDataException("输入为空字节数组");
-            using var za = new ZipArchive(ms, ZipArchiveMode.Read);
-            foreach (var e in za.Entries)
-            {
-                using var s = e.Open();
-                map[e.FullName] = ReadAll(s);
-            }
-            return map;
+            return NetOfd.Core.OfdZipGuard.ReadAll(bytes, options);
         }
         catch (Exception ex) when (ex is InvalidDataException or ArgumentException)
         {
@@ -132,17 +122,72 @@ internal static class ZipMapIO
     private static void WriteEntries(ZipArchive za, Dictionary<string, byte[]> map, CompressionOptions? compression)
     {
         var opt = compression ?? CompressionOptions.Unchanged;
+        // P1-L：已签文档中受摘要保护的文件（含内嵌图片）不得重编码，
+        // 否则签名 References 校验必然失败 —— 对齐 Go outputSignatureProtection 的跳过策略。
+        var protectedPaths = opt.Mode == OfdCompressionMode.Lossy
+            ? GetSignatureProtectedPaths(map) : null;
+        // K2：非 Unchanged 模式下把重复的大底纹颜色提取为共享 DrawParam（签名/版本/多文档自动跳过）。
+        if (opt.Mode != OfdCompressionMode.Unchanged)
+        {
+            try { PatternPaintExtractor.Extract(map, protectedPaths ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase)); }
+            catch { /* 提取失败不影响主写出流程 */ }
+        }
         foreach (var kv in map)
         {
             byte[] content = kv.Value;
             // 仅有损模式重编码图片；无损模式图片字节原样，仅提升 ZIP 级别（不引入任何额外损失）
-            if (opt.Mode == OfdCompressionMode.Lossy)
+            if (opt.Mode == OfdCompressionMode.Lossy &&
+                protectedPaths is not null && !protectedPaths.Contains(Normalize(kv.Key)))
                 content = ImageCompressor.TryRecompress(kv.Key, kv.Value, opt) ?? kv.Value;
             var e = za.CreateEntry(kv.Key, opt.Mode == OfdCompressionMode.Unchanged
                 ? System.IO.Compression.CompressionLevel.Optimal : opt.ZipLevel);
+            // 确定性写出：ZipArchive.CreateEntry 默认写入当前时间，跨秒会导致同一份
+            // 输入两次输出字节不同（DOS 时间字段）。对齐 Go archive/zip 零值时间戳
+            // （1980-01-01），使相同 map 的 ZIP 字节稳定可复现。
+            e.LastWriteTime = new DateTime(1980, 1, 1, 0, 0, 0, DateTimeKind.Unspecified);
             using var s = e.Open();
             s.Write(content, 0, content.Length);
         }
+    }
+
+    /// <summary>
+    /// P1-L：从包内签名描述文件提取 References/@FileRef（受摘要保护的文件）。
+    /// 纯 XML 解析、不依赖 Sign 程序集；签名描述缺失/损坏时返回空集合（没有可保护的签名）。
+    /// </summary>
+    private static HashSet<string> GetSignatureProtectedPaths(Dictionary<string, byte[]> map)
+    {
+        var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var kv in map)
+        {
+            var name = Normalize(kv.Key);
+            var fileName = name[(name.LastIndexOf('/') + 1)..];
+            if (!fileName.Equals("Signatures.xml", StringComparison.OrdinalIgnoreCase) &&
+                !fileName.StartsWith("Signature", StringComparison.OrdinalIgnoreCase))
+                continue;
+            XElement root;
+            try { root = XElement.Parse(Encoding.UTF8.GetString(kv.Value)); }
+            catch { continue; }
+            var baseDir = ParentDir(name);
+            foreach (var reference in root.Descendants().Where(e => e.Name.LocalName == "Reference"))
+            {
+                var fileRef = reference.Attribute("FileRef")?.Value;
+                if (string.IsNullOrWhiteSpace(fileRef)) continue;
+                var normalized = Normalize(fileRef);
+                // FileRef 通常是相对签名描述所在目录的路径
+                result.Add(normalized.Contains('/') ? normalized : baseDir + "/" + normalized);
+                result.Add(normalized); // 也存原值以兼容绝对路径写法
+                // P1-L：保守保护——同名文件（任意目录）一律不重编码。
+                // 签名安全优先于压缩率；误保护只意味着少压一点，漏保护会破坏签名。
+                var leafName = normalized[(normalized.LastIndexOf('/') + 1)..];
+                foreach (var key in map.Keys)
+                {
+                    var keyName = Normalize(key);
+                    if (keyName.EndsWith("/" + leafName, StringComparison.OrdinalIgnoreCase))
+                        result.Add(keyName);
+                }
+            }
+        }
+        return result;
     }
 
     private static byte[] ReadAll(Stream s)

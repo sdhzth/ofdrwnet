@@ -1,7 +1,7 @@
 using NetOfd.Converter;
-using SkiaSharp;
+using NetOfd.Core.Rendering;
+using NetOfd.Converter.ManagedSkia;
 using Xunit;
-using Xunit.Abstractions;
 
 namespace NetOfd.Tests.Converter;
 
@@ -19,15 +19,18 @@ public class PhotoPngJpegReencodeTest(ITestOutputHelper output)
     [Fact]
     public void NoiseBitmap_IsPhotographic()
     {
-        using var bmp = PhotoPng(300, 200);
+        using var bmp = PhotoRaster(300, 200);
         Assert.True(OwnPdfImageRenderer.IsPhotographic(bmp));
     }
 
     [Fact]
     public void FlatColorBitmap_IsNotPhotographic()
     {
-        using var bmp = new SKBitmap(300, 200);
-        using (var c = new SKCanvas(bmp)) c.Clear(new SKColor(30, 90, 160));
+        var bmp = new RasterBitmap(300, 200);
+        for (int i = 0; i < bmp.Pixels.Length; i += 4)
+        {
+            bmp.Pixels[i] = 30; bmp.Pixels[i + 1] = 90; bmp.Pixels[i + 2] = 160; bmp.Pixels[i + 3] = 255;
+        }
         Assert.False(OwnPdfImageRenderer.IsPhotographic(bmp));
     }
 
@@ -35,13 +38,16 @@ public class PhotoPngJpegReencodeTest(ITestOutputHelper output)
     public void BitmapWithAlpha_IsNotPhotographic()
     {
         // 噪声图案但带透明像素：JPEG 无法携带 alpha，必须走 RGBA+SMask 无损路径
-        using var bmp = new SKBitmap(300, 200);
+        var bmp = new RasterBitmap(300, 200);
         var rnd = new Random(42);
         for (int y = 0; y < bmp.Height; y++)
             for (int x = 0; x < bmp.Width; x++)
             {
-                byte a = (x + y) % 7 == 0 ? (byte)128 : (byte)255;   // 每 7 个像素一个半透明
-                bmp.SetPixel(x, y, new SKColor((byte)rnd.Next(256), (byte)rnd.Next(256), (byte)rnd.Next(256), a));
+                int k = (y * bmp.Width + x) * 4;
+                bmp.Pixels[k] = (byte)rnd.Next(256);
+                bmp.Pixels[k + 1] = (byte)rnd.Next(256);
+                bmp.Pixels[k + 2] = (byte)rnd.Next(256);
+                bmp.Pixels[k + 3] = (x + y) % 7 == 0 ? (byte)128 : (byte)255;
             }
         Assert.False(OwnPdfImageRenderer.IsPhotographic(bmp));
     }
@@ -50,7 +56,7 @@ public class PhotoPngJpegReencodeTest(ITestOutputHelper output)
     public void TinyImage_IsNotPhotographic()
     {
         // 小图标：即使颜色杂也保持无损（尺寸阈值 64px）
-        using var bmp = PhotoPng(32, 32);
+        using var bmp = PhotoRaster(32, 32);
         Assert.False(OwnPdfImageRenderer.IsPhotographic(bmp));
     }
 
@@ -102,6 +108,20 @@ public class PhotoPngJpegReencodeTest(ITestOutputHelper output)
     // ── 辅助 ─────────────────────────────────────────────────────────
 
     /// <summary>随机噪声位图（照片特征：颜色丰富、无透明）。</summary>
+    private static RasterBitmap PhotoRaster(int w, int h)
+    {
+        var rnd = new Random(42);
+        var bmp = new RasterBitmap(w, h);
+        for (int i = 0; i < bmp.Pixels.Length; i += 4)
+        {
+            bmp.Pixels[i] = (byte)rnd.Next(256);
+            bmp.Pixels[i + 1] = (byte)rnd.Next(256);
+            bmp.Pixels[i + 2] = (byte)rnd.Next(256);
+            bmp.Pixels[i + 3] = 255;
+        }
+        return bmp;
+    }
+
     private static SKBitmap PhotoPng(int w, int h)
     {
         var rnd = new Random(42);

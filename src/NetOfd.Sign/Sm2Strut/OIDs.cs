@@ -34,7 +34,6 @@ public static class OIDs
 
     /// <summary>SM2 椭圆曲线公钥密码算法。</summary>
     public static readonly DerObjectIdentifier Sm2 = new("1.2.156.10197.1.301");
-
     /// <summary>SM2-1 数字签名算法。</summary>
     public static readonly DerObjectIdentifier Sm2Sign = new("1.2.156.10197.1.301.1");
 
@@ -55,4 +54,7 @@ public static class OIDs
 
     /// <summary>SM2 算法与 SM3 算法组合签名。</summary>
     public static readonly DerObjectIdentifier Sm3WithSm2 = new("1.2.156.10197.501");
+
+    /// <summary>RFC 3161 时间戳令牌属性（id-aa-timeStampToken，写入 signerInfo/unauthenticatedAttributes）。</summary>
+    public static readonly DerObjectIdentifier TimeStampToken = new("1.2.840.113549.1.9.16.2.14");
 }

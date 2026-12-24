@@ -98,14 +98,14 @@ public static class FontNames
 
     static FontNames()
     {
-        // 使用通用的等宽近似值（实际会通过 SkiaSharp 动态测量）
+        // 使用通用的等宽近似值（纯托管度量，无第三方依赖）
         // ASCII 可打印字符从 space(32) 到 tilde(126)
         // 中文字体的 ASCII 字符通常 0.5 em 宽
         for (int i = 0; i < 95; i++)
             NotoAsciiWidths[i] = 0.5f;
 
         // Times New Roman 各字符宽度（手工标定的近似值）
-        // 空格=0.25, 感叹号=0.278, ...（简化为统一值，实际用 SkiaSharp 测量）
+        // 空格=0.25, 感叹号=0.278, ...（手工标定，纯托管，无 Skia 测量）
         for (int i = 0; i < 95; i++)
             TimesNewRomanAsciiWidths[i] = 0.5f;
 

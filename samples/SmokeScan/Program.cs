@@ -2,7 +2,7 @@ using NetOfd.Reader;
 using NetOfd.Layout;
 using NetOfd.Pkg;
 using NetOfd.Converter;
-using SkiaSharp;
+using NetOfd.Core.Rendering;
 
 // 批量冒烟：扫描 Java ofdrw-master 全部测试资源 *.ofd
 //  默认：解析+抽文本   --render：额外渲染每样本前 maxPages 页并做非空白检查
@@ -73,11 +73,11 @@ Log($"结果已写入 {Path.GetFullPath(resultPath)}");
 Environment.Exit(fail > 0 ? 1 : 0);
 
 // 全量步长扫描：复制像素后按大步长抽样，避免小字内容漏检
-static bool IsBlank(SKBitmap bmp)
+static bool IsBlank(RasterBitmap bmp)
 {
     int w = bmp.Width, h = bmp.Height;
     if (w <= 0 || h <= 0) return true;
-    var px = bmp.Bytes;
+    var px = bmp.Pixels;
     if (px == null || px.Length < w * h * 4) return true;
     int stride = 7;
     for (int y = 0; y < h; y += stride)

@@ -1,5 +1,7 @@
 using NetOfd.Core.BasicStructure.PageObj;
 using NetOfd.Core.BasicStructure.PageObj.Layer;
+using NetOfd.Core;
+using NetOfd.Core.CompositeObj;
 using NetOfd.Core.PageDescription.DrawParam;
 using NetOfd.Core.BasicType;
 using NetOfd.Core.PageDescription;
@@ -43,7 +45,17 @@ public static class OwnPdfRenderer
                     DrawLayer(canvas, layer, resMgt, opts);
             if (stamps is not null)
                 foreach (var (boundary, picture, pictureType) in stamps)
-                    OwnPdfImageRenderer.DrawStamp(canvas, picture, boundary, opts.PPM, pictureType);
+                {
+                    // P1-P7：印章统一以 /BM /Darken 绘制（对齐 Java PDFExporter.drawSealStamps）。
+                    // 白底 RGB 印章用 Darken 可避免白色方块盖住页面背景。
+                    canvas.Save();
+                    try
+                    {
+                        canvas.SetBlendMode("Darken");
+                        OwnPdfImageRenderer.DrawStamp(canvas, picture, boundary, opts.PPM, pictureType);
+                    }
+                    finally { canvas.Restore(); }
+                }
         }
         finally { canvas.Restore(); }
     }
@@ -81,7 +93,7 @@ public static class OwnPdfRenderer
     }
 
     private static void DrawGraphicUnit(NativePdfCanvas canvas, CTGraphicUnit obj,
-        ResourceManage resMgt, ConverterOptions opts, double layerAlpha)
+        ResourceManage resMgt, ConverterOptions opts, double layerAlpha, int depth = 0)
     {
         double alpha = layerAlpha;
         bool visible = obj.Visible;
@@ -101,8 +113,13 @@ public static class OwnPdfRenderer
         canvas.Save();
         try
         {
+            // P1-P7：混合模式（DrawParam/@Composite → ExtGState /BM）与 alpha 合并写入同一 gs。
             // 图元透明度：ExtGState ca/CA（P0，对齐 Java ofdrw 2.5.x SetAlpha 语义）
-            if (alpha < 0.999) canvas.SetAlpha(alpha);
+            string? blend = null;
+            if (dp?.Composite is { } compositeValue && OfdBlendMode.TryMapToPdf(compositeValue, out var mapped))
+                blend = mapped;
+            if (alpha < 0.999 || blend is not null)
+                canvas.SetGraphicsState(alpha, blend);
             // 裁剪区域：页坐标 mm 的 Clip 各 Area 路径（P1，多 Area 同路径拼接即并集），
             // 必须在 Boundary 平移 / CTM 之前施加（与 Skia 路径 ApplyClips 时序一致）
             ApplyClips(canvas, obj);
@@ -124,15 +141,84 @@ public static class OwnPdfRenderer
                 case CTImage image:
                     OwnPdfImageRenderer.Draw(canvas, image, resMgt, alpha, obj.CTM is { Count: >= 6 });
                     break;
+                case CT_Composite composite:
+                    // P0-P1: 原生 PDF 链路此前无此分支，含复合对象的页面整棵子树静默丢失。
+                    // 解引用 ResourceID → CT_VectorG，递归绘制其 Content（父 alpha 继续级联）。
+                    DrawCompositeContent(canvas, composite, resMgt, opts, depth, alpha);
+                    break;
             }
         }
         finally { canvas.Restore(); }
     }
 
     /// <summary>
-    /// 原生路径裁剪：把 Clip 各 Area 的 AbbreviatedData 作为子路径依次拼进同一路径后
-    /// 一次 W n（非零环绕规则下多子路径即并集，免去 Skia 路径的显式 PathOps 求并）。
-    /// 坐标为页坐标 mm，经 canvas.ToPdf 换算（此时画布矩阵尚为页级恒等）。
+    /// P0-P1：解引用复合对象并递归绘制其内容（对齐 Skia 链路 RenderCompositeContent）。
+    /// 调用方已施加复合对象自身的 Boundary/CTM/Clip；此处只处理内部页块与图元。
+    /// </summary>
+    private static void DrawCompositeContent(NativePdfCanvas canvas, CT_Composite composite,
+        ResourceManage resMgt, ConverterOptions opts, int depth, double parentAlpha)
+    {
+        if (depth > 32) return; // 防御自引用与超深嵌套
+        var refId = composite.ResourceID;
+        if (refId is null) return;
+        var vectorG = resMgt.GetCompositeGraphicUnit(refId);
+        if (vectorG is null) return;
+        DrawBlockChildren(canvas, vectorG.GetContent(), resMgt, opts, depth + 1, parentAlpha);
+    }
+
+    /// <summary>递归遍历页块内图元（Text/Image/Path/Composite 与嵌套 PageBlock）。</summary>
+    private static void DrawBlockChildren(NativePdfCanvas canvas, OFDElement block,
+        ResourceManage resMgt, ConverterOptions opts, int depth, double parentAlpha)
+    {
+        if (depth > 32) return;
+        foreach (var e in block.Element.Elements())
+        {
+            CTGraphicUnit? unit = e.Name.LocalName switch
+            {
+                "TextObject" => new CTText(e),
+                "ImageObject" => new CTImage(e),
+                "PathObject" => new CTPath(e),
+                "CompositeObject" => new CT_Composite(e),
+                _ => null,
+            };
+            if (unit is not null)
+            {
+                // 与页面图层走同一套样式解析（DrawParam 继承链 × 自身 Alpha/Visible）
+                double alpha = parentAlpha;
+                bool visible = unit.Visible;
+                CT_DrawParam? dp = null;
+                if (unit.DrawParam is not null)
+                {
+                    dp = resMgt.GetDrawParamResolved(unit.DrawParam);
+                    if (dp is not null)
+                    {
+                        if (!dp.Visible) visible = false;
+                        if (dp.RawAlpha is not null) alpha *= dp.RawAlpha.Value / 255.0;
+                    }
+                }
+                if (unit.Alpha is not null) alpha *= unit.Alpha.Value / 255.0;
+                if (visible && alpha > 0)
+                    DrawGraphicUnit(canvas, unit, resMgt, opts, alpha, depth);
+            }
+            else
+            {
+                switch (e.Name.LocalName)
+                {
+                    case "PageBlock":
+                    case "Content":
+                    case "Layer":
+                        DrawBlockChildren(canvas, new CT_PageBlock(e), resMgt, opts, depth + 1, parentAlpha);
+                        break;
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// 原生路径裁剪：同一 Clip 内各 Area 作为子路径拼进同一路径，一次 W* n（偶奇规则）
+    /// 求并集——对齐 Java ofdrw ClipApplier.UNION_FILL_RULE = EVEN_ODD；多个 Clip 依次
+    /// 施加即为交集。Area 自带 CTM 时在其局部 q/Q 中施加。
+    /// <para>坐标为页坐标 mm，经 canvas.ToPdf 换算（此时画布矩阵尚为页级恒等）。</para>
     /// </summary>
     private static void ApplyClips(NativePdfCanvas canvas, CTGraphicUnit obj)
     {
@@ -140,14 +226,25 @@ public static class OwnPdfRenderer
         if (clips is null) return;
         foreach (var clip in clips.Clips)
         {
-            bool emitted = false;
+            int emitted = 0;
             foreach (var area in clip.Areas)
             {
                 if (string.IsNullOrWhiteSpace(area.AbbreviatedData)) continue;
-                OwnPdfPathRenderer.EmitPath(canvas, area.AbbreviatedData);
-                emitted = true;
+                var ctm = area.CTM ?? (area.ClipObject as CTPath)?.CTM;
+                bool scoped = ctm is { Count: >= 6 };
+                if (scoped) canvas.Save();
+                try
+                {
+                    if (scoped) canvas.Concat(ctm![0], ctm[1], ctm[2], ctm[3], ctm[4], ctm[5]);
+                    OwnPdfPathRenderer.EmitPath(canvas, area.AbbreviatedData);
+                    emitted++;
+                }
+                finally { if (scoped) canvas.Restore(); }
             }
-            if (emitted) canvas.Content.Clip();
+            if (emitted == 0) continue;
+            // 单 Area 用 W；多 Area 用 W*（偶奇）合并为并集，与 Java 一致
+            if (emitted == 1) canvas.Content.Clip();
+            else canvas.Content.ClipEvenOdd();
         }
     }
 

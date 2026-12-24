@@ -2,7 +2,7 @@ using System;
 using System.IO;
 using NetOfd.Graphics2D;
 using NetOfd.Graphics2D.AWT;
-using SkiaSharp;
+using NetOfd.Converter.ManagedSkia;
 using Xunit;
 
 namespace NetOfd.Tests.Font;
@@ -44,9 +44,9 @@ public class ClipRenderTest
         AssertWhite(bmp.GetPixel(90 * 4, 10 * 4));
     }
 
-    private static void AssertRed(SKColor c)
-        => Assert.True(c.Red > 140 && c.Green < 90 && c.Blue < 90, $"应为红色，实际 {c.Red},{c.Green},{c.Blue}");
+    private static void AssertRed((byte R, byte G, byte B, byte A) c)
+        => Assert.True(c.R > 140 && c.G < 90 && c.B < 90, $"应为红色，实际 {c.R},{c.G},{c.B}");
 
-    private static void AssertWhite(SKColor c)
-        => Assert.True(c.Red > 240 && c.Green > 240 && c.Blue > 240, $"应为白色（裁剪区外），实际 {c.Red},{c.Green},{c.Blue}");
+    private static void AssertWhite((byte R, byte G, byte B, byte A) c)
+        => Assert.True(c.R > 240 && c.G > 240 && c.B > 240, $"应为白色（裁剪区外），实际 {c.R},{c.G},{c.B}");
 }

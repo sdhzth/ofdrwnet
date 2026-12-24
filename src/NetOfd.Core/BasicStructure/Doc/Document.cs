@@ -1,6 +1,7 @@
 using System.Xml.Linq;
 using NetOfd.Core.Action;
 using NetOfd.Core.BasicStructure.Doc.Bookmark;
+using NetOfd.Core.BasicStructure.Doc.Permission;
 using NetOfd.Core.BasicType;
 
 namespace NetOfd.Core.BasicStructure.Doc;
@@ -37,6 +38,66 @@ public class Document : OFDElement
         cd = new CTCommonData();
         SetOFDEntity(cd);
         return cd;
+    }
+
+    /// <summary>文档视图首选项（可选，VPreferences）。</summary>
+    public CT_VPreferences? VPreferences
+    {
+        get
+        {
+            var e = GetChildElement("VPreferences");
+            return e is null ? null : new CT_VPreferences(e);
+        }
+        set => SetOptionalElement("VPreferences", value?.Element);
+    }
+
+    /// <summary>获取或创建 VPreferences。</summary>
+    public CT_VPreferences ObtainVPreferences()
+    {
+        var v = VPreferences;
+        if (v is not null) return v;
+        v = new CT_VPreferences();
+        SetOptionalElement("VPreferences", v.Element);
+        return v;
+    }
+
+    /// <summary>文档权限声明（可选，Permissions）。</summary>
+    public CT_Permission? Permissions
+    {
+        get
+        {
+            var e = GetChildElement("Permissions");
+            return e is null ? null : new CT_Permission(e);
+        }
+        set => SetOptionalElement("Permissions", value?.Element);
+    }
+
+    /// <summary>获取或创建 Permissions。</summary>
+    public CT_Permission ObtainPermissions()
+    {
+        var p = Permissions;
+        if (p is not null) return p;
+        p = new CT_Permission();
+        SetOptionalElement("Permissions", p.Element);
+        return p;
+    }
+
+    /// <summary>
+    /// 按标准顺序写入可选元素：CommonData / VPreferences / Permissions 在 Pages 之前。
+    /// 已存在时原地替换（保持位置与兄弟节点不变）。
+    /// </summary>
+    private void SetOptionalElement(string localName, XElement? value)
+    {
+        var old = GetChildElement(localName);
+        if (value is null) { old?.Remove(); return; }
+        if (old is not null)
+        {
+            old.ReplaceWith(value);
+            return;
+        }
+        var pages = GetChildElement("Pages");
+        if (pages is not null) pages.AddBeforeSelf(value);
+        else _el.Add(value);
     }
 
     /// <summary>页面树</summary>

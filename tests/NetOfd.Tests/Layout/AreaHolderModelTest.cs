@@ -22,14 +22,14 @@ namespace NetOfd.Tests.Layout;
 /// </summary>
 public class AreaHolderModelTest
 {
-    private const string JavaLayoutRes = "E:/电子病历/ofdrw-master/ofdrw-layout/src/test/resources";
+    private static string JavaLayoutRes => TestCorpus.LayoutRes;
     private const string AreaFieldsOfd = "areaholder_fields.ofd";
 
     private static bool Has(string name) => File.Exists(Path.Combine(JavaLayoutRes, name));
 
     private static void SkipIfMissing(string name)
     {
-        if (!Has(name)) Assert.True(true, $"Java 测试资源 {name} 不存在，跳过。");
+        if (!Has(name)) Assert.Skip($"[CORPUS-SKIP] Java 测试资源 {name} 不存在");
     }
 
     // ── CT_AreaHolderBlock：setter/属性/子元素 ──

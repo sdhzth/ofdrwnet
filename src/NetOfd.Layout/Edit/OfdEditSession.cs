@@ -1,8 +1,10 @@
 using System.Collections.Generic;
 using System.Linq;
 using System.Xml.Linq;
+using NetOfd.Core;
 using NetOfd.Core.Annotation;
 using NetOfd.Core.CustomTags;
+using NetOfd.Core.BasicStructure.Doc.Permission;
 using NetOfd.Core.BasicType;
 using NetOfd.Layout.Element;
 using NetOfd.Layout.Element.Canvas;
@@ -161,6 +163,39 @@ public sealed class OfdEditSession : IDisposable
 
     /// <summary>创建版本快照，返回版本序号（1 起）。</summary>
     public int AddVersion(string versionName) => OfdVersioner.AddVersionCore(_map, versionName);
+
+    /// <summary>设置文档视图首选项（Document/VPreferences）。</summary>
+    public OfdEditSession SetVPreferences(CT_VPreferences preferences)
+    {
+        OfdPreferencesEditor.SetVPreferencesCore(_map, preferences);
+        return this;
+    }
+
+    /// <summary>设置文档权限声明（Document/Permissions）。</summary>
+    public OfdEditSession SetPermissions(CT_Permission permissions)
+    {
+        OfdPreferencesEditor.SetPermissionsCore(_map, permissions);
+        return this;
+    }
+    /// <summary>一次性设置视图首选项与权限声明（任一可为 null 表示不改动）。</summary>
+    public OfdEditSession SetPreferences(CT_VPreferences? preferences, CT_Permission? permissions)
+    {
+        if (preferences is not null) OfdPreferencesEditor.SetVPreferencesCore(_map, preferences);
+        if (permissions is not null) OfdPreferencesEditor.SetPermissionsCore(_map, permissions);
+        return this;
+    }
+    /// <summary>移除文档视图首选项。</summary>
+    public OfdEditSession RemoveVPreferences()
+    {
+        OfdPreferencesEditor.RemoveVPreferencesCore(_map);
+        return this;
+    }
+    /// <summary>移除文档权限声明。</summary>
+    public OfdEditSession RemovePermissions()
+    {
+        OfdPreferencesEditor.RemovePermissionsCore(_map);
+        return this;
+    }
 
     // ── 落盘 ─────────────────────────────────────────────────────
 

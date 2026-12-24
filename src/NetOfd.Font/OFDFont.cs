@@ -1,15 +1,14 @@
-using SkiaSharp;
+using NetOfd.Font.Managed;
 
 namespace NetOfd.Font;
 
 /// <summary>
-/// OFD 字体描述，使用 SkiaSharp 进行跨平台字体度量。
+/// OFD 字体描述，使用纯托管字体度量（cmap + hmtx，零 SkiaSharp / 零平台 API）。
 /// 对应 Java: org.ofdrw.font.Font
 /// </summary>
 public class OFDFont : IDisposable
 {
     private bool _disposed;
-    private SKTypeface? _typeface;
 
     // ── 基本属性 ─────────────────────────────────────────────
     /// <summary>字体名称（用于 OFD FontName 属性）</summary>
@@ -28,7 +27,14 @@ public class OFDFont : IDisposable
     public bool IsBuiltIn { get; }
 
     /// <summary>可打印 ASCII 字符宽度比例表（字符宽/字体大小）</summary>
-    private float[]? _asciiWidthMap;
+    private readonly float[]? _asciiWidthMap;
+
+    // 纯托管度量器（延迟构造）：显式字体文件 > 系统字体文件 > 内置思源字体
+    private FontMetrics? _metrics;
+    private bool _metricsTried;
+    private static FontMetrics? _builtInSansMetrics;
+    private static FontMetrics? _builtInSerifMetrics;
+    private static readonly object BuiltInSync = new();
 
     // ── 构造 ─────────────────────────────────────────────────
 
@@ -51,7 +57,7 @@ public class OFDFont : IDisposable
     }
 
     /// <summary>
-    /// 使用字体名 / 字体族名创建（无字体文件，度量走系统字体回退）。
+    /// 使用字体名 / 字体族名创建（无字体文件，度量走系统字体/内置思源字体回退）。
     /// 对应 Java: <c>new Font(ctFont.getFontName(), ctFont.getFamilyName())</c>。
     /// <para>若 <paramref name="fontName"/> 命中内置字体枚举（如 "Times New Roman"），
     /// 则自动套用该字体的可打印 ASCII 宽度表以保证度量一致（对齐 Java 对 Times New Roman 的特判）。</para>
@@ -83,49 +89,85 @@ public class OFDFont : IDisposable
             return _asciiWidthMap[c - 32];
         }
 
-        // 中文和其他 Unicode 字符：使用 SkiaSharp 测量或返回默认值
-        if (c > 127)
+        // 中文和其他 Unicode 字符：使用纯托管字体度量（cmap+hmtx）
+        return (float)GetMeasuredRatio(c);
+    }
+
+    /// <summary>纯托管测量单字符宽度比例；失败时按中文/非中文给保守回退值。</summary>
+    private double GetMeasuredRatio(char c)
+    {
+        var metrics = EnsureMetrics();
+        if (metrics is not null)
         {
-            // 中文字符通常为全宽（1.0 em）
-            if (c >= 0x4E00 && c <= 0x9FFF) return 1.0f;
-            if (c >= 0x3000 && c <= 0x303F) return 1.0f;
-            if (c >= 0xFF00 && c <= 0xFFEF) return 1.0f;
+            double ratio = metrics.GetAdvanceRatio(c);
+            // cmap 缺字时 GetAdvanceRatio 回退 0.5；此时对 CJK 仍按全宽更符合 OFD 排版习惯
+            if (ratio > 0) return ratio;
         }
-
-        return MeasureCharWidth(c);
+        if (c >= 0x4E00 && c <= 0x9FFF) return 1.0;
+        if (c >= 0x3000 && c <= 0x303F) return 1.0;
+        if (c >= 0xFF00 && c <= 0xFFEF) return 1.0;
+        return 0.5;
     }
 
-    /// <summary>
-    /// 使用 SkiaSharp 测量字符宽度（会触发字体加载，有性能开销）
-    /// </summary>
-    private float MeasureCharWidth(char c)
+    private FontMetrics? EnsureMetrics()
     {
-        EnsureTypeface();
-        if (_typeface is null) return 0.5f;
+        if (_metrics is not null) return _metrics;
+        if (_metricsTried) return null;
+        _metricsTried = true;
 
-        using var paint = new SKPaint
-        {
-            Typeface = _typeface,
-            TextSize = 1000f, // 使用大字号以提高精度
-            IsAntialias = false
-        };
-
-        float width = paint.MeasureText(c.ToString());
-        return width / 1000f;
-    }
-
-    private void EnsureTypeface()
-    {
-        if (_typeface is not null) return;
-
+        // 1) 显式字体文件
         if (!string.IsNullOrEmpty(FontFilePath) && File.Exists(FontFilePath))
         {
-            _typeface = SKTypeface.FromFile(FontFilePath);
+            _metrics = TryMetricsFromFile(FontFilePath);
+            if (_metrics is not null) return _metrics;
         }
-        else
+
+        // 2) 系统字体（按文件名定位，遵循 NETOFD_FONTS → 应用 fonts/ → 系统目录）
+        string? systemPath = EnvFont.FindFontFile(FamilyName);
+        if (!string.IsNullOrEmpty(systemPath))
         {
-            // 尝试系统字体
-            _typeface = SKTypeface.FromFamilyName(FamilyName);
+            _metrics = TryMetricsFromFile(systemPath);
+            if (_metrics is not null) return _metrics;
+        }
+
+        // 3) 内置思源字体兜底（按族名是否衬线选择）
+        bool serif = FamilyName.Contains("Serif", StringComparison.OrdinalIgnoreCase)
+                     || FamilyName.Contains("宋", StringComparison.Ordinal)
+                     || FamilyName.Contains("Song", StringComparison.OrdinalIgnoreCase);
+        _metrics = GetBuiltInMetrics(serif);
+        return _metrics;
+    }
+
+    private static FontMetrics? TryMetricsFromFile(string path)
+    {
+        try
+        {
+            var font = SfntFont.Parse(File.ReadAllBytes(path));
+            return FontMetrics.TryCreate(font);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static FontMetrics? GetBuiltInMetrics(bool serif)
+    {
+        lock (BuiltInSync)
+        {
+            ref FontMetrics? field = ref serif ? ref _builtInSerifMetrics : ref _builtInSansMetrics;
+            if (field is not null) return field;
+            byte[]? bytes = serif ? EmbeddedFonts.SerifBytes : EmbeddedFonts.SansBytes;
+            if (bytes is null) return null;
+            try
+            {
+                field = FontMetrics.TryCreate(SfntFont.Parse(bytes));
+            }
+            catch
+            {
+                field = null;
+            }
+            return field;
         }
     }
 
@@ -148,8 +190,6 @@ public class OFDFont : IDisposable
     {
         if (!_disposed)
         {
-            _typeface?.Dispose();
-            _typeface = null;
             _disposed = true;
         }
         GC.SuppressFinalize(this);

@@ -4,7 +4,7 @@ using NetOfd.Core.BasicStructure.PageObj.Layer;
 using LT = NetOfd.Core.BasicStructure.PageObj.Layer.LayerType;
 using NetOfd.Reader;
 using NetOfd.Reader.Model;
-using SkiaSharp;
+using NetOfd.Converter.ManagedSkia;
 using System.Diagnostics;
 
 var ofd = @"D:/ofd-fixtures-main/testdata/ofdrw/999_test.ofd";

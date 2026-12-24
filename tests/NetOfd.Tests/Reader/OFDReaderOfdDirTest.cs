@@ -14,7 +14,7 @@ namespace NetOfd.Tests.Reader;
 /// </summary>
 public class OFDReaderOfdDirTest
 {
-    private const string Res = "E:/电子病历/ofdrw-master/ofdrw-reader/src/test/resources";
+    private static string Res => TestCorpus.ReaderRes;
 
     private static bool Has(string name) => File.Exists(Path.Combine(Res, name));
 
@@ -23,7 +23,7 @@ public class OFDReaderOfdDirTest
     [Fact]
     public void GetOfdDir_ShouldReturnNonNullContainer()
     {
-        if (!Has("helloworld.ofd")) { Assert.True(true, "Java 测试资源不存在，跳过。"); return; }
+        if (!Has("helloworld.ofd")) Assert.Skip($"[CORPUS-SKIP] Java 测试资源 helloworld.ofd 不存在");
         using var reader = Open("helloworld.ofd");
 
         OFDDir ofdDir = reader.GetOfdDir();
@@ -39,7 +39,7 @@ public class OFDReaderOfdDirTest
     [Fact]
     public void GetOfdDir_GetDocByIndex0_ShouldMatchCurrentDocDir()
     {
-        if (!Has("SESV4SignDoc.ofd")) { Assert.True(true, "Java 测试资源不存在，跳过。"); return; }
+        if (!Has("SESV4SignDoc.ofd")) Assert.Skip($"[CORPUS-SKIP] Java 测试资源 SESV4SignDoc.ofd 不存在");
         using var reader = Open("SESV4SignDoc.ofd");
 
         OFDDir ofdDir = reader.GetOfdDir();

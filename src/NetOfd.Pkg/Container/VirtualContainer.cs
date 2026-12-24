@@ -1,4 +1,5 @@
 using System.IO;
+using System.Linq;
 using System.IO.Compression;
 using System.Text;
 using System.Xml.Linq;
@@ -25,15 +26,81 @@ public class VirtualContainer : IDisposable
     // ── 父容器 ──────────────────────────────────────────────
     public VirtualContainer? Parent { get; internal set; }
 
+    /// <summary>
+    /// 全局路径兼容策略（P1-正确率）。默认宽松保持历史行为；
+    /// 设为 <see cref="NetOfd.Core.OfdCompatibilityOptions.Strict"/> 启用严格模式。
+    /// </summary>
+    private static NetOfd.Core.OfdCompatibilityOptions s_compatibility
+        = NetOfd.Core.OfdCompatibilityOptions.Default;
+    // P1-F：策略切换版本号。已打开的容器在访问缓存前比对版本，
+    // 发现变化就按新比较器重建字典，避免"改了静态策略但存量对象仍是旧比较器"。
+    private static int s_compatibilityVersion;
+    /// <summary>兼容策略切换版本号（供跨程序集的资源缓存失效判断，P1-F）。</summary>
+    public static int CompatibilityVersion => System.Threading.Volatile.Read(ref s_compatibilityVersion);
+    public static NetOfd.Core.OfdCompatibilityOptions Compatibility
+    {
+        get => System.Threading.Volatile.Read(ref s_compatibility);
+        set
+        {
+            if (value is null) throw new System.ArgumentNullException(nameof(value));
+            if (ReferenceEquals(System.Threading.Volatile.Read(ref s_compatibility), value)) return;
+            System.Threading.Volatile.Write(ref s_compatibility, value);
+            System.Threading.Interlocked.Increment(ref s_compatibilityVersion);
+        }
+    }
+
+    /// <summary>
+    /// 按兼容策略解析字典键：严格模式先精确匹配；宽松回退可检测大小写歧义。
+    /// </summary>
+    private static bool TryResolve<T>(Dictionary<string, T> map, string key, out T value)
+    {
+        var opt = Compatibility;
+        // 1) 先用策略比较器精确查找（宽松字典下即历史行为）。
+        if (map.TryGetValue(key, out value!))
+            return true;
+
+        // 2) 严格模式未命中：按配置决定是否做大小写回退。
+        if (opt.PathComparison != StringComparison.Ordinal || !opt.EnableCaseInsensitiveFallback)
+        {
+            value = default!;
+            return false;
+        }
+
+        var matches = map.Keys
+            .Where(k => string.Equals(k, key, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        if (matches.Count == 0)
+        {
+            value = default!;
+            return false;
+        }
+        if (matches.Count > 1 && opt.RejectAmbiguousCaseInsensitiveMatch)
+            throw new InvalidOperationException(
+                $"包内路径「{key}」大小写回退命中多个条目（{string.Join(", ", matches)}），无法确定目标文件");
+
+        value = map[matches[0]];
+        return true;
+    }
+
     // ── 缓存层 ──────────────────────────────────────────────
+    /// <summary>按当前兼容策略选取字典比较器（严格模式区分大小写）。</summary>
+    private static StringComparer PathComparer => Compatibility.PathComparison switch
+    {
+        StringComparison.Ordinal => StringComparer.Ordinal,
+        _ => StringComparer.OrdinalIgnoreCase,
+    };
+
     /// <summary>XML 文件缓存：文件名 → XElement</summary>
-    protected readonly Dictionary<string, XElement> FileCache = new(StringComparer.OrdinalIgnoreCase);
+    protected Dictionary<string, XElement> FileCache;
 
     /// <summary>子目录缓存：目录名 → VirtualContainer</summary>
-    protected readonly Dictionary<string, VirtualContainer> DirCache = new(StringComparer.OrdinalIgnoreCase);
+    protected Dictionary<string, VirtualContainer> DirCache;
 
     /// <summary>二进制文件缓存：文件名 → 字节数组</summary>
-    protected readonly Dictionary<string, byte[]> RawFiles = new(StringComparer.OrdinalIgnoreCase);
+    protected Dictionary<string, byte[]> RawFiles;
+
+    // P1-F：本容器缓存字典创建时所依据的兼容策略版本
+    private int _cacheVersion;
 
     // ── 磁盘路径（解包后的临时路径，读取时使用）─────────────
     internal string? PhysicalPath { get; set; }
@@ -42,6 +109,25 @@ public class VirtualContainer : IDisposable
     {
         Name = name;
         PhysicalPath = physicalPath;
+        _cacheVersion = CompatibilityVersion;
+        FileCache = new(PathComparer);
+        DirCache = new(PathComparer);
+        RawFiles = new(PathComparer);
+    }
+
+    /// <summary>
+    /// P1-F：若全局兼容策略已切换，按新比较器重建本容器的三个缓存字典并保留全部条目。
+    /// 数据不丢，仅键的比较语义随策略更新；对每个公开缓存入口调用。
+    /// </summary>
+    private void EnsureCacheComparerCurrent()
+    {
+        if (_cacheVersion == CompatibilityVersion) return;
+        var version = CompatibilityVersion;
+        var comparer = PathComparer;
+        FileCache = new Dictionary<string, XElement>(FileCache, comparer);
+        DirCache = new Dictionary<string, VirtualContainer>(DirCache, comparer);
+        RawFiles = new Dictionary<string, byte[]>(RawFiles, comparer);
+        _cacheVersion = version;
     }
 
     // ────────────────────────────────────────────────────────
@@ -51,6 +137,7 @@ public class VirtualContainer : IDisposable
     /// <summary>向容器写入 XElement（XML 文件）</summary>
     public void PutFile(string fileName, XElement element)
     {
+        EnsureCacheComparerCurrent();
         FileCache[fileName] = element;
     }
 
@@ -70,7 +157,8 @@ public class VirtualContainer : IDisposable
     /// <summary>获取 XML 文件（优先缓存，其次从磁盘读取）</summary>
     public XElement? GetFile(string fileName)
     {
-        if (FileCache.TryGetValue(fileName, out var cached))
+        EnsureCacheComparerCurrent();
+        if (TryResolve(FileCache, fileName, out var cached))
             return cached;
 
         if (PhysicalPath is not null)
@@ -89,7 +177,8 @@ public class VirtualContainer : IDisposable
     /// <summary>检查 XML 文件是否存在</summary>
     public bool FileExists(string fileName)
     {
-        if (FileCache.ContainsKey(fileName)) return true;
+        EnsureCacheComparerCurrent();
+        if (TryResolve(FileCache, fileName, out _)) return true;
         if (PhysicalPath is not null)
             return File.Exists(Path.Combine(PhysicalPath, fileName));
         return false;
@@ -101,6 +190,7 @@ public class VirtualContainer : IDisposable
     /// </summary>
     public void DeleteFile(string fileName)
     {
+        EnsureCacheComparerCurrent();
         FileCache.Remove(fileName);
         RawFiles.Remove(fileName);
         if (PhysicalPath is not null)
@@ -124,12 +214,14 @@ public class VirtualContainer : IDisposable
     /// <summary>写入二进制文件（图片/字体等）</summary>
     public void AddRaw(string fileName, byte[] data)
     {
+        EnsureCacheComparerCurrent();
         RawFiles[fileName] = data;
     }
 
     /// <summary>写入二进制文件（从 Stream）</summary>
     public void AddRaw(string fileName, Stream stream)
     {
+        EnsureCacheComparerCurrent();
         using var ms = new MemoryStream();
         stream.CopyTo(ms);
         RawFiles[fileName] = ms.ToArray();
@@ -138,7 +230,8 @@ public class VirtualContainer : IDisposable
     /// <summary>获取二进制文件字节</summary>
     public byte[]? GetRaw(string fileName)
     {
-        if (RawFiles.TryGetValue(fileName, out var data))
+        EnsureCacheComparerCurrent();
+        if (TryResolve(RawFiles, fileName, out var data))
             return data;
 
         if (PhysicalPath is not null)
@@ -157,7 +250,8 @@ public class VirtualContainer : IDisposable
     /// <summary>获取或创建子目录</summary>
     public VirtualContainer ObtainContainer(string dirName)
     {
-        if (DirCache.TryGetValue(dirName, out var existing))
+        EnsureCacheComparerCurrent();
+        if (TryResolve(DirCache, dirName, out var existing))
             return existing;
 
         string? childPhysicalPath = PhysicalPath is not null
@@ -181,7 +275,8 @@ public class VirtualContainer : IDisposable
     /// <summary>检查子目录是否存在</summary>
     public bool DirExists(string dirName)
     {
-        if (DirCache.ContainsKey(dirName)) return true;
+        EnsureCacheComparerCurrent();
+        if (TryResolve(DirCache, dirName, out _)) return true;
         if (PhysicalPath is not null)
             return Directory.Exists(Path.Combine(PhysicalPath, dirName));
         return false;
@@ -190,7 +285,8 @@ public class VirtualContainer : IDisposable
     /// <summary>获取子目录（不存在则返回 null）</summary>
     public VirtualContainer? GetContainer(string dirName)
     {
-        if (DirCache.TryGetValue(dirName, out var c)) return c;
+        EnsureCacheComparerCurrent();
+        if (TryResolve(DirCache, dirName, out var c)) return c;
         if (PhysicalPath is not null)
         {
             string path = Path.Combine(PhysicalPath, dirName);
@@ -253,6 +349,7 @@ public class VirtualContainer : IDisposable
     /// </summary>
     private void HydrateFromPhysical()
     {
+        EnsureCacheComparerCurrent();
         if (PhysicalPath is null || !Directory.Exists(PhysicalPath)) return;
 
         foreach (var filePath in Directory.EnumerateFiles(PhysicalPath))
@@ -279,6 +376,7 @@ public class VirtualContainer : IDisposable
 
     internal void WriteToZip(ZipArchive zip, string prefix)
     {
+        EnsureCacheComparerCurrent();
         // 先补全磁盘上尚未进入缓存的文件/子目录（编辑模式从既有 OFD 续写时必需）
         HydrateFromPhysical();
 

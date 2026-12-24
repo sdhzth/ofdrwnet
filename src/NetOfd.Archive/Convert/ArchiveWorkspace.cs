@@ -25,30 +25,36 @@ public sealed class ArchiveWorkspace : IDisposable
     private readonly Dictionary<string, XDocument> _xml;
     private bool _disposed;
 
-    public ArchiveWorkspace(string ofdPath)
+    private readonly NetOfd.Core.OfdInputOptions? _options;
+
+    public ArchiveWorkspace(string ofdPath, NetOfd.Core.OfdInputOptions? options = null)
     {
+        _options = options;
         _entries = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
         _xml = new Dictionary<string, XDocument>(StringComparer.OrdinalIgnoreCase);
-        LoadZip(File.ReadAllBytes(ofdPath));
+        LoadZip(ofdPath);
     }
 
-    public ArchiveWorkspace(byte[] ofdBytes)
+    public ArchiveWorkspace(byte[] ofdBytes, NetOfd.Core.OfdInputOptions? options = null)
     {
+        _options = options;
         _entries = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
         _xml = new Dictionary<string, XDocument>(StringComparer.OrdinalIgnoreCase);
         LoadZip(ofdBytes);
     }
 
-    private void LoadZip(byte[] bytes)
+    private void LoadZip(string ofdPath)
+        => LoadEntries(NetOfd.Core.OfdZipGuard.ReadAll(ofdPath, _options));
+
+    private void LoadZip(byte[] ofdBytes)
+        => LoadEntries(NetOfd.Core.OfdZipGuard.ReadAll(ofdBytes, _options));
+
+    private void LoadEntries(IReadOnlyDictionary<string, byte[]> entries)
     {
-        using var ms = new MemoryStream(bytes);
-        using var zip = new ZipArchive(ms, ZipArchiveMode.Read);
-        foreach (var entry in zip.Entries)
+        foreach (var entry in entries)
         {
-            if (entry.FullName.EndsWith("/")) continue;
-            using var buf = new MemoryStream();
-            using (var s = entry.Open()) s.CopyTo(buf);
-            _entries[ArchiveContext.Normalize(entry.FullName)] = buf.ToArray();
+            if (entry.Key.EndsWith("/")) continue;
+            _entries[ArchiveContext.Normalize(entry.Key)] = entry.Value;
         }
     }
 

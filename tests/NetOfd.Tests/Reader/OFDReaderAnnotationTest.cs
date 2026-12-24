@@ -13,14 +13,14 @@ namespace NetOfd.Tests.Reader;
 /// </summary>
 public class OFDReaderAnnotationTest
 {
-    private const string ReaderRes = "E:/电子病历/ofdrw-master/ofdrw-reader/src/test/resources";
-    private const string LayoutRes = "E:/电子病历/ofdrw-master/ofdrw-layout/src/test/resources";
+    private static string ReaderRes => TestCorpus.ReaderRes;
+    private static string LayoutRes => TestCorpus.LayoutRes;
 
     private static bool Has(string file) => File.Exists(file);
 
     private static void SkipIfMissing(string file)
     {
-        if (!Has(file)) Assert.True(true, $"Java 测试资源 {file} 不存在，跳过。");
+        if (!Has(file)) Assert.Skip($"[CORPUS-SKIP] Java 测试资源 {file} 不存在");
     }
 
     // ── 发票示例.ofd：Annotations.xml 在 Doc_0/Annots/，FileLoc 相对 Annotations.xml 目录 ──

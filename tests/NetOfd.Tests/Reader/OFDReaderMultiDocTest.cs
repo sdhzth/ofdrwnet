@@ -21,7 +21,7 @@ namespace NetOfd.Tests.Reader;
 /// </summary>
 public class OFDReaderMultiDocTest
 {
-    private const string Res = "E:/电子病历/ofdrw-master/ofdrw-reader/src/test/resources";
+    private static string Res => TestCorpus.ReaderRes;
 
     private const string TextDoc1 = "第二文档：Reader 文档切换验证";
 
@@ -118,7 +118,7 @@ public class OFDReaderMultiDocTest
     [Fact]
     public void MultiDocOfd_ShouldContainTwoDocBodies()
     {
-        if (MultiDocPath is null) { Assert.True(true, "Java 测试资源不存在，跳过。"); return; }
+        if (MultiDocPath is null) Assert.Skip($"[CORPUS-SKIP] Java 测试资源不存在");
         using var reader = new OFDReader(MultiDocPath);
 
         var bodies = reader.GetOfd().GetDocBodies();
@@ -130,7 +130,7 @@ public class OFDReaderMultiDocTest
     [Fact]
     public void CdDoc_ToSecondDoc_ShouldSwitchAllState()
     {
-        if (MultiDocPath is null) { Assert.True(true, "Java 测试资源不存在，跳过。"); return; }
+        if (MultiDocPath is null) Assert.Skip($"[CORPUS-SKIP] Java 测试资源不存在");
         using var reader = new OFDReader(MultiDocPath);
 
         // 初始：第一个 DocBody（Doc_0）
@@ -152,7 +152,7 @@ public class OFDReaderMultiDocTest
     [Fact]
     public void CdDefaultDoc_ShouldReturnToFirstDoc()
     {
-        if (MultiDocPath is null) { Assert.True(true, "Java 测试资源不存在，跳过。"); return; }
+        if (MultiDocPath is null) Assert.Skip($"[CORPUS-SKIP] Java 测试资源不存在");
         using var reader = new OFDReader(MultiDocPath);
 
         reader.CdDoc(1);
@@ -167,7 +167,7 @@ public class OFDReaderMultiDocTest
     [Fact]
     public void GetDoc_IsReadOnly_ShouldNotSwitchCurrentDoc()
     {
-        if (MultiDocPath is null) { Assert.True(true, "Java 测试资源不存在，跳过。"); return; }
+        if (MultiDocPath is null) Assert.Skip($"[CORPUS-SKIP] Java 测试资源不存在");
         using var reader = new OFDReader(MultiDocPath);
 
         // 只读获取文档 1：返回其 Document，但当前文档仍为 Doc_0
@@ -180,9 +180,42 @@ public class OFDReaderMultiDocTest
     }
 
     [Fact]
+    public void P1E_WarmedPageCache_ShouldBeInvalidatedOnCdDoc()
+    {
+        if (MultiDocPath is null) Assert.Skip($"[CORPUS-SKIP] Java 测试资源不存在");
+        using var reader = new OFDReader(MultiDocPath);
+        // 预热 doc0 的页 XML 缓存，再切换文档；GetPage 不得命中旧文档的同序号页。
+        Assert.True(reader.WarmUpPageXml() > 0);
+        var doc0Page = reader.GetPage(0);
+        Assert.NotNull(doc0Page);
+        Assert.Contains("你好呀", doc0Page!.Element.ToString());
+
+        reader.CdDoc(1);
+        var doc1Page = reader.GetPage(0);
+        Assert.NotNull(doc1Page);
+        Assert.Contains(TextDoc1, doc1Page!.Element.ToString());
+        Assert.DoesNotContain("你好呀", doc1Page.Element.ToString());
+
+        // 切回 doc0 后重新解析也应拿回原文档内容
+        reader.CdDefaultDoc();
+        Assert.Contains("你好呀", reader.GetPage(0)!.Element.ToString());
+    }
+
+    [Fact]
+    public void P1E_GetDoc_ShouldPreserveWarmedPageCache()
+    {
+        if (MultiDocPath is null) Assert.Skip($"[CORPUS-SKIP] Java 测试资源不存在");
+        using var reader = new OFDReader(MultiDocPath);
+        Assert.True(reader.WarmUpPageXml() > 0);
+        // 只读 GetDoc(1) 不应破坏当前文档的预热缓存（内容仍为 doc0）
+        _ = reader.GetDoc(1);
+        Assert.Contains("你好呀", reader.GetPage(0)!.Element.ToString());
+    }
+
+    [Fact]
     public void CdDoc_OutOfRange_ShouldThrowAndKeepState()
     {
-        if (MultiDocPath is null) { Assert.True(true, "Java 测试资源不存在，跳过。"); return; }
+        if (MultiDocPath is null) Assert.Skip($"[CORPUS-SKIP] Java 测试资源不存在");
         using var reader = new OFDReader(MultiDocPath);
 
         Assert.Throws<BadOFDException>(() => reader.CdDoc(2));

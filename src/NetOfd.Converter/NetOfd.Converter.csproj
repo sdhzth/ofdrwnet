@@ -11,7 +11,6 @@
     <NoWarn>$(NoWarn);NU5104</NoWarn>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="SkiaSharp" />
     <PackageReference Include="UglyToad.PdfPig" />
   </ItemGroup>
   <ItemGroup>

@@ -2,7 +2,7 @@ using NetOfd.Converter;
 using NetOfd.Core.PageDescription.Color;
 using NetOfd.Layout;
 using NetOfd.Layout.Element;
-using SkiaSharp;
+using NetOfd.Converter.ManagedSkia;
 using System;
 using System.IO;
 using System.Linq;

@@ -1,9 +1,9 @@
+using NetOfd.Core.Rendering;
 using NetOfd.Converter;
 using NetOfd.Core.PageDescription;
 using NetOfd.Core.PageDescription.Font;
 using NetOfd.Core.Resources;
 using NetOfd.Reader;
-using SkiaSharp;
 using System.Linq;
 using Xunit;
 
@@ -92,7 +92,7 @@ public class NetOfdRoundTripTest
         using var maker = new OfdImageMaker(SamplePath());
         Assert.Equal(2, maker.PageCount);
 
-        var opts = new ConverterOptions { PPM = 8, Background = SKColors.White };
+        var opts = new ConverterOptions { PPM = 8, Background = new RasterColor(255, 255, 255, 255) };
         int totalNonWhite = 0;
 
         for (int i = 0; i < maker.PageCount; i++)
@@ -111,9 +111,7 @@ public class NetOfdRoundTripTest
             if (i == 0)
             {
                 string outPath = Path.Combine(AppContext.BaseDirectory, "render_dotnet_page0.png");
-                using var img = SKImage.FromBitmap(bmp);
-                using var data = img.Encode(SKEncodedImageFormat.Png, 100);
-                File.WriteAllBytes(outPath, data.ToArray());
+                File.WriteAllBytes(outPath, ManagedPngEncoder.Encode(bmp));
             }
         }
 
@@ -122,19 +120,15 @@ public class NetOfdRoundTripTest
     }
 
     /// <summary>统计位图中非白（R/G/B 任一 &lt; 250）像素数量。</summary>
-    private static int CountNonWhite(SKBitmap bmp)
+    private static int CountNonWhite(RasterBitmap bmp)
     {
         int count = 0;
-        using var pix = bmp.PeekPixels();
-        var info = pix.Info;
-        for (int y = 0; y < info.Height; y++)
-        {
-            for (int x = 0; x < info.Width; x++)
+        for (int y = 0; y < bmp.Height; y++)
+            for (int x = 0; x < bmp.Width; x++)
             {
-                var c = pix.GetPixelColor(x, y);
+                var c = bmp.GetPixel(x, y);
                 if (c.Red < 250 || c.Green < 250 || c.Blue < 250) count++;
             }
-        }
         return count;
     }
 }
