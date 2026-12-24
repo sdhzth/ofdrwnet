@@ -25,37 +25,39 @@ internal sealed class ManagedSkiaFontEngine
     public static Face? GetFace(SKTypeface? typeface)
     {
         string key = typeface?.FamilyName ?? "Sans";
+        // 整个解析过程持锁：避免并发测试/渲染时重复解析 17MB TTC，
+        // 并防止 Dictionary 无锁写入导致的静默缓存损坏。
         lock (Sync)
         {
             if (Cache.TryGetValue(key, out var cached)) return cached;
-        }
-        byte[]? data = typeface?.FontBytes ?? FindFont(key);
-        Face? face = null;
-        if (data is not null)
-        {
-            try
+            byte[]? data = typeface?.FontBytes ?? FindFont(key);
+            Face? face = null;
+            if (data is not null)
             {
-                var font = SfntFont.Parse(data);
-                var cmap = CmapTable.Parse(font);
-                bool isCff = font.Has("CFF ") || font.Has("CFF2");
-                face = new Face
+                try
                 {
-                    Font = font,
-                    Cmap = cmap,
-                    Outline = font.IsTrueType && !font.Has("CFF2")
-                        ? new GlyfOutliner(font)
-                        : new CffOutliner(font, cmap, font.Has("CFF2") ? new Dictionary<string, double>() : null),
-                    IsCff = isCff,
-                    UnitsPerEm = font.UnitsPerEm > 0 ? font.UnitsPerEm : 1000
-                };
+                    var font = SfntFont.Parse(data);
+                    var cmap = CmapTable.Parse(font);
+                    bool isCff = font.Has("CFF ") || font.Has("CFF2");
+                    face = new Face
+                    {
+                        Font = font,
+                        Cmap = cmap,
+                        Outline = font.IsTrueType && !font.Has("CFF2")
+                            ? new GlyfOutliner(font)
+                            : new CffOutliner(font, cmap, font.Has("CFF2") ? new Dictionary<string, double>() : null),
+                        IsCff = isCff,
+                        UnitsPerEm = font.UnitsPerEm > 0 ? font.UnitsPerEm : 1000
+                    };
+                }
+                catch
+                {
+                    face = null;
+                }
             }
-            catch
-            {
-                face = null;
-            }
+            Cache[key] = face;
+            return face;
         }
-        lock (Sync) Cache[key] = face;
-        return face;
     }
 
     private static byte[]? FindFont(string family)

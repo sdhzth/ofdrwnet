@@ -71,8 +71,6 @@ public sealed class GraphicLevelCompiler : IGraphicPageCompilerBackend
                 if (obj is null || !obj.Visible || obj.Alpha is not null && obj.Alpha < 255) return null;
                 if (obj.DrawParam is not null) return null;
                 var m = ToRasterMatrix(obj, ppm);
-                if (Environment.GetEnvironmentVariable("NETOFD_DIAG") == "1")
-                    Console.Error.WriteLine($"[DIAG-OBJ] fonts={_fonts?.Name ?? "null"} type={obj.GetType().Name} visible={obj.Visible} drawParam={obj.DrawParam is not null}");
                 switch (obj)
                 {
                     case CTPath path:
@@ -89,8 +87,6 @@ public sealed class GraphicLevelCompiler : IGraphicPageCompilerBackend
                 }
             }
         }
-        if (Environment.GetEnvironmentVariable("NETOFD_DIAG") == "1")
-            Console.Error.WriteLine($"[DIAG-RET] fonts={_fonts?.Name ?? "null"} cmds={commands.Count}");
         return new RasterPage
         {
             Width = src.WidthMm, Height = src.HeightMm, Dpi = options.Dpi,
@@ -248,8 +244,6 @@ public sealed class GraphicLevelCompiler : IGraphicPageCompilerBackend
             {
                 if (string.IsNullOrEmpty(code.Text)) continue;
                 var run = _fonts.Shape(new FontKey(family, style), code.Text, sizeMm);
-                if (Environment.GetEnvironmentVariable("NETOFD_DIAG") == "1")
-                    Console.Error.WriteLine($"[DIAG] family={family} style={style} text={code.Text} run={(run is null ? "null" : run.Glyphs.Sum(g => g.Segments.Count).ToString())} size={sizeMm}");
                 if (run is null) return false; // 后端不支持：回退整页位图，保证正确
                 double penX = code.X;
                 double penY = code.Y;
@@ -265,8 +259,6 @@ public sealed class GraphicLevelCompiler : IGraphicPageCompilerBackend
                     penX += glyph.Advance;
                 }
             }
-            if (Environment.GetEnvironmentVariable("NETOFD_DIAG") == "1")
-                Console.Error.WriteLine($"[DIAG-ANY] any={any} cmds={commands.Count}");
             if (any) return true;
         }
         if (_fonts is not null && text.GetCGTransforms().Count > 0) return false;

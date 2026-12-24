@@ -87,8 +87,6 @@ jobs:
       # xUnit v3 测试项目是独立可执行文件（MTP），直接运行测试宿主最稳。
       - name: Test
         shell: bash
-        env:
-          NETOFD_DIAG: '1'
         run: dotnet tests/NetOfd.Tests/bin/Release/net10.0/NetOfd.Tests.dll -nologo
 
       - name: Pack
