@@ -157,11 +157,13 @@ public static class OfdFontCache
         }
 
         // 候选链：FamilyName/FontName 原名 → 别名展开 → 中文字体兜底。
+        // 对中文字体候选额外校验「中」字字形，防止精简系统上的同名假命中（如 GitHub
+        // Windows runner 的 SimHei 只有拉丁字形）挡住内置思源 OTF 兜底。
         if (resolved is null && ctFont is not null)
-            foreach (var name in BuildCandidates(ctFont))
+            foreach (var (name, chineseCandidate) in BuildCandidates(ctFont))
             {
                 var tf = Resolve(name, style);
-                if (tf is not null)
+                if (tf is not null && (!chineseCandidate || HasChineseGlyph(tf)))
                 {
                     resolved = tf;
                     break;
@@ -176,8 +178,8 @@ public static class OfdFontCache
         return _resolvedCache.GetOrAdd(key, _ => resolved);
     }
 
-    /// <summary>构造候选字体名链（去重、保序）。</summary>
-    private static IEnumerable<string> BuildCandidates(CT_Font ctFont)
+    /// <summary>构造候选字体名链（去重、保序），并标注是否为中文字体候选。</summary>
+    private static IEnumerable<(string Name, bool ChineseCandidate)> BuildCandidates(CT_Font ctFont)
     {
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var raw in new[] { ctFont.FamilyName, ctFont.FontName })
@@ -185,14 +187,37 @@ public static class OfdFontCache
             if (string.IsNullOrWhiteSpace(raw)) continue;
             foreach (var cand in Expand(raw.Trim()))
             {
-                if (seen.Add(cand)) yield return cand;
+                if (seen.Add(cand)) yield return (cand, IsChineseFontCandidate(cand));
             }
         }
         // 中文字体兜底链（中文 Windows 必有；Linux 需装有中文字体方可，全部落空才回 Default）
         foreach (var fallback in new[] { "SimSun", "宋体", "Microsoft YaHei", "微软雅黑" })
         {
-            if (seen.Add(fallback)) yield return fallback;
+            if (seen.Add(fallback)) yield return (fallback, true);
         }
+    }
+
+    /// <summary>判断候选名是否指向中文字体（中文名或已知中文字体别名）。</summary>
+    private static bool IsChineseFontCandidate(string name)
+    {
+        foreach (var ch in name)
+            if (ch > 0x7F) return true;
+        return name.Contains("Kai", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("Sim", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("Fang", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("Song", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("Hei", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("YaHei", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("LiSu", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("YouYuan", StringComparison.OrdinalIgnoreCase)
+            || name.StartsWith("ST", StringComparison.OrdinalIgnoreCase)
+            || Aliases.ContainsKey(name);
+    }
+
+    private static bool HasChineseGlyph(SKTypeface tf)
+    {
+        var glyphs = tf.GetGlyphs("中");
+        return glyphs.Length > 0 && glyphs[0] != 0;
     }
 
     /// <summary>展开单个字体名：原名 + 别名表中的系统字体族名。</summary>

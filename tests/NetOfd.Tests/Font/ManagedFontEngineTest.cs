@@ -73,6 +73,7 @@ public class ManagedFontEngineTest
         var font = SfntFont.Parse(ReadCandara());
         var cmap = CmapTable.Parse(font);
         var glyf = new GlyfOutliner(font);
+        bool hasOffCurve = false;
         foreach (char c in "Aag0")
         {
             ushort gid = cmap.GlyphIndex(c);
@@ -82,8 +83,10 @@ public class ManagedFontEngineTest
             Assert.True(glyph.Advance > 0, $"字符 '{c}' advance 应正数");
             Assert.Equal(glyph.ContourEnds[^1] + 1, glyph.Points.Count);
             Assert.Contains(glyph.Points, p => p.OnCurve);
-            Assert.Contains(glyph.Points, p => !p.OnCurve);
+            hasOffCurve |= glyph.Points.Any(p => !p.OnCurve);
         }
+        // 纯直线字形（如某些字体的 A/0）可全为 on-curve，只要求整份字体存在二次曲线控制点。
+        Assert.True(hasOffCurve, "字体应含至少一个 off-curve 控制点");
     }
 
     [Fact]

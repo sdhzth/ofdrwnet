@@ -103,7 +103,10 @@ public static class OfdPageSubsetWriter
         if (seen.Any(i => i >= all.Count))
             throw new ArgumentOutOfRangeException(nameof(pageIndexes), $"页码越界（共 {all.Count} 页）");
 
-        var docDir = Path.GetDirectoryName(docPath.Replace('/', '\\'))?.Replace('\\', '/') ?? "Doc_0";
+        // 跨平台：不能用 Path.GetDirectoryName——Linux 上反斜杠不是分隔符，
+        // "Doc_0\\Document.xml" 会返回空串导致 docDir 丢失、页面前缀匹配失败。
+        var docSlash = docPath.LastIndexOf('/');
+        var docDir = docSlash > 0 ? docPath.Substring(0, docSlash) : string.Empty;
 
         // 1. 收集被选页的原始 BaseLoc（相对 Doc 目录）
         var selected = pageIndexes.Select(i => new
