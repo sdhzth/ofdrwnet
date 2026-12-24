@@ -132,10 +132,11 @@ public sealed class TrueTypeReader
         for (int i = 0; i < pieces.Count; i++)
         {
             var piece = pieces[i];
-            int p = tableDir + 12 + i * 16;
-            Encoding.ASCII.GetBytes(piece.tag).CopyTo(result, p);
-            BinaryPrimitives.WriteUInt32BigEndian(result.AsSpan(p + 8, 4), (uint)cursor);
-            BinaryPrimitives.WriteUInt32BigEndian(result.AsSpan(p + 12, 4), (uint)piece.len);
+            int src = tableDir + 12 + i * 16;
+            int dst = 12 + i * 16;
+            Array.Copy(ttc, src, result, dst, 8); // tag + checkSum
+            BinaryPrimitives.WriteUInt32BigEndian(result.AsSpan(dst + 8, 4), (uint)cursor);
+            BinaryPrimitives.WriteUInt32BigEndian(result.AsSpan(dst + 12, 4), (uint)piece.len);
             Array.Copy(ttc, piece.off, result, cursor, piece.len);
             cursor = Align4(cursor + piece.len);
         }
