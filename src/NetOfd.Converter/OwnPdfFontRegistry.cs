@@ -128,24 +128,44 @@ public static class OwnPdfFontRegistry
 
         if (!s_systemFonts.TryGetValue(key, out var file)) return null;
 
-        // 记录 miss（空数组）避免反复扫目录；同时作为 LRU 值参与淘汰。
-        var bytes = s_cache.GetOrAdd(key, _ => TryReadFontFile(file) ?? Array.Empty<byte>());
+        // 中文候选字体需具备「中」字字形：精简系统（如 GitHub Windows runner）上
+        // 可能存在同名但仅含拉丁字形的 stub 字体，会导致 PDF 内嵌空字体。
+        bool chinese = IsChineseFontName(key);
+        var bytes = s_cache.GetOrAdd(key, _ => TryReadFontFile(file, chinese) ?? Array.Empty<byte>());
         return bytes.Length == 0 ? null : bytes;
     }
 
-    /// <summary>在搜索目录中按文件名定位字体文件。</summary>
-    private static byte[]? TryReadFontFile(string fileName)
+    private static bool IsChineseFontName(string name)
+    {
+        foreach (var ch in name)
+            if (ch > 0x7F) return true;
+        return name.Equals("SimSun", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("NSimSun", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("SimHei", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("KaiTi", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("FangSong", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>在搜索目录中按文件名定位字体文件；中文字体额外校验「中」字字形。</summary>
+    private static byte[]? TryReadFontFile(string fileName, bool requireChineseGlyph = false)
     {
         foreach (string dir in s_searchDirs.Value)
         {
             string path = Path.Combine(dir, fileName);
-            if (File.Exists(path))
-            {
-                try { return File.ReadAllBytes(path); }
-                catch (IOException) { /* 目录不可读，继续找下一个 */ }
-            }
+            if (!File.Exists(path)) continue;
+            byte[] bytes;
+            try { bytes = File.ReadAllBytes(path); }
+            catch (IOException) { continue; } // 目录不可读，继续找下一个
+            if (requireChineseGlyph && !HasChineseGlyph(bytes)) continue;
+            return bytes;
         }
         return null;
+    }
+
+    private static bool HasChineseGlyph(byte[] bytes)
+    {
+        try { return TrueTypeReader.Parse(bytes).TryGetGlyph('中', out _); }
+        catch { return false; }
     }
 
     /// <summary>

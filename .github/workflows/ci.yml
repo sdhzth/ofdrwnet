@@ -28,7 +28,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y fonts-noto-cjk fonts-liberation fontconfig
+          sudo apt-get install -y fonts-noto-cjk fonts-liberation fonts-wqy-zenhei fontconfig
           mkdir -p ~/.fonts
           fc-list | grep -i "noto sans cjk" || true
           cat > ~/.fonts/simsun-alias.conf << 'EOF'
@@ -42,11 +42,28 @@ jobs:
           EOF
           fc-cache -f
 
-      # Windows/Ubuntu runner 均缺少 KaiTi_GB2312 的中文字形；
-      # 两平台统一指向仓库自带的思源 CJK OTF，保证渲染/内嵌字体测试一致。
-      - name: Configure bundled fonts
+      # Windows runner 的精简字体集可能含无中文字形的 stub 字体；打印诊断信息。
+      # Linux 侧把文泉驿正黑（TrueType TTC，含完整中文）以 simhei.ttf 名称放入字体目录，
+      # 供 OwnPdfFontRegistry 的 PDF 字体子集化（需 glyf 表）使用。
+      - name: Prepare Chinese TrueType fonts
         shell: bash
-        run: echo "NETOFD_FONTS=$GITHUB_WORKSPACE/src/NetOfd.Font/Resources/fonts" >> "$GITHUB_ENV"
+        run: |
+          mkdir -p "$RUNNER_TEMP/netofd-fonts"
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            cp /usr/share/fonts/truetype/wqy/wqy-zenhei.ttc "$RUNNER_TEMP/netofd-fonts/simhei.ttf"
+            cp /usr/share/fonts/truetype/wqy/wqy-zenhei.ttc "$RUNNER_TEMP/netofd-fonts/simkai.ttf"
+            cp /usr/share/fonts/truetype/wqy/wqy-zenhei.ttc "$RUNNER_TEMP/netofd-fonts/simfang.ttf"
+            cp /usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf "$RUNNER_TEMP/netofd-fonts/arial.ttf"
+          else
+            ls -l /c/Windows/Fonts/simhei.ttf /c/Windows/Fonts/simsun.ttc /c/Windows/Fonts/simkai.ttf /c/Windows/Fonts/simfang.ttf 2>&1 || true
+            for pair in "simsun.ttc:simhei.ttf" "simkai.ttf:simkai.ttf" "simfang.ttf:simfang.ttf"; do
+              src="/c/Windows/Fonts/${pair%%:*}"
+              dst="$RUNNER_TEMP/netofd-fonts/${pair##*:}"
+              [ -f "$src" ] && cp "$src" "$dst"
+            done
+          fi
+          echo "NETOFD_FONTS=$RUNNER_TEMP/netofd-fonts" >> "$GITHUB_ENV"
+          ls -lh "$RUNNER_TEMP/netofd-fonts"
 
       - name: Restore
         run: dotnet restore netofd.slnx
