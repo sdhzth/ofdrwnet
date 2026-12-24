@@ -26,6 +26,96 @@ public static class ManagedImageUtil
     }
 
     /// <summary>
+    /// 轻量读取图片宽高（只解析文件头，不解码像素）。
+    /// 支持 PNG / JPEG / BMP / GIF / WebP(VP8/VP8L/VP8X)，与 <see cref="Decode"/> 的格式集合一致。
+    /// 用于 SVG 原始字节直通场景：只需宽高计算几何，无需完整解码。
+    /// </summary>
+    public static bool TryGetSize(byte[] data, out int width, out int height)
+    {
+        width = height = 0;
+        if (data is null || data.Length < 12) return false;
+        // PNG: IHDR 位于 offset 16..23
+        if (ManagedPngDecoder.IsPng(data) && data.Length >= 24)
+        {
+            width = BinaryPrimitives.ReadInt32BigEndian(data.AsSpan(16, 4));
+            height = BinaryPrimitives.ReadInt32BigEndian(data.AsSpan(20, 4));
+            return width > 0 && height > 0;
+        }
+        // JPEG: 扫描 SOF0..SOF15（排除 DHT/C4、JPG/C8、DAC/CC）
+        if (ManagedJpegDecoder.IsJpeg(data))
+        {
+            int p = 2;
+            while (p + 9 < data.Length)
+            {
+                if (data[p] != 0xFF) { p++; continue; }
+                while (p < data.Length && data[p] == 0xFF) p++;
+                if (p >= data.Length) break;
+                byte marker = data[p++];
+                if (marker is 0xD8 or 0xD9 or 0x01 || marker is >= 0xD0 and <= 0xD7) continue;
+                if (p + 2 > data.Length) break;
+                int len = BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan(p, 2));
+                if (len < 2 || p + len > data.Length) break;
+                if (marker is >= 0xC0 and <= 0xCF && marker is not (0xC4 or 0xC8 or 0xCC))
+                {
+                    height = BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan(p + 3, 2));
+                    width = BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan(p + 5, 2));
+                    return width > 0 && height > 0;
+                }
+                p += len;
+            }
+            return false;
+        }
+        // BMP: DIB header 起始 offset 14
+        if (IsBmp(data))
+        {
+            int dib = BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(14, 4));
+            if (dib == 12 && data.Length >= 22)
+            {
+                width = BinaryPrimitives.ReadUInt16LittleEndian(data.AsSpan(18, 2));
+                height = BinaryPrimitives.ReadUInt16LittleEndian(data.AsSpan(20, 2));
+            }
+            else if (data.Length >= 26)
+            {
+                width = BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(18, 4));
+                height = Math.Abs(BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(22, 4)));
+            }
+            return width > 0 && height > 0;
+        }
+        // GIF: offset 6..9
+        if (IsGif(data))
+        {
+            width = BinaryPrimitives.ReadUInt16LittleEndian(data.AsSpan(6, 2));
+            height = BinaryPrimitives.ReadUInt16LittleEndian(data.AsSpan(8, 2));
+            return width > 0 && height > 0;
+        }
+        // WebP: RIFF....WEBP + VP8 / VP8L / VP8X
+        if (ManagedWebpDecoder.IsWebP(data))
+        {
+            string chunk = System.Text.Encoding.ASCII.GetString(data, 12, 4);
+            if (chunk == "VP8X" && data.Length >= 30)
+            {
+                width = 1 + (data[24] | (data[25] << 8) | (data[26] << 16));
+                height = 1 + (data[27] | (data[28] << 8) | (data[29] << 16));
+                return true;
+            }
+            if (chunk == "VP8L" && data.Length >= 25)
+            {
+                uint bits = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(21, 4));
+                width = (int)(bits & 0x3FFF) + 1;
+                height = (int)((bits >> 14) & 0x3FFF) + 1;
+                return true;
+            }
+            if (chunk == "VP8 " && data.Length >= 30)
+            {
+                width = BinaryPrimitives.ReadUInt16LittleEndian(data.AsSpan(26, 2)) & 0x3FFF;
+                height = BinaryPrimitives.ReadUInt16LittleEndian(data.AsSpan(28, 2)) & 0x3FFF;
+                return width > 0 && height > 0;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
     /// 纯托管双线性重采样（RGBA8888）。替代 Skia <c>SKCanvas.DrawBitmap</c> + FilterQuality.High，
     /// 用于 ImageMask 尺寸不一致时把蒙版重采样到主图尺寸。零 Skia / 零平台 API。
     /// </summary>

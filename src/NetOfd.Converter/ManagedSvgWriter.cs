@@ -10,6 +10,11 @@ namespace NetOfd.Converter;
 /// 纯托管 SVG 写出器（P1：去 SkiaSharp，绕开 SKSvgCanvas）。
 /// 把后端无关 <see cref="RasterPage"/> 的指令序列化为标准 SVG 1.1 文本，
 /// 不调用任何 SkiaSharp / 平台图形 API。
+/// <para>
+/// 性能优化：坐标/颜色格式化通过 <see cref="ISpanFormattable.TryFormat"/> 写入栈缓冲，
+/// 直接追加到目标 <see cref="StringBuilder"/>，避免每条路径数千万次中间 string 分配；
+/// PathData/Gradient 也直接写入目标 builder，去掉二次字符串拷贝。
+/// </para>
 /// </summary>
 public static class ManagedSvgWriter
 {
@@ -25,22 +30,32 @@ public static class ManagedSvgWriter
     {
         ArgumentNullException.ThrowIfNull(page);
         int w = page.PixelWidth, h = page.PixelHeight;
-        var sb = new StringBuilder();
+        var sb = new StringBuilder(Math.Max(4096, page.Commands.Count * 128));
         sb.Append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
         sb.Append("<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" ")
-          .Append("width=\"").Append(N(w)).Append("\" height=\"").Append(N(h))
-          .Append("\" viewBox=\"0 0 ").Append(N(w)).Append(' ').Append(N(h)).Append("\">\n");
+          .Append("width=\"");
+        AppendNum(sb, w);
+        sb.Append("\" height=\"");
+        AppendNum(sb, h);
+        sb.Append("\" viewBox=\"0 0 ");
+        AppendNum(sb, w);
+        sb.Append(' ');
+        AppendNum(sb, h);
+        sb.Append("\">\n");
 
         int defSeq = 0;
         var defs = new StringBuilder();
         var body = new StringBuilder();
         int groupDepth = 0;
+        var pageM = pageMatrix(page);
 
         foreach (var cmd in page.Commands)
         {
             if (cmd.Group == RasterGroupKind.Begin)
             {
-                body.Append("<g opacity=\"").Append(N(cmd.GroupAlpha / 255.0)).Append("\">\n");
+                body.Append("<g opacity=\"");
+                AppendNum(sb: body, cmd.GroupAlpha / 255.0);
+                body.Append("\">\n");
                 groupDepth++;
                 continue;
             }
@@ -50,13 +65,14 @@ public static class ManagedSvgWriter
                 continue;
             }
 
-            var m = pageMatrix(page).Concat(cmd.Transform);
+            var m = pageM.Concat(cmd.Transform);
             string? clipId = null;
             if (cmd.Clip is { Count: > 0 })
             {
                 clipId = "clip" + (++defSeq);
-                defs.Append("<clipPath id=\"").Append(clipId).Append("\" clipPathUnits=\"userSpaceOnUse\"><path d=\"")
-                    .Append(PathData(cmd.Clip, m)).Append("\"/></clipPath>\n");
+                defs.Append("<clipPath id=\"").Append(clipId).Append("\" clipPathUnits=\"userSpaceOnUse\"><path d=\"");
+                AppendPathData(defs, cmd.Clip, m);
+                defs.Append("\"/></clipPath>\n");
             }
             else if (cmd.Clip is not null) continue;
 
@@ -73,40 +89,58 @@ public static class ManagedSvgWriter
                 string href = skipImageEncoding
                     ? "data:image/png;base64,"
                     : "data:image/png;base64," + Convert.ToBase64String(ManagedPngEncoder.Encode(img));
-                defs.Append("<image id=\"").Append(imageId).Append("\" width=\"").Append(N(img.Width))
-                    .Append("\" height=\"").Append(N(img.Height)).Append("\" xlink:href=\"").Append(href).Append("\"/>\n");
-                body.Append("<use xlink:href=\"#").Append(imageId).Append("\" x=\"").Append(N(o.X)).Append("\" y=\"").Append(N(o.Y))
-                    .Append("\" width=\"").Append(N(Math.Sqrt(Sq(x.X - o.X) + Sq(x.Y - o.Y))))
-                    .Append("\" height=\"").Append(N(Math.Sqrt(Sq(y.X - o.X) + Sq(y.Y - o.Y))))
-                    .Append('"').Append(clipAttr).Append("/>\n");
+                defs.Append("<image id=\"").Append(imageId).Append("\" width=\"");
+                AppendNum(defs, img.Width);
+                defs.Append("\" height=\"");
+                AppendNum(defs, img.Height);
+                defs.Append("\" xlink:href=\"").Append(href).Append("\"/>\n");
+                body.Append("<use xlink:href=\"#").Append(imageId).Append("\" x=\"");
+                AppendNum(body, o.X);
+                body.Append("\" y=\"");
+                AppendNum(body, o.Y);
+                body.Append("\" width=\"");
+                AppendNum(body, Math.Sqrt(Sq(x.X - o.X) + Sq(x.Y - o.Y)));
+                body.Append("\" height=\"");
+                AppendNum(body, Math.Sqrt(Sq(y.X - o.X) + Sq(y.Y - o.Y)));
+                body.Append('"').Append(clipAttr).Append("/>\n");
                 continue;
             }
 
             if (cmd.Path is { Count: > 0 } path)
             {
-                string d = PathData(path, m);
+                body.Append("<path d=\"");
+                AppendPathData(body, path, m);
+                body.Append('"');
                 var grad = cmd.Paint.Gradient;
                 if (grad is not null && grad.Kind != RasterGradientKind.Mesh)
                 {
                     string gradId = "grad" + (++defSeq);
                     AppendGradient(defs, gradId, grad);
-                    body.Append("<path d=\"").Append(d).Append("\" fill=\"url(#").Append(gradId).Append(")\"")
+                    body.Append(" fill=\"url(#").Append(gradId).Append(")\"")
                         .Append(" fill-rule=\"").Append(cmd.EvenOdd ? "evenodd" : "nonzero").Append('"');
                 }
                 else
                 {
-                    body.Append("<path d=\"").Append(d).Append("\" fill=\"").Append(Color(cmd.Paint.Color)).Append('"');
+                    body.Append(" fill=\"");
+                    AppendColor(body, cmd.Paint.Color);
+                    body.Append('"');
                 }
                 if (cmd.Stroke is { } stroke)
                 {
                     double sw = stroke.Width * Math.Max(m.A, m.D);
-                    body.Append(" stroke=\"").Append(Color((stroke.Paint ?? cmd.Paint).Color))
-                        .Append("\" stroke-width=\"").Append(N(Math.Max(0.1, sw))).Append('"');
+                    body.Append(" stroke=\"");
+                    AppendColor(body, (stroke.Paint ?? cmd.Paint).Color);
+                    body.Append("\" stroke-width=\"");
+                    AppendNum(body, Math.Max(0.1, sw));
+                    body.Append('"');
                     if (stopsDashed(stroke.Dash))
-                        {
-                            body.Append(" stroke-dasharray=\"").Append(Dash(stroke.Dash!, m)).Append('"')
-                                .Append(" stroke-dashoffset=\"").Append(N((stroke.DashOffset) * Math.Max(m.A, m.D))).Append('"');
-                        }
+                    {
+                        body.Append(" stroke-dasharray=\"");
+                        AppendDash(body, stroke.Dash!, m);
+                        body.Append("\" stroke-dashoffset=\"");
+                        AppendNum(body, stroke.DashOffset * Math.Max(m.A, m.D));
+                        body.Append('"');
+                    }
                 }
                 body.Append(clipAttr).Append("/>\n");
             }
@@ -123,12 +157,14 @@ public static class ManagedSvgWriter
 
     private static bool stopsDashed(double[]? dash) => dash is { Length: > 0 };
 
-    private static string Dash(double[] dash, RasterMatrix m)
+    private static void AppendDash(StringBuilder sb, double[] dash, RasterMatrix m)
     {
         double s = Math.Max(m.A, m.D);
-        var parts = new string[dash.Length];
-        for (int i = 0; i < dash.Length; i++) parts[i] = N(dash[i] * s);
-        return string.Join(' ', parts);
+        for (int i = 0; i < dash.Length; i++)
+        {
+            if (i > 0) sb.Append(' ');
+            AppendNum(sb, dash[i] * s);
+        }
     }
 
     private static double Sq(double x) => x * x;
@@ -139,73 +175,144 @@ public static class ManagedSvgWriter
         {
             1 => "repeat", 2 => "reflect", _ => "pad"
         };
-        string stops = "";
-        foreach (var s in g.Stops)
-            stops += "<stop offset=\"" + N(Math.Clamp(s.Position, 0, 1)) + "\" stop-color=\"" +
-                     Color(s.Color) + "\" stop-opacity=\"" + N(s.Color.A / 255.0) + "\"/>";
         if (g.Kind == RasterGradientKind.Radial)
         {
             double r = Math.Max(1, g.R1);
             defs.Append("<radialGradient id=\"").Append(id).Append("\" gradientUnits=\"userSpaceOnUse\" ")
-                .Append("cx=\"").Append(N(g.Start.X)).Append("\" cy=\"").Append(N(g.Start.Y))
-                .Append("\" r=\"").Append(N(r)).Append("\" fx=\"").Append(N(g.Start.X))
-                .Append("\" fy=\"").Append(N(g.Start.Y)).Append("\" spreadMethod=\"").Append(spread).Append("\">")
-                .Append(stops).Append("</radialGradient>\n");
+                .Append("cx=\"");
+            AppendNum(defs, g.Start.X);
+            defs.Append("\" cy=\"");
+            AppendNum(defs, g.Start.Y);
+            defs.Append("\" r=\"");
+            AppendNum(defs, r);
+            defs.Append("\" fx=\"");
+            AppendNum(defs, g.Start.X);
+            defs.Append("\" fy=\"");
+            AppendNum(defs, g.Start.Y);
+            defs.Append("\" spreadMethod=\"").Append(spread).Append("\">");
         }
         else
         {
             defs.Append("<linearGradient id=\"").Append(id).Append("\" gradientUnits=\"userSpaceOnUse\" ")
-                .Append("x1=\"").Append(N(g.Start.X)).Append("\" y1=\"").Append(N(g.Start.Y))
-                .Append("\" x2=\"").Append(N(g.End.X)).Append("\" y2=\"").Append(N(g.End.Y))
-                .Append("\" spreadMethod=\"").Append(spread).Append("\">")
-                .Append(stops).Append("</linearGradient>\n");
+                .Append("x1=\"");
+            AppendNum(defs, g.Start.X);
+            defs.Append("\" y1=\"");
+            AppendNum(defs, g.Start.Y);
+            defs.Append("\" x2=\"");
+            AppendNum(defs, g.End.X);
+            defs.Append("\" y2=\"");
+            AppendNum(defs, g.End.Y);
+            defs.Append("\" spreadMethod=\"").Append(spread).Append("\">");
         }
+        foreach (var s in g.Stops)
+        {
+            defs.Append("<stop offset=\"");
+            AppendNum(defs, Math.Clamp(s.Position, 0, 1));
+            defs.Append("\" stop-color=\"");
+            AppendColor(defs, s.Color);
+            defs.Append("\" stop-opacity=\"");
+            AppendNum(defs, s.Color.A / 255.0);
+            defs.Append("\"/>");
+        }
+        defs.Append(g.Kind == RasterGradientKind.Radial ? "</radialGradient>\n" : "</linearGradient>\n");
     }
 
-    private static string PathData(IReadOnlyList<RasterSegment> segs, RasterMatrix m)
+    private static void AppendPathData(StringBuilder sb, IReadOnlyList<RasterSegment> segs, RasterMatrix m)
     {
-        var sb = new StringBuilder();
         bool hasCur = false;
-        RasterPoint cur = default;
+        bool identity = m.IsIdentity;
         foreach (var s in segs)
         {
-            var p = m.Transform(s.End);
+            var p = identity ? s.End : m.Transform(s.End);
             switch (s.Verb)
             {
                 case RasterVerb.Move:
-                    sb.Append('M').Append(N(p.X)).Append(' ').Append(N(p.Y));
-                    cur = p; hasCur = true; break;
+                    sb.Append('M'); AppendNum(sb, p.X); sb.Append(' '); AppendNum(sb, p.Y);
+                    hasCur = true; break;
                 case RasterVerb.Line:
-                    sb.Append('L').Append(N(p.X)).Append(' ').Append(N(p.Y));
-                    cur = p; hasCur = true; break;
+                    sb.Append('L'); AppendNum(sb, p.X); sb.Append(' '); AppendNum(sb, p.Y);
+                    hasCur = true; break;
                 case RasterVerb.Quad when hasCur:
                 {
-                    var c = m.Transform(s.Control1);
-                    sb.Append('Q').Append(N(c.X)).Append(' ').Append(N(c.Y)).Append(' ')
-                      .Append(N(p.X)).Append(' ').Append(N(p.Y));
-                    cur = p; break;
+                    var c = identity ? s.Control1 : m.Transform(s.Control1);
+                    sb.Append('Q'); AppendNum(sb, c.X); sb.Append(' '); AppendNum(sb, c.Y);
+                    sb.Append(' '); AppendNum(sb, p.X); sb.Append(' '); AppendNum(sb, p.Y);
+                    break;
                 }
                 case RasterVerb.Cubic when hasCur:
                 {
-                    var c1 = m.Transform(s.Control1); var c2 = m.Transform(s.Control2);
-                    sb.Append('C').Append(N(c1.X)).Append(' ').Append(N(c1.Y)).Append(' ')
-                      .Append(N(c2.X)).Append(' ').Append(N(c2.Y)).Append(' ')
-                      .Append(N(p.X)).Append(' ').Append(N(p.Y));
-                    cur = p; break;
+                    var c1 = identity ? s.Control1 : m.Transform(s.Control1);
+                    var c2 = identity ? s.Control2 : m.Transform(s.Control2);
+                    sb.Append('C'); AppendNum(sb, c1.X); sb.Append(' '); AppendNum(sb, c1.Y);
+                    sb.Append(' '); AppendNum(sb, c2.X); sb.Append(' '); AppendNum(sb, c2.Y);
+                    sb.Append(' '); AppendNum(sb, p.X); sb.Append(' '); AppendNum(sb, p.Y);
+                    break;
                 }
                 case RasterVerb.Close:
                     sb.Append('Z'); break;
             }
         }
-        return sb.ToString();
     }
 
-    private static string Color(RasterColor c)
-        => "#" + c.R.ToString("x2", Inv) + c.G.ToString("x2", Inv) + c.B.ToString("x2", Inv);
+    private static void AppendColor(StringBuilder sb, RasterColor c)
+    {
+        Span<char> hex = stackalloc char[7];
+        hex[0] = '#';
+        WriteHex2(hex[1..], c.R);
+        WriteHex2(hex[3..], c.G);
+        WriteHex2(hex[5..], c.B);
+        sb.Append(hex);
+    }
 
-    private static string N(double v)
+    private static void WriteHex2(Span<char> dst, byte v)
+    {
+        const string Digits = "0123456789abcdef";
+        dst[0] = Digits[v >> 4];
+        dst[1] = Digits[v & 0xF];
+    }
+
+    /// <summary>零中间 string 分配的 "0.###" 定点格式化（与 double.TryFormat 逐字符一致）。</summary>
+    private static void AppendNum(StringBuilder sb, double v)
     {
         if (double.IsNaN(v) || double.IsInfinity(v)) v = 0;
-        return v.ToString("0.###", Inv);
+        Span<char> buf = stackalloc char[32];
+        if (v >= -9e12 && v <= 9e12)
+        {
+            bool neg = v < 0;
+            double a = neg ? -v : v;
+            long milli = (long)Math.Floor(a * 1000.0 + 0.5);
+            if (milli == 0)
+            {
+                sb.Append(neg ? "-0" : "0");
+                return;
+            }
+            int pos = 0;
+            long ip = milli / 1000;
+            int fp = (int)(milli % 1000);
+            if (ip == 0) buf[pos++] = '0';
+            else
+            {
+                int st = pos;
+                while (ip > 0) { buf[pos++] = (char)('0' + ip % 10); ip /= 10; }
+                buf[st..pos].Reverse();
+            }
+            if (fp != 0)
+            {
+                buf[pos++] = '.';
+                buf[pos++] = (char)('0' + fp / 100);
+                if (fp % 100 != 0)
+                {
+                    buf[pos++] = (char)('0' + (fp / 10) % 10);
+                    if (fp % 10 != 0) buf[pos++] = (char)('0' + fp % 10);
+                }
+            }
+            if (neg) { buf[..pos].Reverse(); buf[pos++] = '-'; buf[..pos].Reverse(); }
+            sb.Append(buf[..pos]);
+            return;
+        }
+        if (v.TryFormat(buf, out int len, "0.###", Inv))
+            sb.Append(buf[..len]);
+        else
+            sb.Append(v.ToString("0.###", Inv));
     }
 }

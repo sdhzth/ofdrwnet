@@ -85,6 +85,7 @@ public readonly record struct SKMatrix(
     float Persp0 = 0, float Persp1 = 0, float Persp2 = 1)
 {
     public static readonly SKMatrix Identity = new(1, 0, 0, 0, 1, 0, 0, 0, 1);
+    public bool IsIdentity => this == Identity;
     public static SKMatrix CreateScale(float x, float y) => new(x, 0, 0, 0, y, 0, 0, 0, 1);
     public static SKMatrix CreateTranslation(float x, float y) => new(1, 0, x, 0, 1, y, 0, 0, 1);
     public static SKMatrix CreateRotationDegrees(float deg) => CreateRotationRadians(deg * MathF.PI / 180f);

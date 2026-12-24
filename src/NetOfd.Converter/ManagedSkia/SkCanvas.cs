@@ -13,6 +13,10 @@ public class SKCanvas : IDisposable
     private readonly List<RasterCommand> _commands = new();
     private readonly Stack<SKMatrix> _matrixStack = new();
     private readonly Stack<IReadOnlyList<RasterSegment>?> _clipStack = new();
+    // 逐画布的路径变换缓存：字形路径由 OfdPageRenderer 全局缓存复用同一 SKPath 实例，
+    // 同一字形在同一 CTM 下（fill+stroke、重复字符）避免重复分配/变换 RasterSegment[]。
+    // 以画布为作用域，随页面释放，不跨文档累积；key 中 SKPath 按引用相等。
+    private readonly Dictionary<(SKPath Path, SKMatrix Matrix), IReadOnlyList<RasterSegment>> _transformedPaths = new();
     private SKMatrix _matrix = SKMatrix.Identity;
     private IReadOnlyList<RasterSegment>? _clip;
 
@@ -81,7 +85,7 @@ public class SKCanvas : IDisposable
         if (path.IsEmpty) return;
         bool hasStroke = paint.Style != SKPaintStyle.Fill;
         bool hasFill = paint.Style != SKPaintStyle.Stroke;
-        var segs = TransformSegments(path.Segments, _matrix);
+        var segs = GetTransformedSegments(path, _matrix);
 
         var paintColor = new RasterColor(paint.Color.Red, paint.Color.Green, paint.Color.Blue, paint.Color.Alpha);
         // 路径点已由局部坐标变换到像素坐标，渐变锚点必须同步变换，否则轴向 t 恒为 1（整块纯蓝/纯红）。
@@ -311,6 +315,18 @@ public class SKCanvas : IDisposable
     };
 
     public RasterBitmap Render() => new ManagedRasterBackend().Render(ToPage()) ?? new RasterBitmap(_width, _height);
+
+    private IReadOnlyList<RasterSegment> GetTransformedSegments(SKPath path, SKMatrix m)
+    {
+        if (m.IsIdentity) return path.Segments;
+        var key = (path, m);
+        if (_transformedPaths.TryGetValue(key, out var cached)) return cached;
+        // 上限保护：极端文档（大量唯一字形+唯一矩阵）下避免字典无限增长
+        if (_transformedPaths.Count >= 32768) _transformedPaths.Clear();
+        var transformed = TransformSegments(path.Segments, m);
+        _transformedPaths[key] = transformed;
+        return transformed;
+    }
 
     internal static IReadOnlyList<RasterSegment> TransformSegments(IReadOnlyList<RasterSegment> segs, SKMatrix m)
     {

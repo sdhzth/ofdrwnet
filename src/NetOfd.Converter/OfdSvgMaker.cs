@@ -149,25 +149,27 @@ public class OfdSvgMaker : IDisposable
         var annots = source.Annotations as IReadOnlyList<AnnotionEntity>;
         var stamps = source.Stamps as IReadOnlyList<(Core.BasicType.STBox Boundary, byte[] Picture, string PictureType)>;
 
-        // 注意：SVG 的结尾标签在 canvas / wstream 释放时才写出，
-        // 因此必须先离开 using 块再读取 MemoryStream，否则拿到的是残缺 XML。
-        using var ms = new MemoryStream();
-        using (var wstream = new SKManagedWStream(ms, disposeManagedStream: false))
-        using (var canvas = SKSvgCanvas.Create(new SKRect(0, 0, w, h), wstream))
+        // 注意：SVG 文本在 canvas / wstream 释放时才写出，
+        // 因此必须先离开 using 块再读取，否则拿到的是残缺 XML。
+        // 这里把底层流设为 Stream.Null：SKSvgCanvas.Dispose 生成的 SVG 文本直接由
+        // SvgText 属性读取，省掉一份 UTF-8 字节编码 + MemoryStream 写入/扩容。
+        SKSvgCanvas? svgCanvas = null;
+        using (var wstream = new SKManagedWStream(Stream.Null, disposeManagedStream: false))
+        using (svgCanvas = SKSvgCanvas.Create(new SKRect(0, 0, w, h), wstream))
         {
             // SVG 画布没有 Clear 语义，背景需要显式绘制成一个矩形
             if (options.Background.A != 0)
             {
                 var bgColor = options.Background;
                 using var bg = new SKPaint { Style = SKPaintStyle.Fill, Color = new SKColor(bgColor.R, bgColor.G, bgColor.B, bgColor.A) };
-                canvas.DrawRect(new SKRect(0, 0, w, h), bg);
+                svgCanvas.DrawRect(new SKRect(0, 0, w, h), bg);
             }
 
-            OfdPageRenderer.RenderTo(canvas, page, resources, options,
+            OfdPageRenderer.RenderTo(svgCanvas, page, resources, options,
                 annots, templates ?? ResolveTemplates(page), stamps, svgCanvas: true);
         }
 
-        string svg = Encoding.UTF8.GetString(ms.ToArray());
+        string svg = svgCanvas.SvgText ?? string.Empty;
         if (options.SvgImagePassthrough && OfdPageRenderer.EndSvgImageRecords() is { } records)
             svg = ReplaceImageHrefs(svg, records);
         writer.Write(svg);

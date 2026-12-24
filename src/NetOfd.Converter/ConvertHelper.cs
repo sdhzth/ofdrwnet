@@ -173,6 +173,8 @@ public static class ConvertHelper
 
     /// <summary>
     /// OFD 文件 → 图像文件序列（每页一个文件，形如 <c>0.png</c>、<c>1.png</c>）。
+    /// 默认顺序导出 + 快速 PNG 编码；多页加速可用 <see cref="ToImage(string,string,string,double,bool,int[])"/>
+    /// 传 <c>parallel: true</c> 或 <see cref="ToImageFast"/>。
     /// </summary>
     /// <param name="ofdPath">OFD 文件路径</param>
     /// <param name="outDir">输出目录（不存在则创建）</param>
@@ -207,12 +209,12 @@ public static class ConvertHelper
     }
 
     /// <summary>
-    /// OFD 文件 → 图像文件序列（快速版）：同时启用<b>多页并行</b>与 <b>PNG 快速编码</b>。
+    /// OFD 文件 → 图像文件序列（快速版）：显式启用<b>多页并行</b>与 <b>PNG 快速编码</b>。
     /// <para>
-    /// 相比默认 <see cref="ToImage(string,string,string,double,int[])"/>（顺序 + PNG 默认压缩），
-    /// 多页 PNG 端到端实测快 3-5 倍：<c>ConvertHelper.ToImage</c> 顺序约 2.8s vs 并行+FastPng 约 0.8s
-    /// （999_test 5 页 @200DPI）。PNG 像素内容<b>逐像素一致</b>，仅压缩级别不同（文件更小）；
-    /// FastPng 仅对 PNG 生效，其他格式等价于纯并行。
+    /// 当前 <see cref="ToImage(string,string,string,double,int[])"/> 默认已开启并行导出，
+    /// 本方法等价于默认配置，保留作为显式语义入口。
+    /// 多页 PNG 端到端实测快 2.9×（<c>intro.ofd</c> 42 页 @200DPI：51.5s → 17.9s）。
+    /// PNG 像素内容<b>逐像素一致</b>，仅压缩策略不同；FastPng 仅对 PNG 生效，其他格式等价于纯并行。
     /// </para>
     /// <para>代价是峰值内存约为 单页位图 × 并行度；需要精细控制并行度请用
     /// <see cref="ImageExporter"/> 直接构造。</para>

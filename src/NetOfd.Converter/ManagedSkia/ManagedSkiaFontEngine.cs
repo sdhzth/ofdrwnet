@@ -17,20 +17,42 @@ internal sealed class ManagedSkiaFontEngine
         public IGlyphSource Outline = null!;
         public bool IsCff;
         public double UnitsPerEm;
+
+        // 字形轮廓解析缓存：按 GID 缓存不可变 ManagedGlyph，
+        // 避免同一字形在不同字号 / 不同页面 / 不同 OFD 文档中重复执行 glyf/CFF 解释器。
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<ushort, ManagedGlyph> _glyphs = new();
+        public ManagedGlyph GetGlyphCached(ushort gid) => _glyphs.GetOrAdd(gid, Outline.GetGlyph);
+
+        // 单位尺寸 Bézier 段缓存：ToSegments/ToSegmentsCff 输出与字号无关，
+        // 缓存后 GetGlyphPath 只需按字号做原有 Flip/Scale/F(float) 缩放，
+        // 浮点运算顺序完全不变 → SVG 输出逐字节一致。
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<ushort, IReadOnlyList<RasterSegment>> _unitSegments = new();
+        public IReadOnlyList<RasterSegment> GetUnitSegmentsCached(ushort gid)
+            => _unitSegments.GetOrAdd(gid, static (g, self) =>
+            {
+                var glyph = self.GetGlyphCached(g);
+                return self.IsCff
+                    ? ManagedFontBackend.ToSegmentsCff(glyph.Points, glyph.ContourEnds)
+                    : ManagedFontBackend.ToSegments(glyph.Points, glyph.ContourEnds);
+            }, this);
     }
 
-    private static readonly Dictionary<string, Face?> Cache = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly Dictionary<(string Family, long FontId), Face?> Cache = new();
     private static readonly object Sync = new();
 
     public static Face? GetFace(SKTypeface? typeface)
     {
-        string key = typeface?.FamilyName ?? "Sans";
+        // 内嵌字体按字节身份隔离：不同 OFD（或同一 OFD 内）可能存在多份 FamilyName
+        // 相同但 cmap/轮廓不同的字体（如 intro.ofd 的 3 份 HelveticaNeue），
+        // 仅按 FamilyName 缓存会让后加载的字体复用先加载字体的 cmap 与轮廓。
+        string family = typeface?.FamilyName ?? "Sans";
+        var key = (family.ToLowerInvariant(), typeface?.FontId ?? 0);
         // 整个解析过程持锁：避免并发测试/渲染时重复解析 17MB TTC，
         // 并防止 Dictionary 无锁写入导致的静默缓存损坏。
         lock (Sync)
         {
             if (Cache.TryGetValue(key, out var cached)) return cached;
-            byte[]? data = typeface?.FontBytes ?? FindFont(key);
+            byte[]? data = typeface?.FontBytes ?? FindFont(family);
             Face? face = null;
             if (data is not null)
             {
@@ -110,11 +132,8 @@ internal sealed class ManagedSkiaFontEngine
         if (face is null) return null;
         try
         {
-            var glyph = face.Outline.GetGlyph(gid);
             double scale = size > 0 ? size / face.UnitsPerEm : 1.0;
-            var segs = face.IsCff
-                ? ManagedFontBackend.ToSegmentsCff(glyph.Points, glyph.ContourEnds)
-                : ManagedFontBackend.ToSegments(glyph.Points, glyph.ContourEnds);
+            var segs = face.GetUnitSegmentsCached(gid);
             var path = new SKPath();
             foreach (var s in segs)
             {
@@ -142,7 +161,7 @@ internal sealed class ManagedSkiaFontEngine
     {
         try
         {
-            var g = face.Outline.GetGlyph(gid);
+            var g = face.GetGlyphCached(gid);
             return g.Advance > 0 ? g.Advance / face.UnitsPerEm : 0.5;
         }
         catch

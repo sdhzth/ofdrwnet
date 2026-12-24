@@ -38,6 +38,12 @@ public sealed class SKTypeface : IDisposable
     public string FamilyName { get; }
     public SKFontStyle FontStyle { get; }
     public byte[]? FontBytes { get; }
+    /// <summary>
+    /// 字体字节身份（内嵌字体按内容哈希，系统字体为 0）。
+    /// 同一族名可能对应多份不同的内嵌字体文件（如 intro.ofd 中 3 份均名 HelveticaNeue），
+    /// 全局字形缓存必须按此身份隔离，否则不同字体的同名字形会互相串用。
+    /// </summary>
+    public long FontId { get; }
     private readonly int _styleBits;
 
     public SKTypeface(string familyName = "Sans", SKFontStyle? style = null, byte[]? fontBytes = null)
@@ -45,10 +51,25 @@ public sealed class SKTypeface : IDisposable
         FamilyName = familyName ?? "Sans";
         FontStyle = style ?? SKFontStyle.Normal;
         FontBytes = fontBytes;
+        FontId = fontBytes is null ? 0 : ComputeFontId(fontBytes);
         int bits = 0;
         if ((int)FontStyle.Weight >= (int)SKFontStyleWeight.Bold) bits |= 1;
         if (FontStyle.Slant != SKFontStyleSlant.Upright) bits |= 2;
         _styleBits = bits;
+    }
+
+    private static long ComputeFontId(byte[] data)
+    {
+        // FNV-1a 64：无分配、确定性、跨进程/跨平台稳定；仅用于缓存键隔离，不作安全校验。
+        const ulong offset = 14695981039346656037UL;
+        const ulong prime = 1099511628211UL;
+        ulong h = offset;
+        for (int i = 0; i < data.Length; i++)
+        {
+            h ^= data[i];
+            h *= prime;
+        }
+        return unchecked((long)h);
     }
 
     /// <summary>供 FontKey 使用的样式位（粗 1 / 斜 2）。</summary>

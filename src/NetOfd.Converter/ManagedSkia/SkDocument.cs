@@ -18,6 +18,8 @@ public sealed class SKManagedWStream : IDisposable
 public sealed class SKSvgCanvas : SKCanvas
 {
     private readonly SKManagedWStream _stream;
+    /// <summary>Dispose 时生成的 SVG 文本（供 OfdSvgMaker 直取，避免 UTF8 bytes→string 往返）。</summary>
+    public string? SvgText { get; private set; }
     private SKSvgCanvas(int w, int h, SKManagedWStream stream) : base(w, h) => _stream = stream;
 
     public static SKSvgCanvas Create(SKRect bounds, SKManagedWStream stream)
@@ -29,9 +31,13 @@ public sealed class SKSvgCanvas : SKCanvas
         // 这里跳过 PNG 编码，避免同一图片编码两次（大文档图片多时是主要耗时点）。
         var svg = ManagedSvgWriter.Write(ToPage(),
             skipImageEncoding: OfdPageRenderer.SvgImageRecords is not null);
-        var bytes = System.Text.Encoding.UTF8.GetBytes(svg);
-        _stream.Stream.Write(bytes, 0, bytes.Length);
-        _stream.Stream.Flush();
+        SvgText = svg;
+        if (!ReferenceEquals(_stream.Stream, Stream.Null))
+        {
+            var bytes = System.Text.Encoding.UTF8.GetBytes(svg);
+            _stream.Stream.Write(bytes, 0, bytes.Length);
+            _stream.Stream.Flush();
+        }
         base.Dispose();
     }
 }

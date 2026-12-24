@@ -12,7 +12,73 @@ namespace NetOfd.Converter;
 public sealed class ManagedFontBackend : IFontBackend
 {
     private readonly Dictionary<string, byte[]> _cache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, FontContext> _contexts = new(StringComparer.OrdinalIgnoreCase);
     private readonly object _sync = new();
+
+    /// <summary>按字体族缓存解析结果与字形轮廓，避免每次 Shape 重复解析 SFNT/cmap 与 glyf/CFF。</summary>
+    private sealed class FontContext
+    {
+        public readonly SfntFont Font = null!;
+        public readonly CmapTable Cmap = null!;
+        public readonly IGlyphSource Outline = null!;
+        public readonly bool IsCff;
+
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<ushort, ManagedGlyph> _glyphs = new();
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<ushort, IReadOnlyList<RasterSegment>> _unitSegments = new();
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, ShapedText> _shaped = new(StringComparer.Ordinal);
+
+        public FontContext(byte[] data)
+        {
+            Font = SfntFont.Parse(data);
+            Cmap = CmapTable.Parse(Font);
+            IsCff = Font.Has("CFF ") || Font.Has("CFF2");
+            Outline = Font.IsTrueType && !Font.Has("CFF2")
+                ? new GlyfOutliner(Font)
+                : new CffOutliner(Font, Cmap, Font.Has("CFF2") ? new Dictionary<string, double>() : null);
+        }
+
+        public ManagedGlyph GetGlyphCached(ushort gid) => _glyphs.GetOrAdd(gid, Outline.GetGlyph);
+
+        public IReadOnlyList<RasterSegment> GetUnitSegmentsCached(ushort gid)
+            => _unitSegments.GetOrAdd(gid, static (g, self) =>
+            {
+                var glyph = self.GetGlyphCached(g);
+                return self.IsCff
+                    ? ToSegmentsCff(glyph.Points, glyph.ContourEnds)
+                    : ToSegments(glyph.Points, glyph.ContourEnds);
+            }, this);
+
+        public ShapedText ShapeCached(string text)
+        {
+            if (_shaped.Count >= 4096) _shaped.Clear();
+            return _shaped.GetOrAdd(text, static (t, self) => HarfbuzzShaper.Shape(self.Font, t), this);
+        }
+    }
+
+    private FontContext? GetContext(string? family)
+    {
+        string key = family ?? string.Empty;
+        lock (_sync)
+        {
+            if (_contexts.TryGetValue(key, out var cached)) return cached;
+        }
+        byte[]? data = FindFont(family);
+        if (data is null) return null;
+        lock (_sync)
+        {
+            if (_contexts.TryGetValue(key, out var cached)) return cached;
+            try
+            {
+                var ctx = new FontContext(data);
+                _contexts[key] = ctx;
+                return ctx;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+    }
 
     public string Name => "managed-font";
 
@@ -133,24 +199,17 @@ public sealed class ManagedFontBackend : IFontBackend
         if (data is null) return null;
         try
         {
-            var font = SfntFont.Parse(data);
-            var cmap = CmapTable.Parse(font);
-            // 字体轮廓来源：TTF→glyf；CFF2 可变字体→带轴参数的 CffOutliner；普通 OTF→CffOutliner
-            IGlyphSource outline = font.IsTrueType
-                ? new GlyfOutliner(font)
-                : new CffOutliner(font, cmap,
-                    font.Has("CFF2") ? new Dictionary<string, double>() : null);
-            double scale = sizeMm > 0 && font.UnitsPerEm > 0 ? sizeMm / font.UnitsPerEm : 1.0;
+            var ctx = GetContext(key.Family);
+            if (ctx is null) return null;
+            double scale = sizeMm > 0 && ctx.Font.UnitsPerEm > 0 ? sizeMm / ctx.Font.UnitsPerEm : 1.0;
             var glyphs = new List<GlyphOutline>(text.Length);
             // HarfBuzz 风格整形：bidi/连字/阿拉伯 joining/kern；输出视觉顺序字形
-            var shaped = HarfbuzzShaper.Shape(font, text);
+            var shaped = ctx.ShapeCached(text);
             foreach (var sg in shaped.Glyphs)
             {
                 ushort gid = sg.GlyphId;
-                var g = outline.GetGlyph(gid);
-                // 轮廓曲线规则按实际表判断，不依赖 IsTrueType：有 CFF/CFF2 表即三次贝塞尔（CFF 规则）。
-                bool isCff = font.Has("CFF ") || font.Has("CFF2");
-                var segs = isCff ? ToSegmentsCff(g.Points, g.ContourEnds) : ToSegments(g.Points, g.ContourEnds);
+                var g = ctx.GetGlyphCached(gid);
+                var segs = ctx.GetUnitSegmentsCached(gid);
                 // CFF/TTF 字形 y 向上，OFD/光栅 y 向下：缩放时一并翻转 y。
                 // 基线 y=0 保持不动，升部变为负 y（页面上方），与 Skia 直绘一致。
                 if (scale != 1.0 || segs.Count > 0)

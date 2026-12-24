@@ -60,7 +60,7 @@ public class GlobalCacheBudgetTest
         });
         var cache = OfdPageRenderer.GlyphPathCache;
         for (int i = 0; i < 5; i++)
-            cache.GetOrAdd(("F", 0, 10f, (ushort)i), _ => new SKPath());
+            cache.GetOrAdd(("F", 0, 0, 10f, (ushort)i), _ => new SKPath());
         Assert.Equal(2, cache.Count);
         // 恢复默认，避免后续测试受小预算影响
         CachePolicy.ApplyGlobal(CachePolicy.Default);

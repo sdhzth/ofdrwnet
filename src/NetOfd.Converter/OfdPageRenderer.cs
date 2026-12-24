@@ -49,14 +49,17 @@ public static class OfdPageRenderer
     //   · 字体对象引用相等作 key —— OfdFontCache 对内嵌字体有意不缓存 SKTypeface 实例
     //     （防 Dispose 后 UAF），每次 GetTypeface 返回新对象，导致路径缓存永不命中；
     //   · 无任何预算，随文档数/字号无限膨胀。
-    // 改为：key 用字体身份（内码名 + 样式），而非托管对象引用；纳入 BoundedLruCache
-    // 条目预算，淘汰只移出字典不 Dispose（并发绘制可能仍持有路径，防 UAF）。
+    // 改为：key 用字体身份（内码名 + 内嵌字体字节身份 FontId + 样式 + 字号 + GID），
+    // 而非托管对象引用；纳入 BoundedLruCache 条目预算，淘汰只移出字典不 Dispose
+    // （并发绘制可能仍持有路径，防 UAF）。
+    // FontId 不可省：同一 OFD 可能内嵌多份 FamilyName 相同但字形不同的字体
+    // （如 intro.ofd 的 3 份 HelveticaNeue），仅按族名缓存会在跨文档批处理时串字形。
     // 保留字号参与 key：GetGlyphPath 返回路径已按字号缩放，若改 EM 单位需同步缩放描边宽度，
-    // 语义变更风险高，这里维持原有绘制行为，仅修复命中率与有界性。
-    private static BoundedLruCache<(string Family, int Style, float Size, ushort GlyphId), SKPath>? _glyphPathCache;
+    // 语义变更风险高，这里维持原有绘制行为，仅修复命中率、有界性与身份隔离。
+    private static BoundedLruCache<(string Family, long FontId, int Style, float Size, ushort GlyphId), SKPath>? _glyphPathCache;
     // P1-D：当前全局缓存策略（默认 Default）；ConfigureGlyphCache 更新后新建的缓存按新预算创建。
     private static CachePolicy s_cachePolicy = CachePolicy.Default;
-    internal static BoundedLruCache<(string Family, int Style, float Size, ushort GlyphId), SKPath> GlyphPathCache
+    internal static BoundedLruCache<(string Family, long FontId, int Style, float Size, ushort GlyphId), SKPath> GlyphPathCache
         => _glyphPathCache ??= new(
             s_cachePolicy.MaxGlyphPathEntries,
             static _ => 1,
@@ -80,7 +83,7 @@ public static class OfdPageRenderer
     {
         var style = font.Typeface.FontStyle;
         int styleKey = ((int)style.Weight << 4) | (int)style.Slant;
-        var key = (font.Typeface.FamilyName, styleKey, font.Size, glyphId);
+        var key = (font.Typeface.FamilyName, font.Typeface.FontId, styleKey, font.Size, glyphId);
         return GlyphPathCache.GetOrAdd(key,
             _ => font.GetGlyphPath(glyphId) ?? new SKPath());
     }
@@ -1664,6 +1667,25 @@ public static class OfdPageRenderer
         var multimedia = resMgt.GetMultiMedia(image.ResourceID.Value);
         if (multimedia is null) return;
 
+        // SVG 原始字节直通且无 ImageMask：只需图片宽高计算几何，
+        // 直接解析文件头拿尺寸，跳过完整 JPEG/PNG 解码（大文档 66 张图片实测主要耗时点）。
+        // 有 ImageMask 时必须走下方解码路径做二值抠图合成，保持像素等价。
+        if (SvgImageRecords is { } svgRecords && image.ImageMask is null)
+        {
+            byte[]? rawSvg;
+            try { rawSvg = resMgt.GetImageData(multimedia); }
+            catch { rawSvg = null; }
+            if (rawSvg is not null && rawSvg.Length > 0 &&
+                NetOfd.Core.Imaging.ManagedImageUtil.TryGetSize(rawSvg, out int pw, out int ph))
+            {
+                using var svgPlaceholder = new SKBitmap(pw, ph);
+                svgPlaceholder.Erase(SKColors.Transparent);
+                svgRecords.Add((NormalizeSvgImageFormat(multimedia.Format, rawSvg), rawSvg));
+                DrawSvgPlaceholder(canvas, svgPlaceholder, boundary, hasCtm, effAlpha);
+                return;
+            }
+        }
+
         // 解码缓存：同一图片资源（模板背景 / 印章等）在多页重复引用时避免重复读盘+解码。
         var perDocCache = GetImageDecodeCache(resMgt);
         long rid = image.ResourceID.Value;
@@ -1737,6 +1759,20 @@ public static class OfdPageRenderer
         using var alphaPaint = MakeAlphaPaint(effAlpha);
         try
         {
+            DrawSvgPlaceholder(canvas, drawBmp, boundary, hasCtm, effAlpha, alphaPaint);
+        }
+        finally
+        {
+            placeholder?.Dispose();
+        }
+    }
+
+    /// <summary>把图片占位位图按 Boundary/CTM 与 alpha 绘制到画布（位图路径与 SVG 直通共用）。</summary>
+    private static void DrawSvgPlaceholder(SKCanvas canvas, SKBitmap drawBmp, STBox? boundary,
+        bool hasCtm, double effAlpha, SKPaint? alphaPaint = null)
+    {
+        using var ownedPaint = alphaPaint is null ? MakeAlphaPaint(effAlpha) : null;
+        var paint = alphaPaint ?? ownedPaint!;
         if (hasCtm)
         {
             // OFD 标准：图像数据先归一化到单位正方形 (0,0)-(1,1)，再由 CTM 映射到容器坐标系。
@@ -1748,21 +1784,16 @@ public static class OfdPageRenderer
             var norm = SKMatrix.Concat(canvas.TotalMatrix,
                 SKMatrix.CreateScale(1f / drawBmp.Width, 1f / drawBmp.Height));
             canvas.SetMatrix(norm);
-            canvas.DrawBitmap(drawBmp, 0, 0, alphaPaint);
+            canvas.DrawBitmap(drawBmp, 0, 0, paint);
             canvas.Restore();
         }
         else
         {
             // 兜底：文件缺失 CTM（不合规）时按 Boundary 尺寸铺满，
             // 比 Java 直接画成 1×1 像素更符合预期。
-            float w = boundary is not null ? (float)boundary.Width : bmp.Width;
-            float h = boundary is not null ? (float)boundary.Height : bmp.Height;
-            canvas.DrawBitmap(drawBmp, new SKRect(0, 0, w, h), alphaPaint);
-        }
-        }
-        finally
-        {
-            placeholder?.Dispose();
+            float w = boundary is not null ? (float)boundary.Width : drawBmp.Width;
+            float h = boundary is not null ? (float)boundary.Height : drawBmp.Height;
+            canvas.DrawBitmap(drawBmp, new SKRect(0, 0, w, h), paint);
         }
     }
 
