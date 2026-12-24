@@ -53,7 +53,8 @@ jobs:
             cp /usr/share/fonts/truetype/wqy/wqy-zenhei.ttc "$RUNNER_TEMP/netofd-fonts/simhei.ttf"
             cp /usr/share/fonts/truetype/wqy/wqy-zenhei.ttc "$RUNNER_TEMP/netofd-fonts/simkai.ttf"
             cp /usr/share/fonts/truetype/wqy/wqy-zenhei.ttc "$RUNNER_TEMP/netofd-fonts/simfang.ttf"
-            cp /usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf "$RUNNER_TEMP/netofd-fonts/arial.ttf"
+            liberation=$(find /usr/share/fonts/truetype -name 'LiberationSans-Regular.ttf' -print -quit)
+            [ -n "$liberation" ] && cp "$liberation" "$RUNNER_TEMP/netofd-fonts/arial.ttf"
           else
             ls -l /c/Windows/Fonts/simhei.ttf /c/Windows/Fonts/simsun.ttc /c/Windows/Fonts/simkai.ttf /c/Windows/Fonts/simfang.ttf 2>&1 || true
             for pair in "simsun.ttc:simhei.ttf" "simkai.ttf:simkai.ttf" "simfang.ttf:simfang.ttf"; do
