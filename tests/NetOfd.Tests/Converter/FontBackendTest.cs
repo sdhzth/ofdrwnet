@@ -101,7 +101,9 @@ public class FontBackendTest
         Assert.NotNull(box);
         Assert.NotNull(real);
         Assert.True(real.Commands.Count > box.Commands.Count * 3,
-            $"真实字形段数应远多于包围盒：box={box.Commands.Count}, real={real.Commands.Count}");
+            $"真实字形段数应远多于包围盒：box={box.Commands.Count}, real={real.Commands.Count}, " +
+            $"NETOFD_FONTS={Environment.GetEnvironmentVariable("NETOFD_FONTS")}, " +
+            $"shape={new SkiaFontBackend().Shape(new FontKey("SimSun"), "OFD 字体后端", 1.0)?.Glyphs.Sum(g => g.Segments.Count)}");
         Assert.All(real.Commands, c => Assert.NotEmpty(c.Path!));
 
         var fake = new GraphicLevelCompiler(new FakeFontBackend()).CompileDetailed(src, opts)!;
