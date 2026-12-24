@@ -50,6 +50,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/netofd-fonts"
           if [ "$RUNNER_OS" = "Linux" ]; then
+            cp /usr/share/fonts/truetype/wqy/wqy-zenhei.ttc "$RUNNER_TEMP/netofd-fonts/simsun.ttc"
             cp /usr/share/fonts/truetype/wqy/wqy-zenhei.ttc "$RUNNER_TEMP/netofd-fonts/simhei.ttf"
             cp /usr/share/fonts/truetype/wqy/wqy-zenhei.ttc "$RUNNER_TEMP/netofd-fonts/simkai.ttf"
             cp /usr/share/fonts/truetype/wqy/wqy-zenhei.ttc "$RUNNER_TEMP/netofd-fonts/simfang.ttf"
@@ -57,7 +58,7 @@ jobs:
             [ -n "$liberation" ] && cp "$liberation" "$RUNNER_TEMP/netofd-fonts/arial.ttf"
           else
             ls -l /c/Windows/Fonts/simhei.ttf /c/Windows/Fonts/simsun.ttc /c/Windows/Fonts/simkai.ttf /c/Windows/Fonts/simfang.ttf 2>&1 || true
-            for pair in "simsun.ttc:simhei.ttf" "simkai.ttf:simkai.ttf" "simfang.ttf:simfang.ttf"; do
+            for pair in "simsun.ttc:simsun.ttc" "simsun.ttc:simhei.ttf" "simkai.ttf:simkai.ttf" "simfang.ttf:simfang.ttf"; do
               src="/c/Windows/Fonts/${pair%%:*}"
               dst="$RUNNER_TEMP/netofd-fonts/${pair##*:}"
               [ -f "$src" ] && cp "$src" "$dst"
