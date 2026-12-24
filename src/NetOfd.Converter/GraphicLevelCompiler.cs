@@ -266,6 +266,8 @@ public sealed class GraphicLevelCompiler : IGraphicPageCompilerBackend
                 }
             }
             if (any) return true;
+            if (Environment.GetEnvironmentVariable("NETOFD_DIAG") == "1")
+                Console.Error.WriteLine($"[DIAG-ANY] false glyphs={run.Glyphs.Count} cmds={commands.Count}");
         }
         if (_fonts is not null && text.GetCGTransforms().Count > 0) return false;
 
