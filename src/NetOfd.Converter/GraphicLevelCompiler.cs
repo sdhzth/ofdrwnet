@@ -71,6 +71,8 @@ public sealed class GraphicLevelCompiler : IGraphicPageCompilerBackend
                 if (obj is null || !obj.Visible || obj.Alpha is not null && obj.Alpha < 255) return null;
                 if (obj.DrawParam is not null) return null;
                 var m = ToRasterMatrix(obj, ppm);
+                if (Environment.GetEnvironmentVariable("NETOFD_DIAG") == "1")
+                    Console.Error.WriteLine($"[DIAG-OBJ] fonts={_fonts?.Name ?? "null"} type={obj.GetType().Name} visible={obj.Visible} drawParam={obj.DrawParam is not null}");
                 switch (obj)
                 {
                     case CTPath path:
