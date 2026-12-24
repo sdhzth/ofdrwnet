@@ -57,12 +57,16 @@ jobs:
           echo "NETOFD_CORPUS_ROOT=$RUNNER_TEMP/ofdrw-master" >> "$GITHUB_ENV"
           echo "语料文件数: $(find "$RUNNER_TEMP/ofdrw-master" -name '*.ofd' | wc -l)"
 
-      # xUnit v3 测试项目是独立可执行文件（MTP），直接运行测试 exe 最稳：
-      # 避开 dotnet test 在 .NET 10 SDK 下 MTP 桥接导致的 1 秒退出码 1，
-      # 也避开 VSTest 专属的 --collect / --results-directory 参数。
       - name: Test
-        shell: bash
-        run: dotnet tests/NetOfd.Tests/bin/Release/net10.0/NetOfd.Tests.dll -nologo
+        run: dotnet test tests/NetOfd.Tests/NetOfd.Tests.csproj -c Release --no-build --nologo --collect:"XPlat Code Coverage" --results-directory coverage
+
+      - name: Upload coverage
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: coverage/**/coverage.cobertura.xml
+          retention-days: 14
 
       - name: Pack
         if: runner.os == 'Windows'
