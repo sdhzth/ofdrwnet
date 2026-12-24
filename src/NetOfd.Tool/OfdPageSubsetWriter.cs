@@ -169,6 +169,10 @@ public static class OfdPageSubsetWriter
 
     private static string OldDir(string loc)
     {
+        // BaseLoc 可为目录（"Pages/Page_0"）或文件路径（"Pages/Page_0/Content.xml"），
+        // 两者按 GB/T 33190-2016 均合法；目录形态下整个 loc 即为页面目录。
+        if (!loc.EndsWith(".xml", StringComparison.OrdinalIgnoreCase))
+            return loc.TrimEnd('/');
         var slash = loc.LastIndexOf('/');
         return slash < 0 ? string.Empty : loc.Substring(0, slash);
     }

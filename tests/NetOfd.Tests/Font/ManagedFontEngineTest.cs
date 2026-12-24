@@ -6,12 +6,37 @@ namespace NetOfd.Tests.Font;
 /// <summary>纯托管字体引擎（不依赖 SkiaSharp）解析真实字体的验证。</summary>
 public class ManagedFontEngineTest
 {
-    private static string CandaraPath => @"C:\Windows\Fonts\candara.ttf";
+    // 优先 Windows 自带 candara.ttf；跨平台回退到任意系统 TrueType 字体（需 glyf 表）
+    private static string CandaraPath
+    {
+        get
+        {
+            var candidates = new List<string> { @"C:\Windows\Fonts\candara.ttf" };
+            string? env = Environment.GetEnvironmentVariable("NETOFD_FONTS");
+            if (!string.IsNullOrEmpty(env) && Directory.Exists(env))
+                candidates.AddRange(Directory.GetFiles(env, "*.ttf"));
+            foreach (var dir in new[]
+            {
+                "/usr/share/fonts/truetype/liberation2",
+                "/usr/share/fonts/truetype/dejavu",
+                "/usr/share/fonts/truetype",
+                "/usr/share/fonts",
+                "/Library/Fonts",
+            })
+            {
+                if (Directory.Exists(dir))
+                    candidates.AddRange(Directory.GetFiles(dir, "*.ttf", SearchOption.AllDirectories));
+            }
+            return candidates.FirstOrDefault(File.Exists) ?? @"C:\Windows\Fonts\candara.ttf";
+        }
+    }
 
     private static byte[] ReadCandara()
     {
-        Assert.True(File.Exists(CandaraPath), $"系统字体不存在：{CandaraPath}");
-        return File.ReadAllBytes(CandaraPath);
+        var path = CandaraPath;
+        if (!File.Exists(path))
+            Assert.Skip("[FONT-SKIP] 本机无 TrueType 字体（需 glyf 表）");
+        return File.ReadAllBytes(path);
     }
 
     [Fact]
