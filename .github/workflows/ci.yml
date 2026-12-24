@@ -62,7 +62,7 @@ jobs:
       # 也避开 VSTest 专属的 --collect / --results-directory 参数。
       - name: Test
         shell: bash
-        run: ./tests/NetOfd.Tests/bin/Release/net10.0/NetOfd.Tests.exe -nologo
+        run: dotnet tests/NetOfd.Tests/bin/Release/net10.0/NetOfd.Tests.dll -nologo
 
       - name: Pack
         if: runner.os == 'Windows'
