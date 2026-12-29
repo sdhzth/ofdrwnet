@@ -204,8 +204,8 @@ public class OFDGraphics2D : IDisposable
             Font = Doc.RegisterFont(_font.Name)
         };
 
-        // 设置颜色
-        textObj.TextColor = MakeColor(_paint);
+        // 设置颜色（渐变文字以中点纯色近似，兼容只读纯色的阅读器）
+        textObj.TextColor = MakeSolidColor(_paint);
         ApplyClipTo(textObj);
 
         // 添加文字内容
@@ -643,91 +643,94 @@ public class OFDGraphics2D : IDisposable
         return path;
     }
 
-private CT_Color? MakeColor(object? paint)
+    /// <summary>纯色 / 渐变降级取中点色（文字渐变暂以纯色近似，兼容只读纯色的阅读器）。</summary>
+    private static CT_Color? MakeSolidColor(object? paint)
     {
         if (paint == null) return null;
         if (paint is OFDColor c)
             return new CT_Color { Value = c.ToRgbString() };
-
-        // ���仭ˢ��OFD ���䣨Shading���淶��δ֧�֣�
-        // ���е��ֵɫ����д�룬���⽥����侲Ĭ��ʧΪ���ɼ�
         if (paint is OFDLinearGradientPaint lg)
             return new CT_Color { Value = lg.GetColor(0.5).ToRgbString() };
         if (paint is OFDRadialGradientPaint rg)
             return new CT_Color { Value = rg.GetColor(0.5).ToRgbString() };
         if (paint is OFDGradientPaint gp)
             return new CT_Color { Value = gp.GetColor(0.5).ToRgbString() };
-
         return null;
     }
 
-    /// <summary>
-    /// ��޸�OFDLinearGradientPaint��CT_AxialShd
-    /// </summary>
-    private CT_AxialShd ConvertLinearGradientToShading(OFDLinearGradientPaint lg)
+    /// <summary>按画笔生成 OFD 颜色；渐变画笔写入 GB/T 33190 §8.3.4.2 颜色簇（AxialShd / RadialShd）。</summary>
+    private CT_Color? MakeColor(object? paint)
     {
-        var shd = new CT_AxialShd(lg.StartPoint.X, lg.StartPoint.Y, lg.EndPoint.X, lg.EndPoint.Y);
-        shd.MapType = MapType.Direct;
-        shd.Extend = Extend.Both;
+        if (paint == null) return null;
+        if (paint is OFDColor c)
+            return new CT_Color { Value = c.ToRgbString() };
+        if (paint is OFDLinearGradientPaint lg)
+            return BuildAxialShd(lg.StartPoint.X, lg.StartPoint.Y, lg.EndPoint.X, lg.EndPoint.Y,
+                lg.Colors, lg.Fractions, MapTypeFromCycle(lg.CycleMethod)) is { } axial
+                ? new CT_Color().SetColorCluster(axial) : MakeSolidColor(lg);
+        if (paint is OFDRadialGradientPaint rg)
+            return BuildRadialShd(rg) is { } radial
+                ? new CT_Color().SetColorCluster(radial) : MakeSolidColor(rg);
+        if (paint is OFDGradientPaint gp)
+            return BuildAxialShd(gp.Point1.X, gp.Point1.Y, gp.Point2.X, gp.Point2.Y,
+                new[] { gp.Color1, gp.Color2 }, new[] { 0f, 1f },
+                gp.Cyclic ? MapType.Reflect : MapType.Direct) is { } gaxial
+                ? new CT_Color().SetColorCluster(gaxial) : MakeSolidColor(gp);
+        return null;
+    }
 
-        // Add segments from colors and fractions
-        for (int i = 0; i < lg.Colors.Length; i++)
-        {
-            float fraction = i < lg.Fractions.Length ? lg.Fractions[i] : (i > 0 ? lg.Fractions[i - 1] : 0);
-            shd.AddSegment(fraction, new CT_Color { Value = lg.Colors[i].ToRgbString() });
-        }
+    private static MapType MapTypeFromCycle(int cycle) => cycle switch
+    {
+        OFDLinearGradientPaint.REFLECT => MapType.Reflect,
+        OFDLinearGradientPaint.REPEAT => MapType.Repeat,
+        _ => MapType.Direct
+    };
 
-        // Ensure we have at least 2 segments
-        if (shd.GetSegments().Count < 2 && lg.Colors.Length >= 2)
-        {
-            shd.AddSegment(0, new CT_Color { Value = lg.Colors[0].ToRgbString() });
-            shd.AddSegment(1, new CT_Color { Value = lg.Colors[lg.Colors.Length - 1].ToRgbString() });
-        }
-
+    private static CT_AxialShd? BuildAxialShd(double x0, double y0, double x1, double y1,
+        OFDColor[] colors, float[] fractions, MapType mapType)
+    {
+        if (colors is null || colors.Length < 2) return null;
+        if (Math.Abs(x1 - x0) < 1e-9 && Math.Abs(y1 - y0) < 1e-9) return null;
+        var shd = new CT_AxialShd(x0, y0, x1, y1) { MapType = mapType };
+        if (mapType != MapType.Direct) shd.Extend = Extend.Both;
+        AddSegments(shd, colors, fractions);
         return shd;
     }
 
-    /// <summary>
-    /// ��޸�OFDRadialGradientPaint��CT_RadialShd
-    /// </summary>
-    private CT_RadialShd ConvertRadialGradientToShading(OFDRadialGradientPaint rg)
+    private static CT_RadialShd? BuildRadialShd(OFDRadialGradientPaint rg)
     {
+        if (rg.Colors is null || rg.Colors.Length < 2 || rg.Radius <= 0) return null;
+        // StartPoint 为焦点/内圆中心，EndPoint 为结束圆中心（与 NetOfd 与 Java 读侧语义一致）
         var shd = new CT_RadialShd
         {
-            StartPoint = new NetOfd.Core.BasicType.STPos(rg.CenterPoint.X, rg.CenterPoint.Y),
-            EndPoint = new NetOfd.Core.BasicType.STPos(rg.CenterPoint.X, rg.CenterPoint.Y),
+            StartPoint = new STPos(rg.FocusPoint.X, rg.FocusPoint.Y),
+            EndPoint = new STPos(rg.CenterPoint.X, rg.CenterPoint.Y),
             StartRadius = 0,
+            EndRadius = rg.Radius
         };
-
-        // Set eccentricity and angle if needed
-        if (rg.Radius > 0)
-        {
-            // Calculate eccentricity based on focus point offset
-            double dx = rg.FocusPoint.X - rg.CenterPoint.X;
-            double dy = rg.FocusPoint.Y - rg.CenterPoint.Y;
-            shd.Eccentricity = Math.Sqrt(dx * dx + dy * dy) / rg.Radius;
-            shd.Angle = Math.Atan2(dy, dx) * 180 / Math.PI;
-        }
-
-        shd.EndRadius = (float)rg.Radius;
-
-        // Add segments from colors and fractions
-        for (int i = 0; i < rg.Colors.Length; i++)
-        {
-            float fraction = i < rg.Fractions.Length ? rg.Fractions[i] : (i > 0 ? rg.Fractions[i - 1] : 0);
-            shd.AddSegment(fraction, new CT_Color { Value = rg.Colors[i].ToRgbString() });
-        }
-
-        // Ensure we have at least 2 segments
-        if (shd.GetSegments().Count < 2 && rg.Colors.Length >= 2)
-        {
-            shd.AddSegment(0, new CT_Color { Value = rg.Colors[0].ToRgbString() });
-            shd.AddSegment(1, new CT_Color { Value = rg.Colors[rg.Colors.Length - 1].ToRgbString() });
-        }
-
+        var mapType = MapTypeFromCycle(rg.CycleMethod);
+        shd.MapType = mapType;
+        if (mapType != MapType.Direct) shd.Extend = Extend.Both;
+        AddSegments(shd, rg.Colors, rg.Fractions);
         return shd;
     }
 
+    private static void AddSegments(CT_Shd shd, OFDColor[] colors, float[] fractions)
+    {
+        double prev = 0;
+        for (int i = 0; i < colors.Length; i++)
+        {
+            double pos = fractions is not null && i < fractions.Length
+                ? fractions[i]
+                : (double)i / Math.Max(1, colors.Length - 1);
+            pos = Math.Clamp(pos, 0, 1);
+            if (i > 0 && pos < prev) pos = prev;
+            var c = new CT_Color { Value = colors[i].ToRgbString() };
+            if (colors[i].A < 255) c.Alpha = colors[i].A;
+            shd.AddSegment(pos, c);
+            prev = pos;
+        }
+    }
     private void InvalidateDrawParam() => _lastDrawParamRef = null;
 
     internal CTLayer GetLayer() => _layer;

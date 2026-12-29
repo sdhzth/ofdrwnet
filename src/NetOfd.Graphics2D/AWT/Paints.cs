@@ -26,7 +26,7 @@ public class OFDSolidPaint : IPaint
 
 /// <summary>
 /// 线性渐变填充（替代 Java AWT LinearGradientPaint）。
-/// <para>注意：当前版本写入 OFD 时以中点插值纯色近似。</para>
+/// <para>写入 OFD 时生成 GB/T 33190 §8.3.4.2 轴向渐变底纹（AxialShd）；仅用于文字时以中点纯色近似。</para>
 /// </summary>
 public class OFDLinearGradientPaint : IPaint
 {
@@ -80,7 +80,7 @@ public class OFDLinearGradientPaint : IPaint
 
 /// <summary>
 /// 径向渐变填充（替代 Java AWT RadialGradientPaint）。
-/// <para>注意：当前版本写入 OFD 时以中点插值纯色近似。</para>
+/// <para>写入 OFD 时生成 GB/T 33190 §8.3.4.2 径向渐变底纹（RadialShd）；仅用于文字时以中点纯色近似。</para>
 /// </summary>
 public class OFDRadialGradientPaint : IPaint
 {
@@ -116,7 +116,7 @@ public class OFDRadialGradientPaint : IPaint
 
 /// <summary>
 /// 渐变填充工具类（替代 Java AWT GradientPaint）。
-/// <para>注意：当前版本写入 OFD 时以中点插值纯色近似（渐变 Shading 规范尚未支持）。</para>
+/// <para>写入 OFD 时生成 GB/T 33190 §8.3.4.2 轴向渐变底纹（AxialShd）；Cyclic 映射为 Reflect。</para>
 /// </summary>
 public class OFDGradientPaint : IPaint
 {

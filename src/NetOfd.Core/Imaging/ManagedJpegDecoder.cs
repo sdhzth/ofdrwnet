@@ -6,9 +6,10 @@ using NetOfd.Core.Rendering;
 namespace NetOfd.Core.Imaging;
 
 /// <summary>
-/// 纯 BCL Baseline JPEG 解码器（P2：去 SkiaSharp）。支持 SOF0 baseline、DQT/DHT/SOS，
+/// 纯 BCL JPEG 解码器。支持 SOF0/SOF1 baseline 与 SOF2 渐进式（交错/非交错扫描、
+/// DC/AC 逐次逼近、DC/AC 细化扫描、重启标记、8/16 位量化表），
 /// 分量 1/3、H/V 采样 1~4，YCbCr 与灰度；输出 RGBA8888 <see cref="RasterBitmap"/>。
-/// <para>不依赖 System.Drawing / SkiaSharp / 任何第三方库；渐进式 JPEG (SOF2) 不支持，抛出明确异常。</para>
+/// <para>不依赖 System.Drawing / SkiaSharp / 任何第三方库。</para>
 /// </summary>
 public static class ManagedJpegDecoder
 {
@@ -44,6 +45,10 @@ public static class ManagedJpegDecoder
         public int Pred;
         public double[] Quant = new double[64]; // 已折叠 AAN 双向预缩放因子（natural 布局）
         public double[] Samples = Array.Empty<double>();
+        // 渐进式：按 (ScanBlocksX, ScanBlocksY) 块网格存储的量化后 DCT 系数（zigzag 索引 k）
+        public int ScanBlocksX, ScanBlocksY;
+        public double[] Coeff = Array.Empty<double>();
+        public bool[] CoeffTouched = Array.Empty<bool>();
     }
 
     private sealed class Huff
@@ -94,7 +99,7 @@ public static class ManagedJpegDecoder
             private readonly Dictionary<int, double[]> _quants = new();
             private readonly List<Component> _comps = new();
             private int _w, _h, _precision, _restartInterval;
-            private bool _gray;
+            private bool _gray, _progressive;
 
             // AAN IDCT 的块级复用缓冲：整幅图所有 8×8 块共用，零分配。
             private readonly double[] _coeffBuf = new double[64];
@@ -117,7 +122,12 @@ public static class ManagedJpegDecoder
                     byte marker = _d[_pos++];
                     if (marker == 0xD8 || marker == 0x01) continue;
                     if (marker == 0xD9) break; // EOI
-                    if (marker == 0xDA) { Scan(); break; }
+                    if (marker == 0xDA)
+                    {
+                        if (_progressive) ProgressiveScan();
+                        else { Scan(); break; } // 基线退出路径与改动前完全一致
+                        continue;               // 渐进式允许多个 SOS，扫描间可插入 DHT/DQT/DRI
+                    }
                     int len = (_d[_pos] << 8) | _d[_pos + 1];
                     if (len < 2 || _pos + len > _d.Length) throw new InvalidDataException($"JPEG 段长度非法 marker=0x{marker:X2}");
                     int segEnd = _pos + len;
@@ -125,7 +135,7 @@ public static class ManagedJpegDecoder
                     {
                         case 0xC0: Sof(segEnd); break;
                         case 0xC1: Sof(segEnd); break;
-                        case 0xC2: throw new NotSupportedException("渐进式 JPEG (SOF2) 暂不支持");
+                        case 0xC2: Sof(segEnd); _progressive = true; break;
                         case 0xC4: Dht(segEnd); break;
                         case 0xDB: Dqt(segEnd); break;
                         case 0xDD: _restartInterval = (_d[_pos + 2] << 8) | _d[_pos + 3]; break;
@@ -134,6 +144,7 @@ public static class ManagedJpegDecoder
                     _pos = segEnd;
                 }
                 if (_comps.Count == 0 || _w <= 0 || _h <= 0) throw new InvalidDataException("JPEG 缺少 SOF 或尺寸非法");
+                if (_progressive) return OutputProgressive();
                 return Output();
             }
 
@@ -166,7 +177,7 @@ public static class ManagedJpegDecoder
                 while (p < end)
                 {
                     int pq = _d[p] >> 4, tq = _d[p] & 15; p++;
-                    if (pq > 1) throw new NotSupportedException("16 位量化表暂不支持");
+                    if (pq > 1) throw new NotSupportedException($"JPEG 量化表精度 {pq} 超出 8/16 位范围");
                     var q = new double[64];
                     for (int i = 0; i < 64; i++)
                     {
@@ -244,6 +255,269 @@ public static class ManagedJpegDecoder
                             DecodeBlock(c, bits, mx * c.BlockW * 8 + bx * 8, my * c.BlockH * 8 + by * 8);
                     }
                 }
+            }
+
+            /// <summary>初始化渐进式各分量的几何与系数缓冲（仅在首个 SOS 调用一次）。</summary>
+            private void InitProgressiveGeometry()
+            {
+                if (_comps[0].Samples.Length > 0) return;
+                int maxH = 0, maxV = 0;
+                foreach (var c in _comps) { maxH = Math.Max(maxH, c.Hs); maxV = Math.Max(maxV, c.Vs); }
+                int mcusX = (_w + maxH * 8 - 1) / (maxH * 8);
+                int mcusY = (_h + maxV * 8 - 1) / (maxV * 8);
+                foreach (var c in _comps)
+                {
+                    c.Sx = c.Hs / (double)maxH;
+                    c.Sy = c.Vs / (double)maxV;
+                    c.W = mcusX * c.Hs * 8;
+                    c.H = mcusY * c.Vs * 8;
+                    c.Stride = c.W;
+                    c.Samples = new double[c.W * c.H];
+                    // T.81：非交错扫描的块网格按分量实际像素宽高计算，可小于 MCU 补齐网格
+                    int compW = (_w * c.Hs + maxH - 1) / maxH;
+                    int compH = (_h * c.Vs + maxV - 1) / maxV;
+                    c.ScanBlocksX = (compW + 7) / 8;
+                    c.ScanBlocksY = (compH + 7) / 8;
+                    int nBlocks = (c.W / 8) * (c.H / 8);
+                    c.Coeff = new double[nBlocks * 64];
+                    c.CoeffTouched = new bool[nBlocks];
+                }
+            }
+
+            /// <summary>
+            /// SOF2 渐进式单次扫描：解析 SOS 的 Ss/Se/Ah/Al，处理 DC/AC 首扫描与逐次逼近细化，
+            /// 支持交错（Ns=Nf）与非交错（Ns=1）扫描、重启标记及扫描间 DHT/DQT 更新。
+            /// </summary>
+            private void ProgressiveScan()
+            {
+                InitProgressiveGeometry();
+                int ns = _d[_pos + 2];
+                int p = _pos + 3;
+                var scanComps = new List<Component>(ns);
+                for (int i = 0; i < ns; i++)
+                {
+                    int cs = _d[p], td = _d[p + 1] >> 4, ta = _d[p + 1] & 15; p += 2;
+                    var c = _comps.Find(x => x.Id == cs) ?? throw new InvalidDataException($"SOS 引用未知分量 {cs}");
+                    c.Td = td; c.Ta = ta;
+                    scanComps.Add(c);
+                }
+                int ss = _d[p], se = _d[p + 1], ah = _d[p + 2] >> 4, al = _d[p + 2] & 15;
+                _pos = p + 3;
+                if (ss > se || se > 63 || ah > 13 || al > 13 || (ah > 0 && al != ah - 1))
+                    throw new InvalidDataException($"JPEG 渐进式扫描参数非法 Ss={ss} Se={se} Ah={ah} Al={al}");
+                if (ss == 0 && se != 0) throw new InvalidDataException("JPEG DC 扫描 Se 必须为 0");
+                bool interleaved = ns > 1;
+                if (interleaved && ns != _comps.Count)
+                    throw new InvalidDataException("JPEG 交错扫描必须包含全部分量");
+
+                int maxH = 0, maxV = 0;
+                foreach (var c in _comps) { maxH = Math.Max(maxH, c.Hs); maxV = Math.Max(maxV, c.Vs); }
+                int mcusX = (_w + maxH * 8 - 1) / (maxH * 8);
+                int mcusY = (_h + maxV * 8 - 1) / (maxV * 8);
+
+                var bits = new BitReader(_d, ref _pos) { StopAtMarker = true };
+                int restart = 0, eobRun = 0;
+                if (ss == 0 && ah == 0) foreach (var c in scanComps) c.Pred = 0;
+
+                if (interleaved)
+                {
+                    for (int my = 0; my < mcusY && !bits.AtMarker; my++)
+                    for (int mx = 0; mx < mcusX && !bits.AtMarker; mx++)
+                    {
+                        if (RestartIfNeeded(bits, ref restart)) eobRun = 0;
+                        foreach (var c in scanComps)
+                        {
+                            // 交错扫描中 MCU 边缘填充块仍被编码，必须逐块消费，不能按图像实际宽高跳过
+                            int gridX = c.W / 8;
+                            for (int by = 0; by < c.Vs && !bits.AtMarker; by++)
+                            for (int bx = 0; bx < c.Hs && !bits.AtMarker; bx++)
+                            {
+                                int gx = mx * c.Hs + bx, gy = my * c.Vs + by;
+                                DecodeProgressiveBlock(c, bits, gy * gridX + gx, ss, se, ah, al, ref eobRun);
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    var c = scanComps[0];
+                    int gridX = c.W / 8;
+                    for (int by = 0; by < c.ScanBlocksY && !bits.AtMarker; by++)
+                    for (int bx = 0; bx < c.ScanBlocksX && !bits.AtMarker; bx++)
+                    {
+                        if (RestartIfNeeded(bits, ref restart)) eobRun = 0;
+                        DecodeProgressiveBlock(c, bits, by * gridX + bx, ss, se, ah, al, ref eobRun);
+                    }
+                }
+                _pos = bits.AtMarker ? bits.MarkerPos : bits.Position;
+            }
+
+            private bool RestartIfNeeded(BitReader bits, ref int restart)
+            {
+                restart++;
+                if (_restartInterval > 0 && restart > 0 && (restart % _restartInterval) == 0)
+                {
+                    bits.SkipRestartMarker();
+                    return true;
+                }
+                return false;
+            }
+
+            /// <summary>
+            /// 渐进式单块解码，EOBRUN 跨块传递（对齐 libjpeg jdphuff.c 的
+            /// decode_mcu_AC_first / decode_mcu_AC_refine 语义）。
+            /// </summary>
+            private void DecodeProgressiveBlock(Component c, BitReader bits, int blockIdx,
+                int ss, int se, int ah, int al, ref int eobRun)
+            {
+                int baseIdx = blockIdx * 64;
+                if (ss == 0)
+                {
+                    if (ah == 0)
+                    {
+                        int dcN = bits.ReceiveHuff(_dc[c.Td]);
+                        if (dcN < 0) return;
+                        int t = Extend(bits.Receive(dcN), dcN);
+                        c.Pred += t;
+                        c.Coeff[baseIdx] = c.Pred * (1 << al);
+                    }
+                    else
+                    {
+                        // DC 细化（T.81 G.1.2.2 / libjpeg decode_mcu_DC_refine）：位为 1 时加 2^Al
+                        int bit = bits.Receive(1);
+                        if (bits.AtMarker) return;
+                        if (bit == 1) c.Coeff[baseIdx] += 1 << al;
+                    }
+                    c.CoeffTouched[blockIdx] = true;
+                    return;
+                }
+                if (ah == 0)
+                {
+                    // AC 首扫描：非零系数直接写入 zigzag 索引 k；EOB 携带 EOBr 游程跨块生效
+                    if (eobRun > 0) { eobRun--; return; }
+                    int k = ss;
+                    while (k <= se)
+                    {
+                        int rs = bits.ReceiveHuff(_ac[c.Ta]);
+                        if (rs < 0) return;
+                        int r = rs >> 4, s = rs & 15;
+                        if (s != 0)
+                        {
+                            k += r;
+                            if (k > se) break;
+                            int v = Extend(bits.Receive(s), s);
+                            if (bits.AtMarker) return;
+                            c.Coeff[baseIdx + k] = v << al;
+                            k++;
+                        }
+                        else if (r == 15) k += 16; // ZRL
+                        else
+                        {
+                            eobRun = 1 << r;
+                            if (r > 0) { eobRun += bits.Receive(r); if (bits.AtMarker) return; }
+                            eobRun--; // 当前块已处理
+                            break;
+                        }
+                    }
+                    c.CoeffTouched[blockIdx] = true;
+                }
+                else
+                {
+                    // AC 细化： Huffman 符号 s=1 表示新非零系数（读 1 位定符号）；
+                    // 遍历到该位置途中所有已非零系数都要消费 1 位修正位；EOB 后继续消费余下已非零系数修正位。
+                    int p1 = 1 << al, m1 = -p1;
+                    int k = ss;
+                    if (eobRun == 0)
+                    {
+                        for (; k <= se; k++)
+                        {
+                            int rs = bits.ReceiveHuff(_ac[c.Ta]);
+                            if (rs < 0) return;
+                            int r = rs >> 4, s = rs & 15;
+                            int newCoef = 0;
+                            if (s != 0)
+                            {
+                                int bit = bits.Receive(1);
+                                if (bits.AtMarker) return;
+                                newCoef = bit != 0 ? p1 : m1;
+                            }
+                            else if (r != 15)
+                            {
+                                eobRun = 1 << r;
+                                if (r > 0) { eobRun += bits.Receive(r); if (bits.AtMarker) return; }
+                                break;
+                            }
+                            do
+                            {
+                                double cur = c.Coeff[baseIdx + k];
+                                if (cur != 0)
+                                {
+                                    int bit = bits.Receive(1);
+                                    if (bits.AtMarker) return;
+                                    if (bit != 0 && (((int)cur) & p1) == 0)
+                                        c.Coeff[baseIdx + k] = cur + (cur >= 0 ? p1 : m1);
+                                }
+                                else
+                                {
+                                    if (--r < 0) break;
+                                }
+                                k++;
+                            } while (k <= se);
+                            if (newCoef != 0) c.Coeff[baseIdx + k] = newCoef;
+                        }
+                    }
+                    if (eobRun > 0)
+                    {
+                        for (; k <= se; k++)
+                        {
+                            double cur = c.Coeff[baseIdx + k];
+                            if (cur != 0)
+                            {
+                                int bit = bits.Receive(1);
+                                if (bits.AtMarker) return;
+                                if (bit != 0 && (((int)cur) & p1) == 0)
+                                    c.Coeff[baseIdx + k] = cur + (cur >= 0 ? p1 : m1);
+                            }
+                        }
+                        eobRun--;
+                    }
+                    c.CoeffTouched[blockIdx] = true;
+                }
+            }
+
+            /// <summary>所有渐进式扫描完成后统一反量化 + AAN IDCT，再复用 Output() 做上采样与色彩转换。</summary>
+            private RasterBitmap OutputProgressive()
+            {
+                var block = new double[64];
+                foreach (var c in _comps)
+                {
+                    int bxCount = c.ScanBlocksX, byCount = c.ScanBlocksY, gridX = c.W / 8;
+                    for (int by = 0; by < byCount; by++)
+                    for (int bx = 0; bx < bxCount; bx++)
+                    {
+                        int bIdx = by * gridX + bx;
+                        if (!c.CoeffTouched[bIdx]) continue;
+                        Array.Clear(block);
+                        int baseIdx = bIdx * 64;
+                        for (int k = 0; k < 64; k++)
+                        {
+                            double cv = c.Coeff[baseIdx + k];
+                            if (cv == 0) continue;
+                            int nat = ZigZag[k];
+                            block[nat] = cv * c.Quant[nat];
+                        }
+                        Idsct(block);
+                        int ox = bx * 8, oy = by * 8;
+                        for (int y = 0; y < 8; y++)
+                        for (int x = 0; x < 8; x++)
+                        {
+                            int px = ox + x, py = oy + y;
+                            if (px < c.W && py < c.H)
+                                c.Samples[py * c.Stride + px] = block[y * 8 + x] + 128;
+                        }
+                    }
+                }
+                return Output();
             }
 
             private void DecodeBlock(Component c, BitReader bits, int ox, int oy)
@@ -498,8 +772,25 @@ public static class ManagedJpegDecoder
             private readonly byte[] _d;
             private int _p;
             private int _buf, _cnt;
+            /// <summary>熵编码遇非 0xFF00 标记时为 true，<see cref="MarkerPos"/> 指向该标记的 0xFF。</summary>
+            public bool AtMarker { get; private set; }
+            public int MarkerPos { get; private set; } = -1;
+            /// <summary>渐进式多扫描需优雅停在下一标记；baseline 保持遇标记抛异常。</summary>
+            public bool StopAtMarker;
+            public int Position => _p;
             public BitReader(byte[] d, ref int pos) { _d = d; _p = pos; }
             public void AlignToByte() { _buf = 0; _cnt = 0; }
+            /// <summary>丢弃字节对齐后的缓冲位并跳过 RSTn 标记，供重启间隔使用。</summary>
+            public void SkipRestartMarker()
+            {
+                _buf = 0; _cnt = 0; AtMarker = false; MarkerPos = -1;
+                if (_p < _d.Length && _d[_p] == 0xFF)
+                {
+                    while (_p < _d.Length && _d[_p] == 0xFF) _p++;
+                    if (_p < _d.Length && (_d[_p] & 0xF8) == 0xD0) _p++;
+                    else throw new InvalidDataException("JPEG 缺少预期的 RSTn 标记");
+                }
+            }
             public int ReceiveHuff(Huff h)
             {
                 // O(1) 查表：peek 9 位，若该码长 ≤9 直接得到符号与码长。
@@ -520,7 +811,9 @@ public static class ManagedJpegDecoder
                 int code = 0;
                 for (int l = 1; l <= 16; l++)
                 {
+                    if (AtMarker) return -1;
                     code = (code << 1) | ReadBit();
+                    if (AtMarker) return -1;
                     for (int i = 0; i < h.Length.Length; i++)
                         if (h.Length[i] == l && h.Code[i] == code) return h.Symbol[i];
                 }
@@ -552,6 +845,7 @@ public static class ManagedJpegDecoder
                     if (b == 0xFF)
                     {
                         if (_p < _d.Length && _d[_p] == 0x00) _p++;
+                        else if (StopAtMarker) { AtMarker = true; MarkerPos = _p - 1; return 0; }
                         else throw new InvalidDataException("JPEG 熵编码中遇到未预期标记");
                     }
                     _buf = b; _cnt = 8;
@@ -571,6 +865,7 @@ public static class ManagedJpegDecoder
                     if (b == 0xFF)
                     {
                         if (_p < _d.Length && _d[_p] == 0x00) _p++;
+                        else if (StopAtMarker) { AtMarker = true; MarkerPos = _p - 1; return 0; }
                         else throw new InvalidDataException("JPEG 熵编码中遇到未预期标记");
                     }
                     _buf = (_buf << 8) | b;
