@@ -1,6 +1,7 @@
 using NetOfd.Core.PageDescription.Font;
 using NetOfd.Converter.ManagedSkia;
 using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 
 namespace NetOfd.Converter;
@@ -62,12 +63,18 @@ public static class OfdFontCache
     }
 
     /// <summary>字体字节内容 hash（SHA256 前 8 字节，小端转 ulong），0 表示无字节。</summary>
+    /// 内嵌字体字节由 VirtualContainer.GetRaw 返回同一 byte[] 引用，
+    /// 按引用弱缓存 hash 后，同一份字体只做一次 SHA256（intro.ofd 可省约 133MB 重复哈希）。
+    private static readonly ConditionalWeakTable<byte[], StrongBox<ulong>> HashByRef = new();
     private static ulong HashFontBytes(byte[]? bytes)
     {
         if (bytes is null || bytes.Length == 0) return 0;
-        Span<byte> hash = stackalloc byte[32];
-        SHA256.HashData(bytes, hash);
-        return System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(hash);
+        return HashByRef.GetValue(bytes, static b =>
+        {
+            Span<byte> hash = stackalloc byte[32];
+            SHA256.HashData(b, hash);
+            return new StrongBox<ulong>(System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(hash));
+        }).Value;
     }
 
     /// <summary>

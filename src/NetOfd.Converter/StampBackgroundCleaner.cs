@@ -37,8 +37,8 @@ public static class StampBackgroundCleaner
     }
 
     /// <summary>
-    /// 兼容旧 Skia 路径的薄适配层：把 SKBitmap 转为 RasterBitmap 调用纯托管核心。
-    /// TODO: 随 OfdPageRenderer 一起移除（去 SkiaSharp 最终目标）。
+    /// 兼容薄适配层：把 SKBitmap 转为 RasterBitmap 调用纯托管核心。
+    /// 核心算法已完全托管，此重载仅用于保留既有调用方兼容性。
     /// </summary>
     public static bool Clear(SKBitmap bitmap, int threshold)
     {

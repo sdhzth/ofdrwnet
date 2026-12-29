@@ -268,12 +268,28 @@ public sealed class CffOutliner : IGlyphSource
     {
         if (gid >= _charStrings.Count) return new ManagedGlyph(Array.Empty<GlyphPoint>(), Array.Empty<int>(), 0);
         var cs = _charStrings[gid];
+        // PDF 子集字体原位抹除留下的全 0x00/0x01 占位程序须规范化为 endchar，
+        // 否则 0x00 会持续压栈、0x01(hstem) 会推高 hintCount 并干扰 hintmask 宽度。
+        if (IsScrubbedCharstring(cs)) cs = EndCharProgram;
         int fdIndex = _fdSelectByGid.TryGetValue(gid, out var f) ? f : 0;
         var locals = _localSubrs.Count > fdIndex ? _localSubrs[fdIndex] : (_localSubrs.Count > 0 ? _localSubrs[0] : new List<byte[]>());
         var ctx = new Type2Context(this, locals, _globalSubrs, _isCff2 ? _cff2 : null,
             fdIndex < _cff2?.FdVsIndices.Count ? _cff2!.FdVsIndices[fdIndex] : 0);
         ctx.Execute(cs, 0);
         return new ManagedGlyph(ctx.Points, ctx.ContourEnds, _advances[gid]);
+    }
+
+    private static readonly byte[] EndCharProgram = { 14 };
+
+    /// <summary>判断是否为原位抹除留下的全 0x00 / 0x01 占位字形程序。</summary>
+    private static bool IsScrubbedCharstring(byte[] cs)
+    {
+        if (cs.Length == 0) return false;
+        byte fill = cs[0];
+        if (fill != 0x00 && fill != 0x01) return false;
+        for (int i = 1; i < cs.Length; i++)
+            if (cs[i] != fill) return false;
+        return true;
     }
 
     // ---- CFF 基础结构 ----

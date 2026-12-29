@@ -172,6 +172,65 @@ public class IccColorConvertTest
         return b;
     }
 
+    /// <summary>paraType 参数曲线 ICC.1 function type 0..4 求值。</summary>
+    [Fact]
+    public void ParaCurve_AllFunctionTypes_EvaluatePerIccSpec()
+    {
+        var curveType = typeof(IccProfile).Assembly.GetType("NetOfd.Converter.Icc.IccTransform+Curve")!;
+        var parse = curveType.GetMethod("TryParsePara", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+        var eval = curveType.GetMethod("Eval", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+
+        object? Curve(int func, params double[] parameters)
+        {
+            var b = new byte[12 + parameters.Length * 4];
+            WriteU16(b, 8, (ushort)func);
+            for (int i = 0; i < parameters.Length; i++)
+                WriteI32(b, 12 + i * 4, (int)Math.Round(parameters[i] * 65536.0));
+            var args = new object?[] { b, 0, 0 };
+            return parse.Invoke(null, args);
+        }
+        double Eval(object? curve, double x) => (double)eval.Invoke(curve, new object[] { x })!;
+
+        Assert.InRange(Eval(Curve(0, 2.0), 0.5), 0.249, 0.251);                       // X^g
+        Assert.InRange(Eval(Curve(1, 2.0, 1.0, 0.0), 0.5), 0.249, 0.251);             // (aX+b)^g
+        Assert.Equal(0, Eval(Curve(1, 2.0, 1.0, -0.5), 0.25));                        // X < -b/a → 0
+        Assert.InRange(Eval(Curve(2, 1.0, 1.0, 0.0, 0.25), 0.5), 0.749, 0.751);       // (aX+b)^g + c
+        Assert.InRange(Eval(Curve(2, 1.0, 1.0, -0.5, 0.25), 0.25), 0.249, 0.251);     // 越界 → c
+        Assert.InRange(Eval(Curve(3, 1.0, 1.0, -0.5, 0.5), 0.25), 0.124, 0.126);      // 越界 → cX
+        Assert.InRange(Eval(Curve(4, 1.0, 1.0, 0.0, 0.5, 0.1, 0.2), 0.5), 0.599, 0.601);
+        Assert.InRange(Eval(Curve(4, 1.0, 1.0, -0.5, 0.5, 0.1, 0.2), 0.25), 0.324, 0.326);
+        Assert.Null(Curve(5, 1.0)); // 未定义函数类型
+    }
+
+    /// <summary>mAB 标签的 A 阶段使用 paraType 时，整条 A→CLUT→M→B 管线应正常解析求值。</summary>
+    [Fact]
+    public void LutAtoB_WithParaCurve_ShouldParseAndApply()
+    {
+        var lutType = typeof(IccProfile).Assembly.GetType("NetOfd.Converter.Icc.IccTransform+LutAtoB")!;
+        var tryParse = lutType.GetMethod("TryParse", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+        var apply = lutType.GetMethod("Apply", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+
+        var b = new byte[69];
+        Encoding.ASCII.GetBytes("mAB ").CopyTo(b, 0);
+        b[8] = 1; b[9] = 1;
+        // A 阶段 @12：para type 0, g=2
+        Encoding.ASCII.GetBytes("para").CopyTo(b, 12);
+        WriteU16(b, 20, 0); WriteI32(b, 24, 2 * 65536);
+        // CLUT @28：grid=2, dims=1, 恒等 1D 表 (0 → 65535)
+        Encoding.ASCII.GetBytes("clut").CopyTo(b, 28);
+        b[36] = 2; b[37] = 1;
+        WriteU16(b, 41, 0); WriteU16(b, 43, ushort.MaxValue);
+        // M 阶段 @45、B 阶段 @57：curv count=0 恒等
+        Encoding.ASCII.GetBytes("curv").CopyTo(b, 45);
+        Encoding.ASCII.GetBytes("curv").CopyTo(b, 57);
+
+        var args = new object?[] { b, 0, b.Length, true };
+        var lut = tryParse.Invoke(null, args);
+        Assert.NotNull(lut);
+        var result = (double[])apply.Invoke(lut, new object[] { new double[] { 0.5 } })!;
+        Assert.InRange(result[0], 0.249, 0.251);
+    }
+
     private static void AssertColorClose(int[] expected, int[] actual, int tolerance)
     {
         for (int i = 0; i < 3; i++)

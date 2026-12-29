@@ -303,7 +303,14 @@ public sealed class IccTransform
                         else bcurves ??= Repeat(curve, oc);
                         break;
                     case "para":
-                        return null; // 参数曲线暂不支持
+                        {
+                            var para = Curve.TryParsePara(b, p, out len);
+                            if (para is null || p + len > off + size) return null;
+                            if (a is null) a = Repeat(para, ic);
+                            else if (m is null) m = Repeat(para, ic);
+                            else bcurves ??= Repeat(para, oc);
+                            break;
+                        }
                     case "clut":
                         {
                             int grid = b[p + 8];
@@ -358,11 +365,14 @@ public sealed class IccTransform
         }
     }
 
-    /// <summary>curveType：count=0 恒等，count=1 伽马，count≥2 采样表。</summary>
+    /// <summary>curveType：count=0 恒等，count=1 伽马，count≥2 采样表；并支持 paraType 参数曲线。</summary>
     internal sealed class Curve
     {
         private readonly double[]? _table;
         private readonly double _gamma;
+        private readonly double[]? _para;
+        private readonly int _paraFunc;
+
         internal Curve(byte[] b, int off)
         {
             uint count = BinaryPrimitives.ReadUInt32BigEndian(b.AsSpan(off + 8, 4));
@@ -373,9 +383,29 @@ public sealed class IccTransform
                 for (int i = 0; i < count; i++) _table[i] = BinaryPrimitives.ReadUInt16BigEndian(b.AsSpan(off + 12 + i * 2, 2)) / 65535.0;
             }
         }
+
+        private Curve(int func, double[] parameters) { _paraFunc = func; _para = parameters; }
+
+        /// <summary>解析 paraType（ICC.1 function type 0..4）；失败返回 null，len 为标签字节数。</summary>
+        internal static Curve? TryParsePara(byte[] b, int off, out int len)
+        {
+            len = 0;
+            if (off + 12 > b.Length) return null;
+            int func = BinaryPrimitives.ReadUInt16BigEndian(b.AsSpan(off + 8, 2));
+            int count = func switch { 0 => 1, 1 => 3, 2 or 3 => 4, 4 => 6, _ => -1 };
+            if (count < 0) return null;
+            len = 12 + count * 4;
+            if (off + len > b.Length) return null;
+            var p = new double[count];
+            for (int i = 0; i < count; i++)
+                p[i] = BinaryPrimitives.ReadInt32BigEndian(b.AsSpan(off + 12 + i * 4, 4)) / 65536.0;
+            return new Curve(func, p);
+        }
+
         internal double Eval(double x)
         {
             x = Math.Clamp(x, 0, 1);
+            if (_para is not null) return Math.Clamp(EvalPara(x), 0, 1);
             if (_table is not null)
             {
                 double pos = x * (_table.Length - 1);
@@ -384,6 +414,26 @@ public sealed class IccTransform
                 return _table[i] + (_table[j] - _table[i]) * f;
             }
             return Math.Pow(x, _gamma == 0 ? 1 : _gamma);
+        }
+
+        private double EvalPara(double x)
+        {
+            var p = _para!;
+            double g = p[0];
+            double a = _paraFunc >= 1 ? p[1] : 0;
+            double b = _paraFunc >= 1 ? p[2] : 0;
+            double c = _paraFunc >= 2 ? p[3] : 0;
+            double e = _paraFunc >= 4 ? p[4] : 0;
+            double f = _paraFunc >= 4 ? p[5] : 0;
+            switch (_paraFunc)
+            {
+                case 0: return Math.Pow(x, g);
+                case 1: return a * x + b >= 0 ? Math.Pow(a * x + b, g) : 0;
+                case 2: return a * x + b >= 0 ? Math.Pow(a * x + b, g) + c : c;
+                case 3: return a * x + b >= 0 ? Math.Pow(a * x + b, g) : c * x;
+                case 4: return a * x + b >= 0 ? Math.Pow(a * x + b, g) + e : c * x + f;
+                default: return x;
+            }
         }
     }
 
