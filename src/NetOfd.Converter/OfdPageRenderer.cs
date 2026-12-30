@@ -503,7 +503,13 @@ public static class OfdPageRenderer
                 var clipObj = area.ClipObject;
                 if (clipObj is not null)
                 {
-                    // 标准写法：Area/Path 在对象空间，需叠加 Boundary 原点与各级 CTM。
+                    // 裁剪区先在对象空间经 CTM 变换，再平移到 Boundary 原点，最后 ×PPM。
+                    // 与 ApplyGraphicUnitMatrix 的 Scale(PPM)·Translate(Boundary)·CTM 一致；
+                    // 若把 Translate 放在 CTM 之后，Boundary 原点会被 CTM 二次缩放（275× 时飞出画布）。
+                    if (boundary is not null &&
+                        !(boundary.TopLeftX < 0 || boundary.TopLeftY < 0))
+                        m = SKMatrix.Concat(m, SKMatrix.CreateTranslation(
+                            (float)boundary.TopLeftX, (float)boundary.TopLeftY));
                     if (useObjCtm) m = SKMatrix.Concat(m, ToSKMatrix(obj.CTM!));
 
                     var areaCtm = area.CTM ?? (clipObj as CTPath)?.CTM;
@@ -522,20 +528,14 @@ public static class OfdPageRenderer
                     {
                         m = SKMatrix.Concat(m, ToSKMatrix(areaCtm));
                     }
-                    else if (clipObj is CTPath cp && cp.Boundary is { } cb &&
+                    else if (!useObjCtm && clipObj is CTPath cp && cp.Boundary is { } cb &&
                              Math.Abs(cb.Width - 1) < 1e-3 && Math.Abs(cb.Height - 1) < 1e-3 &&
                              boundary is not null && boundary.Width > 0 && boundary.Height > 0)
                     {
                         // Java isUnitClipBox：无 CTM 但裁剪盒为 1×1 → 归一化坐标，按 Boundary 放大。
+                        // TransFlag=true 时 obj.CTM 已承担该缩放，不能再叠加，否则 275× 重复放大把裁剪区推出画布。
                         m = SKMatrix.Concat(m, SKMatrix.CreateScale((float)boundary.Width, (float)boundary.Height));
                     }
-
-                    // 平移到图元原点（Java MatrixUtils.move）。归一化 CTM 的平移分量已把
-                    // 页面坐标映射到原点附近，再叠加 Boundary 原点即恢复页面绝对坐标。
-                    if (boundary is not null &&
-                        !(boundary.TopLeftX < 0 || boundary.TopLeftY < 0)) // 负原点：裁剪框本身已从页面外开始（Java pageAbsoluteClip）
-                        m = SKMatrix.Concat(m, SKMatrix.CreateTranslation(
-                            (float)boundary.TopLeftX, (float)boundary.TopLeftY));
                 }
                 // else 历史写法：坐标已是页面绝对 mm，仅 PPM。
 

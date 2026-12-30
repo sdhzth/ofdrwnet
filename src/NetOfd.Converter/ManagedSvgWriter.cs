@@ -123,16 +123,17 @@ public static class ManagedSvgWriter
                 {
                     body.Append(" fill=\"");
                     AppendColor(body, cmd.Paint.Color);
-                    body.Append('"');
+                    body.Append('"').Append(OpacityAttr(cmd.Paint.Color.A, "fill-opacity"));
                 }
                 if (cmd.Stroke is { } stroke)
                 {
+                    var strokeColor = (stroke.Paint ?? cmd.Paint).Color;
                     double sw = stroke.Width * Math.Max(m.A, m.D);
                     body.Append(" stroke=\"");
-                    AppendColor(body, (stroke.Paint ?? cmd.Paint).Color);
+                    AppendColor(body, strokeColor);
                     body.Append("\" stroke-width=\"");
                     AppendNum(body, Math.Max(0.1, sw));
-                    body.Append('"');
+                    body.Append('"').Append(OpacityAttr(strokeColor.A, "stroke-opacity"));
                     if (stopsDashed(stroke.Dash))
                     {
                         body.Append(" stroke-dasharray=\"");
@@ -252,6 +253,13 @@ public static class ManagedSvgWriter
                     sb.Append('Z'); break;
             }
         }
+    }
+
+    private static string OpacityAttr(byte alpha, string attr)
+    {
+        if (alpha >= 255) return string.Empty;
+        if (alpha == 0) return " " + attr + "=\"0\"";
+        return " " + attr + "=\"" + (alpha / 255.0).ToString("0.###", System.Globalization.CultureInfo.InvariantCulture) + "\"";
     }
 
     private static void AppendColor(StringBuilder sb, RasterColor c)

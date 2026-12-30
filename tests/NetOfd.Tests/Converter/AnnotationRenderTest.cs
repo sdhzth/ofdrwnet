@@ -1,5 +1,6 @@
 using NetOfd.Converter;
 using NetOfd.Core.Annotation.PageAnnot;
+using NetOfd.Core.Rendering;
 using NetOfd.Layout;
 using NetOfd.Layout.Edit;
 using NetOfd.Layout.Element.Canvas;
@@ -179,6 +180,41 @@ public class AnnotationRenderTest
         // 证明内部图元继承了复合对象 alpha（修复前硬编码 1.0 → 纯红，G/B≈0）。
         Assert.True(semi.Green > opaque.Green + 60 && semi.Blue > opaque.Blue + 60,
             $"内部图元应继承复合对象 alpha 而变淡，实际不透明={opaque} 半透明={semi}");
+    }
+
+    /// <summary>
+    /// P0-1 SVG 路径回归：带 Alpha 的图元必须在 SVG 输出中体现为 fill-opacity / stroke-opacity，
+    /// 否则半透明遮罩会变成不透明纯色块（intro 第 17 页 CompositeObject Alpha=102 整页变黑）。
+    /// </summary>
+    [Fact]
+    public void ManagedSvgWriter_SemiTransparentPaint_ShouldEmitOpacity()
+    {
+        static RasterPage Page(byte alpha) => new()
+        {
+            Width = 10, Height = 10, Dpi = 25.4,
+            Commands = new[]
+            {
+                new RasterCommand
+                {
+                    Path = new[]
+                    {
+                        new RasterSegment(RasterVerb.Move, new RasterPoint(1, 1)),
+                        new RasterSegment(RasterVerb.Line, new RasterPoint(9, 1)),
+                        new RasterSegment(RasterVerb.Line, new RasterPoint(9, 9)),
+                        new RasterSegment(RasterVerb.Close, default),
+                    },
+                    Paint = new RasterPaint(new RasterColor(255, 0, 0, alpha)),
+                    Stroke = new StrokeOptions(1, new RasterPaint(new RasterColor(0, 0, 255, alpha))),
+                }
+            }
+        };
+
+        var opaque = ManagedSvgWriter.Write(Page(255));
+        var semi = ManagedSvgWriter.Write(Page(102));
+        Assert.DoesNotContain("opacity", opaque);
+        Assert.Contains("fill=\"#ff0000\" fill-opacity=\"0.4\"", semi);
+        Assert.Contains("stroke=\"#0000ff\"", semi);
+        Assert.Contains("stroke-opacity=\"0.4\"", semi);
     }
 
     /// <summary>构造含 CompositeObject 的最小 OFD：图层引用矢量图资源（红色 100x100 图）。</summary>

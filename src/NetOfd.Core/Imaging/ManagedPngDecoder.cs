@@ -7,7 +7,8 @@ namespace NetOfd.Core.Imaging;
 /// <summary>
 /// 纯托管 PNG 解码器（无 SkiaSharp / 无 System.Drawing）：解析 IHDR/PLTE/tRNS/IDAT/IEND，
 /// 逐扫描线反滤波（None/Sub/Up/Average/Paeth），输出 RGBA8888 <see cref="RasterBitmap"/>。
-/// <para>支持 8-bit 灰度/RGB/RGBA/调色板，支持 Adam7 隔行（通过逐 pass 反滤波后合成）。</para>
+/// <para>支持灰度/调色板 1/2/4/8/16-bit、RGB/灰度+alpha/RGBA 8/16-bit，
+/// 含 PLTE/tRNS 透明与 Adam7 隔行（逐 pass 反滤波后合成）。</para>
 /// </summary>
 public static class ManagedPngDecoder
 {
@@ -45,9 +46,14 @@ public static class ManagedPngDecoder
             pos += 12 + len;
         }
         if (width <= 0 || height <= 0 || idat.Length == 0) return null;
-        if (bitDepth != 8) return null; // 本实现支持 8bit；其他位深可后续扩展
+        // PNG 规范：colorType 0/3 允许 1/2/4/8/16-bit；2/4/6 允许 8/16-bit。
         int channels = colorType switch { 0 => 1, 2 => 3, 3 => 1, 4 => 2, 6 => 4, _ => -1 };
         if (channels < 0) return null;
+        bool allowedDepth = (colorType is 0 or 3)
+            ? bitDepth is 1 or 2 or 4 or 8 or 16
+            : bitDepth is 8 or 16;
+        if (!allowedDepth) return null;
+        if (colorType == 3 && palette is null) return null;
 
         byte[] raw;
         idat.Position = 0; // 累积 IDAT 后 Position 在末尾，必须归零再解压
@@ -60,10 +66,13 @@ public static class ManagedPngDecoder
         }
         catch { return null; }
 
+        int bitsPerPixel = bitDepth * channels;
+        int filterBpp = Math.Max(1, (bitsPerPixel + 7) / 8); // 反滤波步长以字节计（最小 1）
+
         if (interlace == 0)
         {
-            int stride = width * channels;
-            if (raw.Length < (stride + 1) * height) return null;
+            int stride = (width * bitsPerPixel + 7) / 8;
+            if (raw.Length < (long)(stride + 1) * height) return null;
             var outPx = new byte[width * height * 4];
             var prev = new byte[stride];
             int off = 0;
@@ -72,9 +81,9 @@ public static class ManagedPngDecoder
                 int filter = raw[off++];
                 var cur = new byte[stride];
                 Buffer.BlockCopy(raw, off, cur, 0, stride); off += stride;
-                Unfilter(cur, prev, filter, stride, channels);
+                Unfilter(cur, prev, filter, stride, filterBpp);
                 for (int x = 0; x < width; x++)
-                    WritePixel(outPx, x, y, width, height, cur, x * channels, colorType, palette, trns);
+                    WritePixel(outPx, x, y, width, height, cur, x, bitDepth, channels, colorType, palette, trns);
                 Buffer.BlockCopy(cur, 0, prev, 0, stride);
             }
             return new RasterBitmap(width, height, outPx);
@@ -95,15 +104,15 @@ public static class ManagedPngDecoder
                 ph += Math.Max(0, (height - yStart[pass][i] + yStep[pass][i] - 1) / yStep[pass][i]);
             }
             if (pw <= 0 || ph <= 0) continue;
-            int stride = pw * channels;
-            if (rp + (stride + 1) * ph > raw.Length) return null;
+            int stride = (pw * bitsPerPixel + 7) / 8;
+            if (rp + (long)(stride + 1) * ph > raw.Length) return null;
             var prev = new byte[stride];
             for (int py = 0; py < ph; py++)
             {
                 int filter = raw[rp++];
                 var cur = new byte[stride];
                 Buffer.BlockCopy(raw, rp, cur, 0, stride); rp += stride;
-                Unfilter(cur, prev, filter, stride, channels);
+                Unfilter(cur, prev, filter, stride, filterBpp);
                 // 展开到全局坐标（按 pass 内的行/列序号）
                 int gy = 0, idx = 0;
                 for (int i = 0; i < xStart[pass].Length; i++)
@@ -122,7 +131,7 @@ public static class ManagedPngDecoder
                         }
                         sx = seq;
                         var yy = MapPassRow(yStart[pass], yStep[pass], height, gy++);
-                        if (yy >= 0 && yy < height) WritePixel(output, x, yy, width, height, cur, sx * channels, colorType, palette, trns);
+                        if (yy >= 0 && yy < height) WritePixel(output, x, yy, width, height, cur, sx, bitDepth, channels, colorType, palette, trns);
                     }
                     idx += cnt;
                 }
@@ -178,36 +187,86 @@ public static class ManagedPngDecoder
         }
     }
 
-    private static void WritePixel(byte[] dst, int x, int y, int width, int height, byte[] src, int off,
-        int colorType, byte[]? palette, byte[]? trns)
+    /// <summary>读取第 px 个像素的第 sample 个通道原始样本值（支持 1/2/4/8/16-bit 打包）。</summary>
+    private static int ReadSample(byte[] src, int px, int sample, int bitDepth, int channels, out int maxValue)
+    {
+        maxValue = (1 << bitDepth) - 1;
+        int bitPos = px * bitDepth * channels + sample * bitDepth;
+        if (bitDepth == 16)
+        {
+            int bytePos = bitPos >> 3;
+            return bytePos + 1 < src.Length ? (src[bytePos] << 8) | src[bytePos + 1] : 0;
+        }
+        if (bitDepth == 8)
+        {
+            int bytePos = bitPos >> 3;
+            return bytePos < src.Length ? src[bytePos] : 0;
+        }
+        // 1/2/4-bit：从 MSB 起按位提取，末尾不足的填充位忽略
+        int byteIndex = bitPos >> 3;
+        if (byteIndex >= src.Length) return 0;
+        int shift = 8 - bitDepth - (bitPos & 7);
+        return (src[byteIndex] >> shift) & maxValue;
+    }
+
+    private static byte ToByte8(int sample, int bitDepth)
+        => bitDepth == 8 ? (byte)sample
+         : bitDepth == 16 ? (byte)(sample >> 8)
+         : (byte)(sample * 255 / ((1 << bitDepth) - 1));
+
+    private static void WritePixel(byte[] dst, int x, int y, int width, int height, byte[] src, int px,
+        int bitDepth, int channels, int colorType, byte[]? palette, byte[]? trns)
     {
         int k = (y * width + x) * 4;
         switch (colorType)
         {
-            case 0: // 灰度
-                byte g = src[off];
-                dst[k] = dst[k + 1] = dst[k + 2] = g;
-                dst[k + 3] = trns is not null && trns.Length >= 2 && trns[0] == 0 && trns[1] == g ? (byte)0 : (byte)255;
-                break;
-            case 2: // RGB
-                dst[k] = src[off]; dst[k + 1] = src[off + 1]; dst[k + 2] = src[off + 2];
-                dst[k + 3] = trns is not null && trns.Length >= 6 && src[off] == trns[0] && src[off + 1] == trns[2] && src[off + 2] == trns[4] ? (byte)0 : (byte)255;
-                break;
-            case 3: // 调色板
-                int idx = src[off];
-                if (palette is not null && idx * 3 + 2 < palette.Length)
+            case 0: // 灰度（1/2/4/8/16-bit，tRNS 存 2 字节大端原始样本值）
                 {
-                    dst[k] = palette[idx * 3]; dst[k + 1] = palette[idx * 3 + 1]; dst[k + 2] = palette[idx * 3 + 2];
-                    dst[k + 3] = trns is not null && idx < trns.Length ? trns[idx] : (byte)255;
+                    int g = ReadSample(src, px, 0, bitDepth, channels, out _);
+                    byte g8 = ToByte8(g, bitDepth);
+                    dst[k] = dst[k + 1] = dst[k + 2] = g8;
+                    bool transparent = trns is not null && trns.Length >= 2
+                        && ((trns[0] << 8) | trns[1]) == g;
+                    dst[k + 3] = transparent ? (byte)0 : (byte)255;
                 }
-                else dst[k] = dst[k + 1] = dst[k + 2] = dst[k + 3] = 0;
                 break;
-            case 4: // 灰度+alpha
-                dst[k] = dst[k + 1] = dst[k + 2] = src[off];
-                dst[k + 3] = src[off + 1];
+            case 2: // RGB（8/16-bit，tRNS 每通道 2 字节大端）
+                {
+                    int r = ReadSample(src, px, 0, bitDepth, channels, out _);
+                    int g = ReadSample(src, px, 1, bitDepth, channels, out _);
+                    int b = ReadSample(src, px, 2, bitDepth, channels, out _);
+                    dst[k] = ToByte8(r, bitDepth); dst[k + 1] = ToByte8(g, bitDepth); dst[k + 2] = ToByte8(b, bitDepth);
+                    bool transparent = trns is not null && trns.Length >= 6
+                        && ((trns[0] << 8) | trns[1]) == r
+                        && ((trns[2] << 8) | trns[3]) == g
+                        && ((trns[4] << 8) | trns[5]) == b;
+                    dst[k + 3] = transparent ? (byte)0 : (byte)255;
+                }
                 break;
-            case 6: // RGBA
-                dst[k] = src[off]; dst[k + 1] = src[off + 1]; dst[k + 2] = src[off + 2]; dst[k + 3] = src[off + 3];
+            case 3: // 调色板（1/2/4/8-bit 索引；tRNS 按索引给 alpha）
+                {
+                    int idx = ReadSample(src, px, 0, bitDepth, channels, out _);
+                    if (palette is not null && idx * 3 + 2 < palette.Length)
+                    {
+                        dst[k] = palette[idx * 3]; dst[k + 1] = palette[idx * 3 + 1]; dst[k + 2] = palette[idx * 3 + 2];
+                        dst[k + 3] = trns is not null && idx < trns.Length ? trns[idx] : (byte)255;
+                    }
+                    else dst[k] = dst[k + 1] = dst[k + 2] = dst[k + 3] = 0;
+                }
+                break;
+            case 4: // 灰度+alpha（8/16-bit）
+                {
+                    int g = ReadSample(src, px, 0, bitDepth, channels, out _);
+                    int a = ReadSample(src, px, 1, bitDepth, channels, out _);
+                    dst[k] = dst[k + 1] = dst[k + 2] = ToByte8(g, bitDepth);
+                    dst[k + 3] = ToByte8(a, bitDepth);
+                }
+                break;
+            case 6: // RGBA（8/16-bit）
+                {
+                    for (int c = 0; c < 4; c++)
+                        dst[k + c] = ToByte8(ReadSample(src, px, c, bitDepth, channels, out _), bitDepth);
+                }
                 break;
         }
     }
