@@ -34,7 +34,137 @@ public sealed class OfdEditSession : IDisposable
 {
     private readonly Dictionary<string, byte[]> _map;
 
+    // ── 事务 / 撤销重做（页 XML + 资源映射快照粒度） ─────────────
+    private readonly List<Snapshot> _undo = new();
+    private readonly List<Snapshot> _redo = new();
+    private Snapshot? _transactionBase;
+    private int _historyLimit = 32;
+    private int _revision;
+
+    private sealed class Snapshot
+    {
+        public required Dictionary<string, byte[]> Map { get; init; }
+        public required int Revision { get; init; }
+    }
+
     private OfdEditSession(Dictionary<string, byte[]> map) => _map = map;
+
+    private static Dictionary<string, byte[]> CloneMap(Dictionary<string, byte[]> map)
+    {
+        var copy = new Dictionary<string, byte[]>(map.Count, StringComparer.Ordinal);
+        foreach (var kv in map)
+            copy[kv.Key] = (byte[])kv.Value.Clone();
+        return copy;
+    }
+
+    private void Restore(Snapshot snapshot)
+    {
+        _map.Clear();
+        foreach (var kv in snapshot.Map)
+            _map[kv.Key] = (byte[])kv.Value.Clone();
+        _revision = snapshot.Revision;
+    }
+
+    private void CaptureUndo()
+    {
+        // 显式事务中由 Commit() 统一记录事务前基线，避免每次编辑各产生一条撤销记录
+        if (_transactionBase is not null) return;
+        var snap = new Snapshot { Map = CloneMap(_map), Revision = _revision };
+        _undo.Add(snap);
+        while (_undo.Count > _historyLimit)
+            _undo.RemoveAt(0);
+        _redo.Clear();
+        _revision++;
+    }
+
+    /// <summary>当前修订号（初始 0，每次已提交的编辑/撤销/重做递增或回退）。</summary>
+    public int Revision => _revision;
+
+    /// <summary>撤销栈深度。</summary>
+    public int UndoCount => _undo.Count;
+
+    /// <summary>重做栈深度。</summary>
+    public int RedoCount => _redo.Count;
+
+    /// <summary>历史快照上限（默认 32，最小 1）。调小会立即裁剪旧的撤销记录。</summary>
+    public int HistoryLimit
+    {
+        get => _historyLimit;
+        set
+        {
+            if (value < 1) throw new ArgumentOutOfRangeException(nameof(value));
+            _historyLimit = value;
+            while (_undo.Count > _historyLimit)
+                _undo.RemoveAt(0);
+        }
+    }
+
+    /// <summary>是否处于显式事务中。</summary>
+    public bool InTransaction => _transactionBase is not null;
+
+    /// <summary>开始事务：记录当前 _map 快照，事务内的多次编辑在 <see cref="Commit"/> 时只产生一条撤销记录。</summary>
+    public OfdEditSession BeginTransaction()
+    {
+        if (_transactionBase is not null)
+            throw new InvalidOperationException("已处于事务中，请先 Commit 或 Rollback");
+        _transactionBase = new Snapshot { Map = CloneMap(_map), Revision = _revision };
+        return this;
+    }
+
+    /// <summary>提交事务：把事务前的状态写入撤销栈。</summary>
+    public OfdEditSession Commit()
+    {
+        var baseline = _transactionBase ?? throw new InvalidOperationException("当前没有活动事务");
+        _transactionBase = null;
+        _undo.Add(baseline);
+        while (_undo.Count > _historyLimit)
+            _undo.RemoveAt(0);
+        _redo.Clear();
+        _revision++;
+        return this;
+    }
+
+    /// <summary>回滚事务：把 _map 恢复到 BeginTransaction 时的状态，不影响既有撤销/重做栈。</summary>
+    public OfdEditSession Rollback()
+    {
+        var baseline = _transactionBase ?? throw new InvalidOperationException("当前没有活动事务");
+        _transactionBase = null;
+        Restore(baseline);
+        return this;
+    }
+
+    /// <summary>撤销上一条已提交编辑或事务。无历史时返回 false。</summary>
+    public bool Undo()
+    {
+        if (_undo.Count == 0) return false;
+        var current = new Snapshot { Map = CloneMap(_map), Revision = _revision };
+        _redo.Add(current);
+        var prev = _undo[^1];
+        _undo.RemoveAt(_undo.Count - 1);
+        Restore(prev);
+        return true;
+    }
+
+    /// <summary>重做最近一次撤销。无重做记录时返回 false。</summary>
+    public bool Redo()
+    {
+        if (_redo.Count == 0) return false;
+        var current = new Snapshot { Map = CloneMap(_map), Revision = _revision };
+        _undo.Add(current);
+        var next = _redo[^1];
+        _redo.RemoveAt(_redo.Count - 1);
+        Restore(next);
+        return true;
+    }
+
+    /// <summary>清空撤销/重做历史（不影响当前文档内容）；若处于事务中先回滚。</summary>
+    public OfdEditSession ClearHistory()
+    {
+        if (_transactionBase is not null) Rollback();
+        _undo.Clear();
+        _redo.Clear();
+        return this;
+    }
 
     /// <summary><inheritdoc/> 无非托管资源；不会隐式保存，落盘请调用 <see cref="Save()"/>。</summary>
     public void Dispose()
@@ -65,6 +195,7 @@ public sealed class OfdEditSession : IDisposable
     /// <summary>向指定页（1 起）添加注释。</summary>
     public OfdEditSession AddAnnotation(int pageNumber, Annotation annotation)
     {
+        CaptureUndo();
         OfdAnnotator.AddAnnotationCore(_map, pageNumber, new[] { annotation });
         return this;
     }
@@ -72,13 +203,35 @@ public sealed class OfdEditSession : IDisposable
     /// <summary>向指定页（1 起）批量添加注释。</summary>
     public OfdEditSession AddAnnotations(int pageNumber, IReadOnlyList<Annotation> annotations)
     {
+        CaptureUndo();
         OfdAnnotator.AddAnnotationCore(_map, pageNumber, annotations);
+        return this;
+    }
+
+    /// <summary>向指定页追加一段富文本（逐段绘制，置于顶层）。</summary>
+    public OfdEditSession AddRichText(int pageNumber, RichTextDocument document)
+    {
+        ArgumentNullException.ThrowIfNull(document);
+        CaptureUndo();
+        foreach (var paragraph in document.BuildParagraphs())
+            OfdEditor.AddContentCore(_map, pageNumber, new RichTextDocument.ParagraphDrawer(paragraph));
+        return this;
+    }
+
+    /// <summary>替换指定页内容并追加重排后的富文本（页级替换：清空该页原有 Content 再写新内容）。</summary>
+    public OfdEditSession ReplaceRichText(int pageNumber, RichTextDocument document)
+    {
+        ArgumentNullException.ThrowIfNull(document);
+        CaptureUndo();
+        OfdEditor.ReplacePageContentCore(_map, pageNumber, document.BuildParagraphs()
+            .Select(p => (IDrawer)new RichTextDocument.ParagraphDrawer(p)).ToList());
         return this;
     }
 
     /// <summary>向指定页追加绘制内容（置于最顶层）。</summary>
     public OfdEditSession AddContent(int pageNumber, IDrawer drawer)
     {
+        CaptureUndo();
         OfdEditor.AddContentCore(_map, pageNumber, drawer);
         return this;
     }
@@ -89,6 +242,7 @@ public sealed class OfdEditSession : IDisposable
     /// </summary>
     public OfdEditSession AddWatermark(Watermark watermark, int pageNumber)
     {
+        CaptureUndo();
         OfdEditor.AddWatermarkCore(_map, watermark, pageNumber);
         return this;
     }
@@ -107,7 +261,7 @@ public sealed class OfdEditSession : IDisposable
     /// </summary>
     /// <returns>true=已填充；false=区域不存在（不抛错，同 Java get 返回 null）。</returns>
     public bool FillAreaHolder(string areaName, IDrawer drawer)
-        => OfdEditor.FillAreaHolderCore(_map, areaName, drawer);
+        { CaptureUndo(); return OfdEditor.FillAreaHolderCore(_map, areaName, drawer); }
 
     /// <summary>
     /// 向登记区域填充「单元格化」内容（对齐 Java <c>AreaHolderContext.getCell(name)</c>）：
@@ -116,14 +270,14 @@ public sealed class OfdEditSession : IDisposable
     /// </summary>
     /// <returns>true=已填充；false=区域不存在（不抛错，同 Java get 返回 null）。</returns>
     public bool FillAreaHolder(string areaName, Action<CellContentDrawer> configure)
-        => OfdEditor.FillAreaHolderCellCore(_map, areaName, configure);
+        { CaptureUndo(); return OfdEditor.FillAreaHolderCellCore(_map, areaName, configure); }
 
     /// <summary>查询登记区域边界。返回 false=区域不存在或边界无效。</summary>
     public bool TryGetAreaHolder(string areaName, out STBox boundary)
         => OfdEditor.TryGetAreaHolderCore(_map, areaName, out boundary);
 
     /// <summary>追加空白页，返回新页码（1 起）。</summary>
-    public int AppendPage() => OfdEditor.AppendPageCore(_map);
+    public int AppendPage() { CaptureUndo(); return OfdEditor.AppendPageCore(_map); }
 
     /// <summary>
     /// 在末页之后追加一组流式元素（对齐 <see cref="OfdEditor.AddStream(byte[], System.Collections.Generic.IEnumerable{Div}, out byte[])"/>）：
@@ -131,6 +285,7 @@ public sealed class OfdEditSession : IDisposable
     /// </summary>
     public OfdEditSession AddStream(IEnumerable<Div> elements)
     {
+        CaptureUndo();
         var bytes = ZipMapIO.WriteZipToBytes(_map);
         OfdEditor.AddStream(bytes, elements, out var outBytes);
         _map.Clear();
@@ -142,6 +297,7 @@ public sealed class OfdEditSession : IDisposable
     /// <summary>添加附件。</summary>
     public OfdEditSession AddAttachment(Attachment attachment)
     {
+        CaptureUndo();
         OfdAttacher.AddAttachmentCore(_map, attachment);
         return this;
     }
@@ -149,6 +305,7 @@ public sealed class OfdEditSession : IDisposable
     /// <summary>删除指定名称的附件。</summary>
     public OfdEditSession DeleteAttachment(string name)
     {
+        CaptureUndo();
         OfdAttacher.DeleteAttachmentCore(_map, name);
         return this;
     }
@@ -157,16 +314,18 @@ public sealed class OfdEditSession : IDisposable
     public OfdEditSession AddCustomTag(string typeId, byte[] tagFileContent,
         string? nameSpace = null, string? schemaLoc = null)
     {
+        CaptureUndo();
         OfdTagger.AddCustomTagCore(_map, typeId, tagFileContent, nameSpace, schemaLoc);
         return this;
     }
 
     /// <summary>创建版本快照，返回版本序号（1 起）。</summary>
-    public int AddVersion(string versionName) => OfdVersioner.AddVersionCore(_map, versionName);
+    public int AddVersion(string versionName) { CaptureUndo(); return OfdVersioner.AddVersionCore(_map, versionName); }
 
     /// <summary>设置文档视图首选项（Document/VPreferences）。</summary>
     public OfdEditSession SetVPreferences(CT_VPreferences preferences)
     {
+        CaptureUndo();
         OfdPreferencesEditor.SetVPreferencesCore(_map, preferences);
         return this;
     }
@@ -174,12 +333,15 @@ public sealed class OfdEditSession : IDisposable
     /// <summary>设置文档权限声明（Document/Permissions）。</summary>
     public OfdEditSession SetPermissions(CT_Permission permissions)
     {
+        CaptureUndo();
         OfdPreferencesEditor.SetPermissionsCore(_map, permissions);
         return this;
     }
     /// <summary>一次性设置视图首选项与权限声明（任一可为 null 表示不改动）。</summary>
     public OfdEditSession SetPreferences(CT_VPreferences? preferences, CT_Permission? permissions)
     {
+        if (preferences is null && permissions is null) return this;
+        CaptureUndo();
         if (preferences is not null) OfdPreferencesEditor.SetVPreferencesCore(_map, preferences);
         if (permissions is not null) OfdPreferencesEditor.SetPermissionsCore(_map, permissions);
         return this;
@@ -187,12 +349,14 @@ public sealed class OfdEditSession : IDisposable
     /// <summary>移除文档视图首选项。</summary>
     public OfdEditSession RemoveVPreferences()
     {
+        CaptureUndo();
         OfdPreferencesEditor.RemoveVPreferencesCore(_map);
         return this;
     }
     /// <summary>移除文档权限声明。</summary>
     public OfdEditSession RemovePermissions()
     {
+        CaptureUndo();
         OfdPreferencesEditor.RemovePermissionsCore(_map);
         return this;
     }

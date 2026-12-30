@@ -43,6 +43,41 @@ public sealed class ManagedRasterBackend : IRasterBackend, IRasterSceneBackend
     private const int Sub = 4;
     private const double FlatStep = 0.5;
 
+    /// <summary>
+    /// 轴对齐矩形且为纯色、无裁剪时，4× 子采样全部落在矩形内部（或全部外部），
+    /// 因此 Sub=1 与 Sub=4 逐像素完全等价；对大填充块可省去 16× 交点判定与渐变得分。
+    /// </summary>
+    private static bool CanUseSingleSample(IReadOnlyList<IReadOnlyList<Pt>> contours,
+        RasterPaint paint, bool evenOdd, IReadOnlyList<IReadOnlyList<Pt>>? clip)
+    {
+        if (clip is not null || paint.Gradient is not null || evenOdd || contours.Count != 1)
+            return false;
+        var c = contours[0];
+        if (c.Count < 4) return false;
+        double minX = double.PositiveInfinity, maxX = double.NegativeInfinity;
+        double minY = double.PositiveInfinity, maxY = double.NegativeInfinity;
+        for (int i = 0; i < c.Count; i++)
+        {
+            var p = c[i];
+            if (p.X < minX) minX = p.X;
+            if (p.X > maxX) maxX = p.X;
+            if (p.Y < minY) minY = p.Y;
+            if (p.Y > maxY) maxY = p.Y;
+        }
+        // 宽/高至少 2px 且四边严格落在整数像素网格上，才能确保每个像素的 4 个子采样点全在内部或全在外部
+        const double eps = 1e-9;
+        if (maxX - minX < 2 || maxY - minY < 2) return false;
+        if (Math.Abs(minX - Math.Round(minX)) > eps || Math.Abs(maxX - Math.Round(maxX)) > eps ||
+            Math.Abs(minY - Math.Round(minY)) > eps || Math.Abs(maxY - Math.Round(maxY)) > eps)
+            return false;
+        // 顶点全部落在 bbox 的四条边上（轴对齐矩形判定，容差 1e-9）
+        foreach (var p in c)
+            if (Math.Abs(p.X - minX) > eps && Math.Abs(p.X - maxX) > eps &&
+                Math.Abs(p.Y - minY) > eps && Math.Abs(p.Y - maxY) > eps)
+                return false;
+        return true;
+    }
+
     private readonly record struct Pt(double X, double Y);
 
     private static void RenderCore(RasterPage page, byte[] dst, int w, int h)
@@ -376,22 +411,23 @@ public sealed class ManagedRasterBackend : IRasterBackend, IRasterSceneBackend
         x1 = Math.Min(w - 1, x1 + 1); y1 = Math.Min(h - 1, y1 + 1);
         if (y0 > y1 || x0 > x1) return;
 
+        int sub = CanUseSingleSample(contours, paint, evenOdd, clip) ? 1 : Sub;
         var edgeTable = new EdgeTable(contours, y0, y1 - y0 + 1);
         var clipTable = clip is null ? null : new EdgeTable(clip, y0, y1 - y0 + 1);
         var grad = paint.Gradient;
-        var contourRows = new CrossingRow[Sub];
-        var clipRows = clip is null ? null : new CrossingRow[Sub];
+        var contourRows = new CrossingRow[sub];
+        var clipRows = clip is null ? null : new CrossingRow[sub];
         var lo = new int[Sub];
         var clo = new int[Sub];
         for (int py = y0; py <= y1; py++)
         {
             var rowEdges = edgeTable.ForRow(py);
             var clipEdges = clipTable?.ForRow(py);
-            // 4 个子采样行的有序交点表：每行 O(E_row log E_row)，像素内用单调游标 O(1) 判定。
+            // 子采样行的有序交点表：每行 O(E_row log E_row)，像素内用单调游标 O(1) 判定。
             bool anyEdge = false;
-            for (int sy = 0; sy < Sub; sy++)
+            for (int sy = 0; sy < sub; sy++)
             {
-                double y = py + (sy + 0.5) / Sub;
+                double y = py + (sy + 0.5) / sub;
                 contourRows[sy] = new CrossingRow(rowEdges, y);
                 if (clipRows is not null)
                     clipRows[sy] = new CrossingRow(clipEdges, y);
@@ -405,10 +441,10 @@ public sealed class ManagedRasterBackend : IRasterBackend, IRasterSceneBackend
             for (int px = x0; px <= x1; px++)
             {
                 int hits = 0; double r = 0, g = 0, b = 0, a = 0;
-                for (int sx = 0; sx < Sub; sx++)
+                for (int sx = 0; sx < sub; sx++)
                 {
-                    double x = px + (sx + 0.5) / Sub;
-                    for (int sy = 0; sy < Sub; sy++)
+                    double x = px + (sx + 0.5) / sub;
+                    for (int sy = 0; sy < sub; sy++)
                     {
                         var cr = contourRows[sy];
                         int n = cr.X.Length;
@@ -425,7 +461,7 @@ public sealed class ManagedRasterBackend : IRasterBackend, IRasterSceneBackend
                             clo[sy] = ci;
                             if (!cl.ContainsAt(ci, false)) continue;
                         }
-                        double y = py + (sy + 0.5) / Sub;
+                        double y = py + (sy + 0.5) / sub;
                         var c = grad is null ? paint.Color : GradientColor(grad, x, y);
                         hits++; r += c.R; g += c.G; b += c.B; a += c.A;
                     }
@@ -436,7 +472,7 @@ public sealed class ManagedRasterBackend : IRasterBackend, IRasterSceneBackend
                     byte cg = (byte)Math.Round(g / hits);
                     byte cb = (byte)Math.Round(b / hits);
                     byte ca = (byte)Math.Round(a / hits);
-                    Blend(dst, px, py, w, new RasterColor(cr, cg, cb, ca), hits / (double)(Sub * Sub));
+                    Blend(dst, px, py, w, new RasterColor(cr, cg, cb, ca), hits / (double)(sub * sub));
                 }
             }
         }

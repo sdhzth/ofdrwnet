@@ -14,7 +14,7 @@ namespace NetOfd.Converter;
 
 /// <summary>
 /// K1 图形级页面编译器：把 OFD 图元逐条编译为后端无关的 <see cref="RasterCommand"/>，
-/// 同时提供 <see cref="ExtractText"/> / <see cref="MeasureObject"/>（Go PageCompiler 三能力）。
+/// 同时提供 <see cref="ExtractText"/> / <see cref="MeasureObject(object, RasterCompileOptions)"/>（Go PageCompiler 三能力）。
 /// <para>
 /// 复杂样式（图案/渐变/Gouraud/复合对象/图像蒙版/继承 DrawParam）当前不在指令化范围，
 /// CompileDetailed 返回 null，调用方应回退到 <see cref="DefaultPageCompiler"/> 的
@@ -124,11 +124,104 @@ public sealed class GraphicLevelCompiler : IGraphicPageCompilerBackend
     }
 
     public ObjectMeasurement? MeasureObject(object graphicUnit, RasterCompileOptions options)
+        => MeasureObject(graphicUnit, options, MeasureOptions.Default);
+
+    /// <summary>
+    /// 在给定度量上下文下计算对象在页面坐标（毫米）中的包围盒与可选填充轮廓。
+    /// <para>
+    /// 对齐 Go <c>MeasureOptions/Parent/BoundaryInCTM/Clip/Contours</c>：
+    /// Parent 为父变换；BoundaryInCTM 指定 Boundary 是否先经自身 CTM 变换；
+    /// Clip 为页面坐标中的凸裁剪多边形；Contours 为 true 时收集裁剪后的轮廓。
+    /// </para>
+    /// </summary>
+    public ObjectMeasurement? MeasureObject(object graphicUnit, RasterCompileOptions options, MeasureOptions measureOptions)
     {
         if (graphicUnit is not CTGraphicUnit unit) return null;
         var b = unit.Boundary;
         if (b is null) return null;
-        return new ObjectMeasurement(b.TopLeftX, b.TopLeftY, b.Width, b.Height);
+        measureOptions ??= MeasureOptions.Default;
+
+        var ownCtm = ReadCtm(unit.CTM);
+        var m = measureOptions.Parent ?? RasterMatrix.Identity;
+        var boundaryMatrix = measureOptions.BoundaryInCTM && ownCtm is not null ? m.Concat(ownCtm.Value) : m;
+
+        var poly = new List<RasterPoint>(4)
+        {
+            boundaryMatrix.Transform(new RasterPoint(b.TopLeftX, b.TopLeftY)),
+            boundaryMatrix.Transform(new RasterPoint(b.TopLeftX + b.Width, b.TopLeftY)),
+            boundaryMatrix.Transform(new RasterPoint(b.TopLeftX + b.Width, b.TopLeftY + b.Height)),
+            boundaryMatrix.Transform(new RasterPoint(b.TopLeftX, b.TopLeftY + b.Height)),
+        };
+        if (measureOptions.Clip is { Count: >= 3 } clip)
+            poly = ClipConvexPolygon(poly, clip);
+        if (poly.Count == 0) return null;
+
+        double minX = poly.Min(p => p.X), maxX = poly.Max(p => p.X);
+        double minY = poly.Min(p => p.Y), maxY = poly.Max(p => p.Y);
+        if (measureOptions.Contours)
+            return new ObjectMeasurement(minX, minY, maxX - minX, maxY - minY,
+                new[] { new ObjectContour(poly) });
+        return new ObjectMeasurement(minX, minY, maxX - minX, maxY - minY);
+    }
+
+    private static RasterMatrix? ReadCtm(NetOfd.Core.BasicType.STArray? ctm)
+    {
+        if (ctm is null || ctm.Count < 6) return null;
+        double[] v = ctm.ToDoubleArray();
+        return new RasterMatrix(v[0], v[1], v[2], v[3], v[4], v[5]);
+    }
+
+    /// <summary>Sutherland–Hodgman 凸多边形裁剪（全部坐标为页面毫米）。</summary>
+    private static List<RasterPoint> ClipConvexPolygon(IReadOnlyList<RasterPoint> subject, IReadOnlyList<RasterPoint> clip)
+    {
+        bool clipCw = SignedArea(clip) < 0;
+        var output = new List<RasterPoint>(subject);
+        for (int i = 0; i < clip.Count && output.Count > 0; i++)
+        {
+            var a = clip[i];
+            var c = clip[(i + 1) % clip.Count];
+            var input = output;
+            output = new List<RasterPoint>(input.Count + 1);
+            for (int j = 0; j < input.Count; j++)
+            {
+                var p = input[j];
+                var q = input[(j + 1) % input.Count];
+                bool pin = Cross(a, c, p) >= -1e-9 ? !clipCw : clipCw;
+                bool qin = Cross(a, c, q) >= -1e-9 ? !clipCw : clipCw;
+                if (pin && qin) output.Add(q);
+                else if (pin && !qin) output.Add(Intersect(a, c, p, q));
+                else if (!pin && qin)
+                {
+                    output.Add(Intersect(a, c, p, q));
+                    output.Add(q);
+                }
+            }
+        }
+        return output;
+    }
+
+    private static double Cross(RasterPoint a, RasterPoint c, RasterPoint p)
+        => (c.X - a.X) * (p.Y - a.Y) - (c.Y - a.Y) * (p.X - a.X);
+
+    private static double SignedArea(IReadOnlyList<RasterPoint> poly)
+    {
+        double s = 0;
+        for (int i = 0; i < poly.Count; i++)
+        {
+            var p = poly[i];
+            var q = poly[(i + 1) % poly.Count];
+            s += p.X * q.Y - q.X * p.Y;
+        }
+        return s * 0.5;
+    }
+
+    private static RasterPoint Intersect(RasterPoint a, RasterPoint c, RasterPoint p, RasterPoint q)
+    {
+        double d1 = Cross(a, c, p), d2 = Cross(a, c, q);
+        double denom = d1 - d2;
+        if (Math.Abs(denom) < 1e-12) return q;
+        double t = d1 / denom;
+        return new RasterPoint(p.X + t * (q.X - p.X), p.Y + t * (q.Y - p.Y));
     }
 
     // ── 内部 ───────────────────────────────────────────────────────

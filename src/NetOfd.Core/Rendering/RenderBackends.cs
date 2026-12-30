@@ -31,14 +31,38 @@ public sealed record RasterCompileOptions(double Dpi = 96, bool TextAsPath = fal
 public sealed record PageTextItem(string Text, double X, double Y, double Width, double Height, int PageIndex = 0);
 public sealed record PageText(IReadOnlyList<PageTextItem> Items);
 
-/// <summary>对象度量（对齐 Go ObjectMeasurement），Bounds 单位为页面毫米。</summary>
-public sealed record ObjectMeasurement(double X, double Y, double Width, double Height);
+/// <summary>轮廓（页面毫米坐标，闭合多边形顶点序列），对齐 Go ObjectContour。</summary>
+public sealed record ObjectContour(IReadOnlyList<RasterPoint> Points);
+
+/// <summary>对象度量（对齐 Go ObjectMeasurement），Bounds 单位为页面毫米；Contours 可选。</summary>
+public sealed record ObjectMeasurement(
+    double X, double Y, double Width, double Height,
+    IReadOnlyList<ObjectContour>? Contours = null);
+
+/// <summary>
+/// 对象度量上下文（对齐 Go MeasureOptions），坐标以页面左上角为原点、单位为毫米。
+/// <para>
+/// Defaults 为继承样式（后端无关 object）；Parent 为父变换；BoundaryInCTM 指定边界是否参与父变换；
+/// Clip 为页面坐标中的非空裁剪多边形，null 表示不裁剪；Contours 决定是否收集填充轮廓。
+/// </para>
+/// </summary>
+public sealed record MeasureOptions(
+    object? Defaults = null,
+    RasterMatrix? Parent = null,
+    bool BoundaryInCTM = false,
+    IReadOnlyList<RasterPoint>? Clip = null,
+    bool Contours = false)
+{
+    public static MeasureOptions Default { get; } = new();
+}
 
 /// <summary>图形级页面编译：除 RasterPage 外还提供文字提取与对象度量（三项须共用相同几何语义）。</summary>
 public interface IGraphicPageCompilerBackend : IPageCompilerBackend
 {
     PageText ExtractText(object page, RasterCompileOptions options);
     ObjectMeasurement? MeasureObject(object graphicUnit, RasterCompileOptions options);
+    ObjectMeasurement? MeasureObject(object graphicUnit, RasterCompileOptions options, MeasureOptions measureOptions)
+        => MeasureObject(graphicUnit, options);
 }
 
 /// <summary>SVG 资源写出模式：内联 data URI 或独立文件引用。</summary>

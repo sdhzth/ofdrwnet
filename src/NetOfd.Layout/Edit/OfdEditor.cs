@@ -258,6 +258,42 @@ public static class OfdEditor
         WriteBack(map, ctx, maxUnitId);
     }
 
+    /// <summary>
+    /// 清空指定页最上层图层的既有图元与 PageBlock，再绘制新的内容集合
+    /// （供富文本替换/重排版使用；保留图层属性与其他图层）。
+    /// </summary>
+    internal static void ReplacePageContentCore(Dictionary<string, byte[]> map, int pageNumber,
+        IReadOnlyList<IDrawer> drawers)
+    {
+        if (pageNumber < 1) throw new ArgumentException("页码（pageNumber）必须从 1 开始", nameof(pageNumber));
+        var ctx = LoadContext(map);
+        var pageList = CollectPages(ctx.Document);
+        if (pageNumber > pageList.Count)
+            throw new ArgumentException($"页码超出范围：文档共 {pageList.Count} 页", nameof(pageNumber));
+        var page = pageList[pageNumber - 1];
+        var baseLoc = page.BaseLoc?.Value
+            ?? throw new InvalidOperationException("目标页面缺少 BaseLoc 属性，无法定位页面内容文件");
+        var contentPath = ZipMapIO.TryResolve(map, baseLoc, ctx.DocDirName)
+            ?? throw new InvalidOperationException($"页面内容文件不存在：{baseLoc}");
+
+        long maxUnitId = InitMaxUnitId(ctx);
+        var provider = new MapResourceProvider(map, ctx.DocDirName, () => ++maxUnitId, ctx.Document.ObtainCommonData());
+        var pageObj = new PageObject(ZipMapIO.LoadXml(map, contentPath).Root!);
+        var layer = ObtainTopLayer(pageObj, () => ++maxUnitId);
+
+        // 只移除图元与 PageBlock，保留 Layer 自身属性（ID/Type/DrawParam 等）
+        layer.RemoveAll();
+
+        var box = GetPageBox(pageObj, ctx.Document);
+        var drawCtx = new DrawContext(layer, box, () => ++maxUnitId, provider);
+        foreach (var drawer in drawers)
+            drawer.Draw(drawCtx);
+        provider.Flush();
+
+        map[contentPath] = ZipMapIO.ToUtf8Bytes(pageObj.Element);
+        WriteBack(map, ctx, maxUnitId);
+    }
+
     internal static int AppendPageCore(Dictionary<string, byte[]> map)
     {
         // ── 1. 解析文档上下文 ─────────────────────────────────────

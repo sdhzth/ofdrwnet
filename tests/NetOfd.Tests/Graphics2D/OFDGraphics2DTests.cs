@@ -350,4 +350,31 @@ public class OFDGraphics2DTests
         var pathObj = doc2.Descendants().First(e => e.Name.LocalName == "PathObject");
         Assert.Equal("Even-Odd", (string?)pathObj.Attribute("Rule"));
     }
+
+    [Fact]
+    public void DrawString_SanitizesXmlIllegalControlChars()
+    {
+        // PDF ToUnicode CMap 可能产出 XML 1.0 非法控制字符，序列化不得抛 ArgumentException
+        var outPath = Path.Combine(OutDir(), "xml_illegal_text.ofd");
+        string xml;
+        using (var doc = OFDGraphicsDocument.Create(outPath))
+        using (var g = doc.NewPage(210, 297))
+        {
+            g.SetColor(OFDColor.Black);
+            g.DrawString("A\u0014B\u0000C😀D", 20, 20);
+        }
+        using (var za = System.IO.Compression.ZipFile.OpenRead(outPath))
+        {
+            var entry = za.GetEntry("Doc_0/Pages/Page_0/Content.xml");
+            Assert.NotNull(entry);
+            using var s = entry!.Open();
+            using var ms = new MemoryStream();
+            s.CopyTo(ms);
+            xml = System.Text.Encoding.UTF8.GetString(ms.ToArray());
+        }
+        var doc2 = System.Xml.Linq.XDocument.Parse(xml);
+        var tc = doc2.Descendants().First(e => e.Name.LocalName == "TextCode");
+        // 两个非法控制字符被替换为空格，合法增补平面字符 emoji 原样保留，长度不变
+        Assert.Equal("A B C😀D", tc.Value);
+    }
 }

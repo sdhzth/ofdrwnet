@@ -196,6 +196,10 @@ public class OFDGraphics2D : IDisposable
     public void DrawString(string str, double x, double y)
     {
         if (string.IsNullOrEmpty(str)) return;
+        // PDF ToUnicode CMap 可能映射出 XML 1.0 非法控制字符（如 0x14），
+        // 若原样写入 TextCode 会在 OFDDir.Jar() 序列化时抛 ArgumentException。
+        // 用空格逐字符替换（保持字符数与 DeltaX 长度一致），并按 UTF-16 代理项对保留合法增补字符。
+        str = SanitizeXmlText(str);
 
         var textObj = new CTText
         {
@@ -228,6 +232,32 @@ public class OFDGraphics2D : IDisposable
     }
 
     public void DrawString(string str, int x, int y) => DrawString(str, (double)x, y);
+
+    /// <summary>过滤 XML 1.0 非法字符，合法增补平面字符（代理项对）原样保留；非法码元以空格等长替换。</summary>
+    private static string SanitizeXmlText(string s)
+    {
+        // XML 1.0 Char ::= #x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF]
+        char[]? buf = null;
+        for (int i = 0; i < s.Length; i++)
+        {
+            char c = s[i];
+            bool legal = c == '\t' || c == '\n' || c == '\r' ||
+                         (c >= 0x20 && c <= 0xD7FF) ||
+                         (c >= 0xE000 && c <= 0xFFFD);
+            if (!legal && char.IsHighSurrogate(c) && i + 1 < s.Length && char.IsLowSurrogate(s[i + 1]))
+            {
+                legal = true; // 合法增补平面字符（两码元均保留）
+                i++;
+            }
+            if (legal) continue;
+
+            buf ??= s.ToCharArray();
+            buf[i] = ' ';
+            if (char.IsLowSurrogate(c) && i > 0 && char.IsHighSurrogate(buf[i - 1]))
+                buf[i - 1] = ' '; // 孤立低代理项，前一同伴一并置空
+        }
+        return buf is null ? s : new string(buf);
+    }
 
     /// <summary>
     /// 计算 TextCode 的 DeltaX（行内字符推进量）：长度 = 字符数 − 1，第 i 个值 = 第 i 个字符宽度。
