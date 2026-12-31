@@ -480,7 +480,7 @@ public sealed class ManagedRasterBackend : IRasterBackend, IRasterSceneBackend
     private static void DrawStroke(byte[] dst, IReadOnlyList<IReadOnlyList<Pt>> contours,
         RasterCommand cmd, RasterMatrix m, IReadOnlyList<IReadOnlyList<Pt>>? clip, int w, int h)
     {
-        double half = Math.Max(0.5, cmd.Stroke!.Width * Math.Max(m.A, m.D) / 2.0);
+        double half = Math.Max(0.05, cmd.Stroke!.Width * Math.Max(m.A, m.D) / 2.0);
         foreach (var poly in contours)
         for (int i = 1; i < poly.Count; i++)
         {

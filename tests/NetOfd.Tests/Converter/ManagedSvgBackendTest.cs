@@ -167,4 +167,83 @@ public class ManagedSvgBackendTest
         Assert.Equal(ds.Attribute("width")!.Value, ms.Attribute("width")!.Value);
         Assert.Equal(ds.Attribute("height")!.Value, ms.Attribute("height")!.Value);
     }
+
+    [Fact]
+    public void SvgWriter_StrokeOnlyCommand_EmitsFillNone()
+    {
+        // SkCanvas.DrawPath 对 FillAndStroke 拆成 fill-only + stroke-only 两条命令；
+        // 后者若被写成实心填充会覆盖下层内容（intro 第 7 页黑底白字被填白实证）。
+        var page = new RasterPage
+        {
+            Width = 10, Height = 10, Dpi = 25.4,
+            Commands = new[]
+            {
+                new RasterCommand
+                {
+                    Path = new[]
+                    {
+                        new RasterSegment(RasterVerb.Move, new RasterPoint(1, 1)),
+                        new RasterSegment(RasterVerb.Line, new RasterPoint(9, 1)),
+                        new RasterSegment(RasterVerb.Line, new RasterPoint(9, 9)),
+                        new RasterSegment(RasterVerb.Close, default),
+                    },
+                    Paint = new RasterPaint(new RasterColor(255, 255, 255, 255)),
+                    Stroke = new StrokeOptions(1.0, new RasterPaint(new RasterColor(255, 255, 255, 255))),
+                }
+            }
+        };
+        string svg = ManagedSvgWriter.Write(page);
+        var path = XDocument.Parse(svg).Descendants(XNamespace.Get("http://www.w3.org/2000/svg") + "path").Single();
+        Assert.Equal("none", path.Attribute("fill")!.Value);
+        Assert.Equal("#ffffff", path.Attribute("stroke")!.Value);
+    }
+
+    [Fact]
+    public void SvgWriter_ImageClip_IsInverseTransformedToLocalCoords()
+    {
+        // SVG 的 clip-path 作用在元素局部坐标系（transform 之前）。
+        // 设备坐标 clip 必须乘 m.Inverse() 才与 <use transform="matrix(...)"> 对齐，
+        // 否则 4 张图被裁掉 3 张（intro 第 31 页实证）。
+        var imgPixels = new byte[10 * 10 * 4];
+        var m = new RasterMatrix(0.5, 0, 0, 0.5, 20, 30);
+        var page = new RasterPage
+        {
+            Width = 100, Height = 100, Dpi = 25.4,
+            Commands = new[]
+            {
+                new RasterCommand
+                {
+                    Image = new RasterBitmap(10, 10, imgPixels),
+                    Transform = m,
+                    ClipIsPixel = true,
+                    Clip = new[]
+                    {
+                        new RasterSegment(RasterVerb.Move, new RasterPoint(20, 30)),
+                        new RasterSegment(RasterVerb.Line, new RasterPoint(25, 30)),
+                        new RasterSegment(RasterVerb.Line, new RasterPoint(25, 35)),
+                        new RasterSegment(RasterVerb.Close, default),
+                    }
+                }
+            }
+        };
+        string svg = ManagedSvgWriter.Write(page);
+        var doc = XDocument.Parse(svg);
+        XNamespace ns = "http://www.w3.org/2000/svg";
+        var clipPath = doc.Descendants(ns + "clipPath").Single().Element(ns + "path")!.Attribute("d")!.Value;
+        var use = doc.Descendants(ns + "use").Single();
+        Assert.Contains("transform=\"matrix(0.5 0 0 0.5 20 30)\"", use.ToString());
+        Assert.StartsWith("M0 0L10 0L10 10Z", clipPath);
+    }
+
+    [Fact]
+    public void RasterMatrix_Inverse_RoundTrips()
+    {
+        var m = new RasterMatrix(0.666, 0.02, -0.015, 0.665, 170.457, 115.109);
+        var p = new RasterPoint(283.897, 191.679);
+        var local = m.Inverse().Transform(p);
+        var back = m.Transform(local);
+        Assert.Equal(p.X, back.X, 6);
+        Assert.Equal(p.Y, back.Y, 6);
+        Assert.Equal(RasterMatrix.Identity, new RasterMatrix(0, 0, 0, 0, 0, 0).Inverse());
+    }
 }

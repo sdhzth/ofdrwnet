@@ -154,6 +154,46 @@ public class ManagedRasterBackendTest
     }
 
     [Fact]
+    public void ManagedBackend_HairlineStroke_DoesNotInflateToFullPixel()
+    {
+        // zsbk 等由 PDF 转 OFD 的文档用 LineWidth=0.003 + CTM=0.3528 绘制轮廓字路径，
+        // 设备线宽约 0.004px；若把 half 下限设成 0.5px，路径描边会膨胀成 1px 粗线，
+        // 与 TextObject 叠加后字形显著变粗（zsbk PNG PSNR 18.0→21.1dB 实证）。
+        static int Ink(double strokeWidth)
+        {
+            var page = new RasterPage
+            {
+                Width = 20, Height = 20, Dpi = 25.4,
+                Commands = new[]
+                {
+                    new RasterCommand
+                    {
+                        Path = new[]
+                        {
+                            new RasterSegment(RasterVerb.Move, new RasterPoint(2, 10.125)),
+                            new RasterSegment(RasterVerb.Line, new RasterPoint(18, 10.125)),
+                        },
+                        Paint = new RasterPaint(new RasterColor(0, 0, 0, 255)),
+                        Stroke = new StrokeOptions(strokeWidth, new RasterPaint(new RasterColor(0, 0, 0, 255))),
+                    }
+                }
+            };
+            var bmp = new ManagedRasterBackend().Render(page)!;
+            int ink = 0;
+            for (int i = 0; i < bmp.Pixels.Length; i += 4)
+                ink += bmp.Pixels[i + 3];
+            return ink;
+        }
+
+        int faint = Ink(0.004);   // zsbk 轮廓字实际设备线宽，应几乎不可见（绝不膨胀成 1px）
+        int thin = Ink(0.15);     // 可见 hairline
+        int normal = Ink(1.0);
+        Assert.True(thin > 0, "hairline 应可见");
+        Assert.True(faint < normal / 2, $"极细描边不应膨胀为整像素粗线：faint={faint}, normal={normal}");
+        Assert.True(thin < normal / 3, $"hairline 不应膨胀为常规线宽：thin={thin}, normal={normal}");
+    }
+
+    [Fact]
     public void ManagedBackend_NoSkiaTypes_SceneRepeatableAndRenderInto()
     {
         var backend = new ManagedRasterBackend();

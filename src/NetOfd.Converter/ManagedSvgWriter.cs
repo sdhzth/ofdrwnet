@@ -71,7 +71,14 @@ public static class ManagedSvgWriter
             {
                 clipId = "clip" + (++defSeq);
                 defs.Append("<clipPath id=\"").Append(clipId).Append("\" clipPathUnits=\"userSpaceOnUse\"><path d=\"");
-                AppendPathData(defs, cmd.Clip, m);
+                // SkCanvas.ClipPath 已按当时矩阵把裁剪路径变换到设备像素坐标（ClipIsPixel=true），
+                // 此处不可再乘 m，否则裁剪区被二次变换（intro 第 31 页实证）。
+                // 例外：图片命令通过 <use transform="matrix(...)"> 定位，SVG 的 clip-path 在元素
+                // 局部坐标系应用（transform 之前），故需把设备坐标逆变换回图片局部坐标。
+                var clipM = cmd.ClipIsPixel
+                    ? (cmd.Image is { Width: > 0, Height: > 0 } ? m.Inverse() : RasterMatrix.Identity)
+                    : m;
+                AppendPathData(defs, cmd.Clip, clipM);
                 defs.Append("\"/></clipPath>\n");
             }
             else if (cmd.Clip is not null) continue;
@@ -80,9 +87,6 @@ public static class ManagedSvgWriter
 
             if (cmd.Image is { Width: > 0, Height: > 0 } img)
             {
-                var o = m.Transform(new RasterPoint(0, 0));
-                var x = m.Transform(new RasterPoint(img.Width, 0));
-                var y = m.Transform(new RasterPoint(0, img.Height));
                 // 每次 DrawBitmap 生成独立 <image> defs + <use>（与 SKSvgCanvas 结构一致，
                 // 保证 OfdSvgMaker 的 raw href 直通按出现顺序一一替换）。
                 string imageId = "img" + (++defSeq);
@@ -94,15 +98,18 @@ public static class ManagedSvgWriter
                 defs.Append("\" height=\"");
                 AppendNum(defs, img.Height);
                 defs.Append("\" xlink:href=\"").Append(href).Append("\"/>\n");
-                body.Append("<use xlink:href=\"#").Append(imageId).Append("\" x=\"");
-                AppendNum(body, o.X);
-                body.Append("\" y=\"");
-                AppendNum(body, o.Y);
-                body.Append("\" width=\"");
-                AppendNum(body, Math.Sqrt(Sq(x.X - o.X) + Sq(x.Y - o.Y)));
-                body.Append("\" height=\"");
-                AppendNum(body, Math.Sqrt(Sq(y.X - o.X) + Sq(y.Y - o.Y)));
-                body.Append('"').Append(clipAttr).Append("/>\n");
+                // <use> 的 x/y/width/height 只对 <svg>/<symbol> 生效，对 <image> 不缩放/定位；
+                // 必须像 SKSvgCanvas 一样输出 transform="matrix(a b c d e f)"，否则浏览器只显示
+                // 一张错位图或整块灰底（intro 第 31 页实证）。
+                body.Append("<use xlink:href=\"#").Append(imageId)
+                    .Append("\" transform=\"matrix(");
+                AppendNum(body, m.A); body.Append(' ');
+                AppendNum(body, m.B); body.Append(' ');
+                AppendNum(body, m.C); body.Append(' ');
+                AppendNum(body, m.D); body.Append(' ');
+                AppendNum(body, m.E); body.Append(' ');
+                AppendNum(body, m.F);
+                body.Append(")\"").Append(clipAttr).Append("/>\n");
                 continue;
             }
 
@@ -112,7 +119,14 @@ public static class ManagedSvgWriter
                 AppendPathData(body, path, m);
                 body.Append('"');
                 var grad = cmd.Paint.Gradient;
-                if (grad is not null && grad.Kind != RasterGradientKind.Mesh)
+                // 与 ManagedRasterBackend.RenderCore 语义一致：Stroke != null 的命令为纯描边
+                // （SkCanvas.DrawPath 对 FillAndStroke 会拆成 fill-only + stroke-only 两条命令），
+                // 此处必须 fill="none"，否则把描边矩形/轮廓填充成实心块覆盖下层内容（intro 第 7 页实证）。
+                if (cmd.Stroke is not null)
+                {
+                    body.Append(" fill=\"none\"");
+                }
+                else if (grad is not null && grad.Kind != RasterGradientKind.Mesh)
                 {
                     string gradId = "grad" + (++defSeq);
                     AppendGradient(defs, gradId, grad);

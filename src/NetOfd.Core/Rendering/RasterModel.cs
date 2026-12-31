@@ -27,6 +27,14 @@ public readonly record struct RasterMatrix(double A, double B, double C, double 
         A * m.E + C * m.F + E, B * m.E + D * m.F + F);
     public static RasterMatrix Translate(double x, double y) => new(1, 0, 0, 1, x, y);
     public static RasterMatrix Scale(double x, double y) => new(x, 0, 0, y, 0, 0);
+    /// <summary>仿射逆矩阵；奇异矩阵返回 <see cref="Identity"/>。</summary>
+    public RasterMatrix Inverse()
+    {
+        double det = A * D - B * C;
+        if (Math.Abs(det) < 1e-12) return Identity;
+        double ia = D / det, ib = -B / det, ic = -C / det, id = A / det;
+        return new(ia, ib, ic, id, -(ia * E + ic * F), -(ib * E + id * F));
+    }
 }
 
 public readonly record struct RasterPoint(double X, double Y);

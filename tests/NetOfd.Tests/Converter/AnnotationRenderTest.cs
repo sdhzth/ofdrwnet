@@ -189,25 +189,36 @@ public class AnnotationRenderTest
     [Fact]
     public void ManagedSvgWriter_SemiTransparentPaint_ShouldEmitOpacity()
     {
-        static RasterPage Page(byte alpha) => new()
+        static RasterPage Page(byte alpha)
         {
-            Width = 10, Height = 10, Dpi = 25.4,
-            Commands = new[]
+            // SkCanvas.DrawPath 会把 FillAndStroke 拆成 fill-only + stroke-only 两条命令，
+            // 后端约定 Stroke != null 即纯描边（SVG 必须 fill="none"）；此处按同一语义构造。
+            var segs = new[]
             {
-                new RasterCommand
+                new RasterSegment(RasterVerb.Move, new RasterPoint(1, 1)),
+                new RasterSegment(RasterVerb.Line, new RasterPoint(9, 1)),
+                new RasterSegment(RasterVerb.Line, new RasterPoint(9, 9)),
+                new RasterSegment(RasterVerb.Close, default),
+            };
+            return new RasterPage
+            {
+                Width = 10, Height = 10, Dpi = 25.4,
+                Commands = new[]
                 {
-                    Path = new[]
+                    new RasterCommand
                     {
-                        new RasterSegment(RasterVerb.Move, new RasterPoint(1, 1)),
-                        new RasterSegment(RasterVerb.Line, new RasterPoint(9, 1)),
-                        new RasterSegment(RasterVerb.Line, new RasterPoint(9, 9)),
-                        new RasterSegment(RasterVerb.Close, default),
+                        Path = segs,
+                        Paint = new RasterPaint(new RasterColor(255, 0, 0, alpha)),
                     },
-                    Paint = new RasterPaint(new RasterColor(255, 0, 0, alpha)),
-                    Stroke = new StrokeOptions(1, new RasterPaint(new RasterColor(0, 0, 255, alpha))),
+                    new RasterCommand
+                    {
+                        Path = segs,
+                        Paint = new RasterPaint(new RasterColor(0, 0, 255, alpha)),
+                        Stroke = new StrokeOptions(1, new RasterPaint(new RasterColor(0, 0, 255, alpha))),
+                    },
                 }
-            }
-        };
+            };
+        }
 
         var opaque = ManagedSvgWriter.Write(Page(255));
         var semi = ManagedSvgWriter.Write(Page(102));
