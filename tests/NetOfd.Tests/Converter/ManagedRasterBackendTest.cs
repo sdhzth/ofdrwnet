@@ -194,6 +194,45 @@ public class ManagedRasterBackendTest
     }
 
     [Fact]
+    public void ManagedBackend_FractionalStrip_UsesExactAreaCoverage()
+    {
+        // 解析面积覆盖：宽 0.10px 的竖条在像素列 [2,3] 内只应得到 10% 覆盖率（alpha≈26），
+        // 4×4 点采样会把落在条内的 2.375 子采样列判为整列命中（25%→alpha≈64），量化误差 15%。
+        // 该测试锁定 FillPolygon 的「子扫描线填充区间 ∩ 像素列面积」语义。
+        static byte AlphaAt(double x0, double x1)
+        {
+            var page = new RasterPage
+            {
+                Width = 10, Height = 10, Dpi = 25.4,
+                Commands = new[]
+                {
+                    new RasterCommand
+                    {
+                        Path = new[]
+                        {
+                            new RasterSegment(RasterVerb.Move, new RasterPoint(x0, 2)),
+                            new RasterSegment(RasterVerb.Line, new RasterPoint(x1, 2)),
+                            new RasterSegment(RasterVerb.Line, new RasterPoint(x1, 8)),
+                            new RasterSegment(RasterVerb.Line, new RasterPoint(x0, 8)),
+                            new RasterSegment(RasterVerb.Close, default),
+                        },
+                        Paint = new RasterPaint(new RasterColor(0, 0, 0, 255)),
+                    }
+                }
+            };
+            var bmp = new ManagedRasterBackend().Render(page)!;
+            return bmp.Pixels[(5 * 10 + 2) * 4 + 3];
+        }
+
+        int thin = AlphaAt(2.30, 2.40);   // 0.10px 宽 → 10%
+        Assert.InRange(thin, 24, 28);
+        int half = AlphaAt(2.0, 2.5);     // 0.50px 宽 → 50%（对齐列边界）
+        Assert.InRange(half, 126, 130);
+        int full = AlphaAt(2.0, 3.0);     // 1.00px 宽 → 100%
+        Assert.Equal((byte)255, full);
+    }
+
+    [Fact]
     public void ManagedBackend_NoSkiaTypes_SceneRepeatableAndRenderInto()
     {
         var backend = new ManagedRasterBackend();

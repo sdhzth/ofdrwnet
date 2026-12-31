@@ -139,6 +139,112 @@ public class ManagedJpegDecoderTest
         return ms.ToArray();
     }
 
+    private static (double Mean, int Max) DiffScaledVsBox(RasterBitmap full, RasterBitmap scaled, int f)
+    {
+        long sum = 0; int max = 0, n = 0;
+        for (int y = 0; y < scaled.Height; y++)
+        for (int x = 0; x < scaled.Width; x++)
+        {
+            for (int c = 0; c < 3; c++)
+            {
+                int s = 0, cnt = 0;
+                for (int dy = 0; dy < f; dy++)
+                for (int dx = 0; dx < f; dx++)
+                {
+                    int fx = x * f + dx, fy = y * f + dy;
+                    if (fx >= full.Width || fy >= full.Height) continue;
+                    s += full.Pixels[(fy * full.Width + fx) * 4 + c]; cnt++;
+                }
+                int avg = s / cnt;
+                int v = scaled.Pixels[(y * scaled.Width + x) * 4 + c];
+                int d = Math.Abs(v - avg);
+                sum += d; n++;
+                if (d > max) max = d;
+            }
+        }
+        return ((double)sum / n, max);
+    }
+
+    [Fact]
+    public void SelectScale_PicksLargestFactorWithinOnePointFortyThreeUpsample()
+    {
+        // 严格不缩水：源 1000×800 目标 500×400 → f=2
+        Assert.Equal(2, ManagedJpegDecoder.SelectScale(1000, 800, 500, 400));
+        // 允许最多 1.43× 上采样：目标 300×200 → f=4 (250×200)
+        Assert.Equal(4, ManagedJpegDecoder.SelectScale(1000, 800, 300, 200));
+        // 极小目标 → f=8
+        Assert.Equal(8, ManagedJpegDecoder.SelectScale(800, 600, 100, 100));
+        // 目标不小于源 → 全尺寸
+        Assert.Equal(1, ManagedJpegDecoder.SelectScale(100, 100, 500, 500));
+        // 非法目标 → 全尺寸
+        Assert.Equal(1, ManagedJpegDecoder.SelectScale(100, 100, 0, 0));
+    }
+
+    /// <summary>平滑渐变图（避免彩条周期跳变引发 4:2:0 色度最近邻上采样与均值滤波的固有差）。</summary>
+    private static byte[] MakeSmoothJpeg(int w, int h)
+    {
+        using var bmp = new SKBitmap(w, h, SKColorType.Rgba8888, SKAlphaType.Premul);
+        for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++)
+        {
+            byte r = (byte)(40 + x * 170 / w), g = (byte)(50 + y * 160 / h), b = (byte)(60 + (x + y) * 120 / (w + h));
+            bmp.SetPixel(x, y, new SKColor(r, g, b, 255));
+        }
+        using var img = SKImage.FromBitmap(bmp);
+        return img.Encode(SKEncodedImageFormat.Jpeg, 95).ToArray();
+    }
+
+    [Fact]
+    public void Decode_Scaled_BaselineRgb_MatchesBoxDownsampleOfFullDecode()
+    {
+        var jpeg = MakeSmoothJpeg(96, 64);
+        var full = ManagedJpegDecoder.Decode(jpeg);
+        int f = ManagedJpegDecoder.SelectScale(full.Width, full.Height, 48, 32);
+        Assert.Equal(2, f);
+        var scaled = ManagedJpegDecoder.Decode(jpeg, 48, 32);
+        Assert.Equal(full.Width / f, scaled.Width);
+        Assert.Equal(full.Height / f, scaled.Height);
+        var (mean, max) = DiffScaledVsBox(full, scaled, f);
+        Assert.True(mean < 3, $"缩放解码与盒式降采样平均差 {mean:F2} 应 <3");
+        Assert.True(max < 16, $"缩放解码与盒式降采样最大差 {max} 应 <16");
+    }
+
+    [Fact]
+    public void Decode_Scaled_Grayscale_MatchesBoxDownsampleOfFullDecode()
+    {
+        var jpeg = MakeJpeg(48, 48, gray: true);
+        var full = ManagedJpegDecoder.Decode(jpeg);
+        var scaled = ManagedJpegDecoder.Decode(jpeg, 24, 24);
+        Assert.Equal(24, scaled.Width);
+        Assert.Equal(24, scaled.Height);
+        var (mean, max) = DiffScaledVsBox(full, scaled, 2);
+        Assert.True(mean < 2, $"灰度缩放解码平均差 {mean:F2} 应 <2");
+        Assert.True(max < 16, $"灰度缩放解码最大差 {max}");
+    }
+
+    [Fact]
+    public void Decode_Scaled_Progressive_MatchesBoxDownsampleOfFullDecode()
+    {
+        var jpeg = File.ReadAllBytes(Path.Combine("Resources", "progressive_multiscan.jpg"));
+        var full = ManagedJpegDecoder.Decode(jpeg);
+        var scaled = ManagedJpegDecoder.Decode(jpeg, 140, 78);
+        Assert.Equal(140, scaled.Width);
+        Assert.Equal(78, scaled.Height);
+        var (mean, _) = DiffScaledVsBox(full, scaled, 2);
+        Assert.True(mean < 2, $"渐进式缩放解码平均差 {mean:F2} 应 <2");
+    }
+
+    [Fact]
+    public void Decode_FullSize_OverloadWithLargeTarget_MatchesDefaultDecodeBitwise()
+    {
+        var jpeg = MakeJpeg(64, 48, gray: false);
+        var a = ManagedJpegDecoder.Decode(jpeg);
+        var b = ManagedJpegDecoder.Decode(jpeg, 1000, 1000); // 目标大于源 → f=1
+        Assert.Equal(a.Width, b.Width);
+        Assert.Equal(a.Height, b.Height);
+        Assert.True(a.Pixels.AsSpan().SequenceEqual(b.Pixels), "f=1 路径必须与默认全尺寸解码逐位一致");
+    }
+
     private static (double Mean, int Max) Diff(SKBitmap sk, RasterBitmap mg)
     {
         long sum = 0; int max = 0, n = 0;

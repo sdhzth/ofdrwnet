@@ -335,6 +335,42 @@ public sealed class ManagedRasterBackend : IRasterBackend, IRasterSceneBackend
         /// <summary>用已求出的交点下标直接判定（配合单调游标避免重复二分）。</summary>
         public bool ContainsAt(int idx, bool evenOdd) =>
             idx < X.Length && (evenOdd ? SuffixOdd[idx] : SuffixWinding[idx] != 0);
+
+        /// <summary>
+        /// 求该扫描线与多边形（及可选裁剪区）的填充区间 [xStart, xEnd) 列表，已按 X 升序、互不重叠。
+        /// 精确面积覆盖抗锯齿用：与像素列 [px, px+1] 求交长度即覆盖率，避免点采样量化误差。
+        /// </summary>
+        public List<(double X0, double X1)> Spans(bool evenOdd, CrossingRow? clipRow)
+        {
+            var spans = new List<(double, double)>();
+            int n = X.Length;
+            int ci = 0;
+            var clipSpans = clipRow is null ? null : clipRow.Value.OddSpans();
+            for (int i = 0; i + 1 < n; i++)
+            {
+                if (!(evenOdd ? SuffixOdd[i + 1] : SuffixWinding[i + 1] != 0)) continue;
+                double a = X[i], b = X[i + 1];
+                if (b <= a) continue;
+                if (clipSpans is null) { spans.Add((a, b)); continue; }
+                while (ci < clipSpans.Count && clipSpans[ci].X1 <= a) ci++;
+                for (int k = ci; k < clipSpans.Count && clipSpans[k].X0 < b; k++)
+                {
+                    double s = Math.Max(a, clipSpans[k].X0), e = Math.Min(b, clipSpans[k].X1);
+                    if (e > s) spans.Add((s, e));
+                }
+            }
+            return spans;
+        }
+
+        private List<(double X0, double X1)> OddSpans()
+        {
+            var spans = new List<(double, double)>();
+            for (int i = 0; i + 1 < X.Length; i++)
+            {
+                if (SuffixOdd[i + 1] && X[i + 1] > X[i]) spans.Add((X[i], X[i + 1]));
+            }
+            return spans;
+        }
     }
 
     private static RasterColor GradientColor(RasterGradient g, double x, double y)
@@ -417,13 +453,12 @@ public sealed class ManagedRasterBackend : IRasterBackend, IRasterSceneBackend
         var grad = paint.Gradient;
         var contourRows = new CrossingRow[sub];
         var clipRows = clip is null ? null : new CrossingRow[sub];
-        var lo = new int[Sub];
-        var clo = new int[Sub];
+        var coverage = new double[w];
         for (int py = y0; py <= y1; py++)
         {
             var rowEdges = edgeTable.ForRow(py);
             var clipEdges = clipTable?.ForRow(py);
-            // 子采样行的有序交点表：每行 O(E_row log E_row)，像素内用单调游标 O(1) 判定。
+            Array.Clear(coverage, x0, x1 - x0 + 1);
             bool anyEdge = false;
             for (int sy = 0; sy < sub; sy++)
             {
@@ -431,49 +466,29 @@ public sealed class ManagedRasterBackend : IRasterBackend, IRasterSceneBackend
                 contourRows[sy] = new CrossingRow(rowEdges, y);
                 if (clipRows is not null)
                     clipRows[sy] = new CrossingRow(clipEdges, y);
-                lo[sy] = 0; clo[sy] = 0;
                 anyEdge |= contourRows[sy].Count > 0;
             }
             if (!anyEdge) continue;
-
-            // 子采样点 x = px + (sx+0.5)/Sub 随 (px, sx) 严格递增，
-            // 因此各行交点下标 lo[sy] / clo[sy] 单调右移，摊还 O(1)/采样点。
-            for (int px = x0; px <= x1; px++)
+            for (int sy = 0; sy < sub; sy++)
             {
-                int hits = 0; double r = 0, g = 0, b = 0, a = 0;
-                for (int sx = 0; sx < sub; sx++)
+                foreach (var span in contourRows[sy].Spans(evenOdd, clipRows?[sy]))
                 {
-                    double x = px + (sx + 0.5) / sub;
-                    for (int sy = 0; sy < sub; sy++)
+                    int sx0 = Math.Max(x0, (int)Math.Floor(span.X0));
+                    int sx1 = Math.Min(x1, (int)Math.Floor(span.X1 - 1e-12));
+                    for (int px = sx0; px <= sx1; px++)
                     {
-                        var cr = contourRows[sy];
-                        int n = cr.X.Length;
-                        int li = lo[sy];
-                        while (li < n && cr.X[li] <= x) li++;
-                        lo[sy] = li;
-                        if (!cr.ContainsAt(li, evenOdd)) continue;
-                        if (clipRows is not null)
-                        {
-                            var cl = clipRows[sy];
-                            int m = cl.X.Length;
-                            int ci = clo[sy];
-                            while (ci < m && cl.X[ci] <= x) ci++;
-                            clo[sy] = ci;
-                            if (!cl.ContainsAt(ci, false)) continue;
-                        }
-                        double y = py + (sy + 0.5) / sub;
-                        var c = grad is null ? paint.Color : GradientColor(grad, x, y);
-                        hits++; r += c.R; g += c.G; b += c.B; a += c.A;
+                        double l = Math.Max(span.X0, px), r = Math.Min(span.X1, px + 1);
+                        if (r > l) coverage[px] += (r - l) / sub;
                     }
                 }
-                if (hits > 0)
-                {
-                    byte cr = (byte)Math.Round(r / hits);
-                    byte cg = (byte)Math.Round(g / hits);
-                    byte cb = (byte)Math.Round(b / hits);
-                    byte ca = (byte)Math.Round(a / hits);
-                    Blend(dst, px, py, w, new RasterColor(cr, cg, cb, ca), hits / (double)(sub * sub));
-                }
+            }
+
+            for (int px = x0; px <= x1; px++)
+            {
+                double alpha = coverage[px];
+                if (alpha <= 1e-9) continue;
+                var c = grad is null ? paint.Color : GradientColor(grad, px + 0.5, py + 0.5);
+                Blend(dst, px, py, w, c, alpha);
             }
         }
     }

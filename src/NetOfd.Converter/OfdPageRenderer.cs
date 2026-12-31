@@ -93,16 +93,46 @@ public static class OfdPageRenderer
     // ResourceManage（即 OFDReader）释放而回收，不泄漏。SKBitmap 只读共享绘制，并发安全。
     // 每文档 LRU 按字节预算淘汰（ weigh = Width×Height×4 ）；淘汰不 Dispose（并发安全）。
     // J2：键含蒙版资源 ID —— 同一主图配不同 ImageMask 必须各自缓存，避免串图。
+    // P1-MEM：键含目标设备像素尺寸 —— 大尺寸底纹按绘制尺寸在 DCT 域缩放解码，
+    //        不同导出 DPI 的目标尺寸不同，必须分桶缓存（避免把 96dpi 的缩小解码结果给 300dpi 导出复用）。
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<
-        ResourceManage, BoundedLruCache<(long ResourceId, long MaskId), SKBitmap?>> ImageDecodeCache = new();
+        ResourceManage, BoundedLruCache<(long ResourceId, long MaskId, int TargetW, int TargetH), SKBitmap?>> ImageDecodeCache = new();
 
-    internal static BoundedLruCache<(long ResourceId, long MaskId), SKBitmap?> GetImageDecodeCache(ResourceManage resMgt)
+    internal static BoundedLruCache<(long ResourceId, long MaskId, int TargetW, int TargetH), SKBitmap?> GetImageDecodeCache(ResourceManage resMgt)
     {
         var budget = s_cachePolicy.MaxImageDecodeBytes;
         return ImageDecodeCache.GetValue(resMgt, _ => new(
             budget,
             static bmp => bmp is null ? 0 : (long)bmp.Width * bmp.Height * 4,
             capacity: 64));
+    }
+
+    /// <summary>
+    /// 计算图片在当前画布矩阵下的设备像素占位（包围盒向上取整），用于选择 JPEG 缩放解码因子。
+    /// hasCtm 时图片归一化到单位正方形后经当前矩阵（PPM·Translate(Boundary)·CTM）映射；
+    /// 无 CTM 时按 Boundary 尺寸铺满局部矩形再映射。无法确定时返回 (0,0) 表示不做缩放解码。
+    /// </summary>
+    private static (int W, int H) GetImageDeviceSize(SKCanvas canvas, STBox? boundary, bool hasCtm)
+    {
+        var m = canvas.TotalMatrix;
+        float rw, rh;
+        if (hasCtm) { rw = 1f; rh = 1f; }
+        else
+        {
+            if (boundary is null) return (0, 0);
+            rw = (float)boundary.Width; rh = (float)boundary.Height;
+            if (rw <= 0 || rh <= 0) return (0, 0);
+        }
+        var p0 = m.MapPoint(new SKPoint(0, 0));
+        var p1 = m.MapPoint(new SKPoint(rw, 0));
+        var p2 = m.MapPoint(new SKPoint(0, rh));
+        var p3 = m.MapPoint(new SKPoint(rw, rh));
+        double minX = Math.Min(Math.Min(p0.X, p1.X), Math.Min(p2.X, p3.X));
+        double maxX = Math.Max(Math.Max(p0.X, p1.X), Math.Max(p2.X, p3.X));
+        double minY = Math.Min(Math.Min(p0.Y, p1.Y), Math.Min(p2.Y, p3.Y));
+        double maxY = Math.Max(Math.Max(p0.Y, p1.Y), Math.Max(p2.Y, p3.Y));
+        int w = (int)Math.Ceiling(maxX - minX), h = (int)Math.Ceiling(maxY - minY);
+        return w > 0 && h > 0 ? (w, h) : (0, 0);
     }
     /// <summary>
     /// 将指定页渲染为位图。
@@ -1690,14 +1720,27 @@ public static class OfdPageRenderer
         var perDocCache = GetImageDecodeCache(resMgt);
         long rid = image.ResourceID.Value;
         long maskId = image.ImageMask?.Value ?? 0;
-        var bmp = perDocCache.GetOrAdd((rid, maskId), _ =>
+        // P1-MEM / P0-底纹：按图片在设备上的实际像素尺寸做 DCT 域缩放解码。
+        // 大尺寸底纹（如 2388×3478 / 3508×2408）整幅解码需 100MB+ 瞬态（分量 double 样本 + RGBA），
+        // 缩小绘制到页面后大部分像素被丢弃；按目标尺寸在 DCT 域 2/4/8 倍缩放解码，
+        // 内存与解码耗时同步下降，块内盒式均值不亚于 mipmap 降采样。
+        // 有 ImageMask 时不缩放（蒙版尺寸必须与主图一致才能做二值抠图合成）。
+        var (targetW, targetH) = GetImageDeviceSize(canvas, boundary, hasCtm);
+        bool allowScaled = image.ImageMask is null && targetW > 0 && targetH > 0;
+        var bmp = perDocCache.GetOrAdd((rid, maskId, targetW, targetH), _ =>
         {
             byte[]? raw;
             try { raw = resMgt.GetImageData(multimedia); }
             catch { return null; }
             if (raw is null || raw.Length == 0) return null;
             SKBitmap? decoded;
-            try { decoded = SKBitmap.Decode(raw); } // 畸形图会抛异常或返回 null，缓存空值避免反复重试
+            try
+            {
+                // 非 JPEG 或无有效目标尺寸时走全尺寸解码（行为不变）
+                decoded = allowScaled && ManagedJpegDecoder.IsJpeg(raw)
+                    ? SKBitmap.Decode(raw, targetW, targetH)
+                    : SKBitmap.Decode(raw); // 畸形图会抛异常或返回 null，缓存空值避免反复重试
+            }
             catch { return null; }
             if (decoded is null || decoded.Width == 0 || decoded.Height == 0) return decoded;
 

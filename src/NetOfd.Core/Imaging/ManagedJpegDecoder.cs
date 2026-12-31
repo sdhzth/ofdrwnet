@@ -23,6 +23,35 @@ public static class ManagedJpegDecoder
         return p.Decode();
     }
 
+    /// <summary>
+    /// 按目标像素尺寸解码：在 DCT 域按整数因子（2/4/8）缩小解码，输出不小于目标尺寸。
+    /// 用于大尺寸底纹/背景图被缩小绘制到页面时，避免整幅全尺寸解码（分量 double 样本 + RGBA）
+    /// 造成的托管堆峰值与耗时浪费。
+    /// </summary>
+    public static RasterBitmap Decode(byte[] data, int targetWidth, int targetHeight)
+    {
+        ArgumentNullException.ThrowIfNull(data);
+        var p = new Parser(data, targetWidth, targetHeight);
+        return p.Decode();
+    }
+
+    /// <summary>
+    /// 选择不使输出小于目标尺寸的最大缩放因子（1/2/4/8）；
+    /// 目标非法或已不小于原图时返回 1（全尺寸解码，行为与旧版一致）。
+    /// </summary>
+    public static int SelectScale(int width, int height, int targetWidth, int targetHeight)
+    {
+        if (width <= 0 || height <= 0 || targetWidth <= 0 || targetHeight <= 0) return 1;
+        // 允许缩放后略小于目标（最多 1.43× 上采样，对应 GPU mipmap 相邻层级选择策略），
+        // 以覆盖 1.5× 左右缩小的常见底纹（缩小比 2× 时输出为目标的 0.75 倍 -> 仍走 f=2）。
+        static bool Fits(int w, int h, int f, int tw, int th) =>
+            (w + f - 1) / f * 10 >= tw * 7 && (h + f - 1) / f * 10 >= th * 7;
+        if (Fits(width, height, 8, targetWidth, targetHeight)) return 8;
+        if (Fits(width, height, 4, targetWidth, targetHeight)) return 4;
+        if (Fits(width, height, 2, targetWidth, targetHeight)) return 2;
+        return 1;
+    }
+
     private static readonly byte[] ZigZag =
     {
         0, 1, 8,16, 9, 2, 3,10,
@@ -39,7 +68,8 @@ public static class ManagedJpegDecoder
     {
         public int Id, Hs, Vs, Tq, Td, Ta;
         public int BlockW, BlockH;   // MCU 内块数
-        public int W, H;             // 分量实际像素宽高
+        public int W, H;             // 分量实际像素宽高（全尺寸网格）
+        public int SW, SH;           // 缩放后样本网格宽高（DCT 域缩小解码；_scale==1 时等于 W/H）
         public double Sx = 1, Sy = 1; // 相对全分辨率的采样比例
         public int Stride;
         public int Pred;
@@ -100,6 +130,9 @@ public static class ManagedJpegDecoder
             private readonly List<Component> _comps = new();
             private int _w, _h, _precision, _restartInterval;
             private bool _gray, _progressive;
+            private readonly int _targetW, _targetH;
+            private int _scale = 1;
+            private int _outW, _outH;
 
             // AAN IDCT 的块级复用缓冲：整幅图所有 8×8 块共用，零分配。
             private readonly double[] _coeffBuf = new double[64];
@@ -107,7 +140,12 @@ public static class ManagedJpegDecoder
             private readonly double[] _workBuf = new double[64];
             private readonly double[] _colBuf = new double[8];
 
-            public Parser(byte[] d) => _d = d;
+            public Parser(byte[] d, int targetWidth = 0, int targetHeight = 0)
+            {
+                _d = d;
+                _targetW = targetWidth;
+                _targetH = targetHeight;
+            }
 
             public RasterBitmap Decode()
             {
@@ -154,6 +192,10 @@ public static class ManagedJpegDecoder
                 if (_precision != 8) throw new NotSupportedException($"JPEG 精度 {_precision} 暂不支持");
                 _h = (_d[_pos + 3] << 8) | _d[_pos + 4];
                 _w = (_d[_pos + 5] << 8) | _d[_pos + 6];
+                // 缩放因子必须在 Scan()/InitProgressiveGeometry() 分配样本缓冲之前确定
+                _scale = SelectScale(_w, _h, _targetW, _targetH);
+                _outW = (_w + _scale - 1) / _scale;
+                _outH = (_h + _scale - 1) / _scale;
                 int n = _d[_pos + 7];
                 _gray = n == 1;
                 _comps.Clear();
@@ -231,8 +273,9 @@ public static class ManagedJpegDecoder
                     c.BlockW = c.Hs; c.BlockH = c.Vs;
                     c.Sx = c.Hs / (double)maxH; c.Sy = c.Vs / (double)maxV;
                     c.W = mcusX * c.BlockW * 8; c.H = mcusY * c.BlockH * 8;
-                    c.Stride = c.W;
-                    c.Samples = new double[c.W * c.H];
+                    c.SW = c.W / _scale; c.SH = c.H / _scale;
+                    c.Stride = c.SW;
+                    c.Samples = new double[c.SW * c.SH];
                 }
 
                 var bits = new BitReader(_d, ref _pos);
@@ -271,8 +314,9 @@ public static class ManagedJpegDecoder
                     c.Sy = c.Vs / (double)maxV;
                     c.W = mcusX * c.Hs * 8;
                     c.H = mcusY * c.Vs * 8;
-                    c.Stride = c.W;
-                    c.Samples = new double[c.W * c.H];
+                    c.SW = c.W / _scale; c.SH = c.H / _scale;
+                    c.Stride = c.SW;
+                    c.Samples = new double[c.SW * c.SH];
                     // T.81：非交错扫描的块网格按分量实际像素宽高计算，可小于 MCU 补齐网格
                     int compW = (_w * c.Hs + maxH - 1) / maxH;
                     int compH = (_h * c.Vs + maxV - 1) / maxV;
@@ -507,14 +551,7 @@ public static class ManagedJpegDecoder
                             block[nat] = cv * c.Quant[nat];
                         }
                         Idsct(block);
-                        int ox = bx * 8, oy = by * 8;
-                        for (int y = 0; y < 8; y++)
-                        for (int x = 0; x < 8; x++)
-                        {
-                            int px = ox + x, py = oy + y;
-                            if (px < c.W && py < c.H)
-                                c.Samples[py * c.Stride + px] = block[y * 8 + x] + 128;
-                        }
+                        WriteBlock(c, bx * 8, by * 8, block);
                     }
                 }
                 return Output();
@@ -543,12 +580,44 @@ public static class ManagedJpegDecoder
                     k++;
                 }
                 Idsct(block);
-                for (int y = 0; y < 8; y++)
-                for (int x = 0; x < 8; x++)
+                WriteBlock(c, ox, oy, block);
+            }
+
+            /// <summary>
+            /// 将 IDCT 输出的 8×8 块写入分量样本。
+            /// <c>_scale==1</c> 时逐像素直写（与旧行为逐位一致）；<c>_scale&gt;1</c> 时按
+            /// f×f 盒式均值写入缩放后的样本网格（块内对齐的 2×2/4×4/8×8 均值，等价 mipmap 降采样）。
+            /// </summary>
+            private void WriteBlock(Component c, int ox, int oy, double[] block)
+            {
+                if (_scale == 1)
                 {
-                    int px = ox + x, py = oy + y;
-                    if (px >= 0 && px < c.W && py >= 0 && py < c.H)
-                        c.Samples[py * c.Stride + px] = block[y * 8 + x] + 128;
+                    for (int y = 0; y < 8; y++)
+                    for (int x = 0; x < 8; x++)
+                    {
+                        int px = ox + x, py = oy + y;
+                        if (px >= 0 && px < c.W && py >= 0 && py < c.H)
+                            c.Samples[py * c.Stride + px] = block[y * 8 + x] + 128;
+                    }
+                    return;
+                }
+                int f = _scale, step = 8 / f;
+                double inv = 1.0 / (f * f);
+                int sx0 = ox / f, sy0 = oy / f;
+                for (int yy = 0; yy < step; yy++)
+                {
+                    int py = sy0 + yy;
+                    if (py >= c.SH) break;
+                    for (int xx = 0; xx < step; xx++)
+                    {
+                        int px = sx0 + xx;
+                        if (px >= c.SW) break;
+                        double sum = 0;
+                        for (int dy = 0; dy < f; dy++)
+                        for (int dx = 0; dx < f; dx++)
+                            sum += block[(yy * f + dy) * 8 + xx * f + dx];
+                        c.Samples[py * c.Stride + px] = sum * inv + 128;
+                    }
                 }
             }
 
@@ -623,21 +692,23 @@ public static class ManagedJpegDecoder
 
             private RasterBitmap Output()
             {
-                var rgba = new byte[_w * _h * 4];
+                // 输出尺寸随 _scale 缩小（_scale==1 时即 _w/_h）
+                int outW = _outW, outH = _outH;
+                var rgba = new byte[outW * outH * 4];
                 if (_gray)
                 {
                     var c = _comps[0];
                     var samples = c.Samples;
-                    int stride = c.Stride, cw1 = c.W - 1, ch1 = c.H - 1;
+                    int stride = c.Stride, cw1 = c.SW - 1, ch1 = c.SH - 1;
                     double sy = c.Sy, sx = c.Sx;
                     // 预计算列索引：Sx 固定，x→分量坐标映射与行无关。
-                    var colIdx = new int[_w];
-                    for (int x = 0; x < _w; x++) colIdx[x] = Math.Min(cw1, (int)(x * sx));
-                    for (int y = 0; y < _h; y++)
+                    var colIdx = new int[outW];
+                    for (int x = 0; x < outW; x++) colIdx[x] = Math.Min(cw1, (int)(x * sx));
+                    for (int y = 0; y < outH; y++)
                     {
                         int rowBase = Math.Min(ch1, (int)(y * sy)) * stride;
-                        int k = y * _w * 4;
-                        for (int x = 0; x < _w; x++, k += 4)
+                        int k = y * outW * 4;
+                        for (int x = 0; x < outW; x++, k += 4)
                         {
                             int g = Clamp(samples[rowBase + colIdx[x]]);
                             rgba[k] = (byte)g; rgba[k + 1] = (byte)g; rgba[k + 2] = (byte)g; rgba[k + 3] = 255;
@@ -651,12 +722,12 @@ public static class ManagedJpegDecoder
                     int yStride = yc.Stride, bStride = cb.Stride, rStride = cr.Stride;
                     // 预计算每列的采样坐标（x 与分量坐标映射固定），避免每像素重复
                     // Math.Min + 浮点乘；数值与原 Sampled() 完全一致。
-                    var yX = new int[_w]; var cbX = new int[_w]; var crX = new int[_w];
-                    for (int x = 0; x < _w; x++)
+                    var yX = new int[outW]; var cbX = new int[outW]; var crX = new int[outW];
+                    for (int x = 0; x < outW; x++)
                     {
-                        yX[x] = Math.Min(yc.W - 1, (int)(x * yc.Sx));
-                        cbX[x] = Math.Min(cb.W - 1, (int)(x * cb.Sx));
-                        crX[x] = Math.Min(cr.W - 1, (int)(x * cr.Sx));
+                        yX[x] = Math.Min(yc.SW - 1, (int)(x * yc.Sx));
+                        cbX[x] = Math.Min(cb.SW - 1, (int)(x * cb.Sx));
+                        crX[x] = Math.Min(cr.SW - 1, (int)(x * cr.Sx));
                     }
                     // YCbCr→RGB 转换：
                     //  * 硬件加速机器走 Vector128<float> SIMD（4 像素/轮，约 3.7×）；
@@ -672,14 +743,14 @@ public static class ManagedJpegDecoder
                         var c714136 = Vector128.Create(0.714136f);
                         var c1772 = Vector128.Create(1.772f);
                         Span<int> rp = stackalloc int[4], gp = stackalloc int[4], bp = stackalloc int[4];
-                        for (int py = 0; py < _h; py++)
+                        for (int py = 0; py < outH; py++)
                         {
-                            int yRow = Math.Min(yc.H - 1, (int)(py * yc.Sy)) * yStride;
-                            int bRow = Math.Min(cb.H - 1, (int)(py * cb.Sy)) * bStride;
-                            int rRow = Math.Min(cr.H - 1, (int)(py * cr.Sy)) * rStride;
-                            int k = py * _w * 4;
+                            int yRow = Math.Min(yc.SH - 1, (int)(py * yc.Sy)) * yStride;
+                            int bRow = Math.Min(cb.SH - 1, (int)(py * cb.Sy)) * bStride;
+                            int rRow = Math.Min(cr.SH - 1, (int)(py * cr.Sy)) * rStride;
+                            int k = py * outW * 4;
                             int px = 0;
-                            for (; px + 4 <= _w; px += 4, k += 16)
+                            for (; px + 4 <= outW; px += 4, k += 16)
                             {
                                 var vy = Vector128.Create(
                                     (float)ys[yRow + yX[px]],     (float)ys[yRow + yX[px + 1]],
@@ -712,7 +783,7 @@ public static class ManagedJpegDecoder
                                     rgba.AsSpan(k, 16)));
                             }
                             // 标量尾部（宽度不是 4 的倍数时）
-                            for (; px < _w; px++, k += 4)
+                            for (; px < outW; px++, k += 4)
                             {
                                 double yy = ys[yRow + yX[px]];
                                 double b = bs[bRow + cbX[px]];
@@ -727,13 +798,13 @@ public static class ManagedJpegDecoder
                     else
                     {
                         // 无 SIMD 硬件加速：纯标量路径（避免 Vector128 软件回退的 3× 减速）。
-                        for (int py = 0; py < _h; py++)
+                        for (int py = 0; py < outH; py++)
                         {
-                            int yRow = Math.Min(yc.H - 1, (int)(py * yc.Sy)) * yStride;
-                            int bRow = Math.Min(cb.H - 1, (int)(py * cb.Sy)) * bStride;
-                            int rRow = Math.Min(cr.H - 1, (int)(py * cr.Sy)) * rStride;
-                            int k = py * _w * 4;
-                            for (int px = 0; px < _w; px++, k += 4)
+                            int yRow = Math.Min(yc.SH - 1, (int)(py * yc.Sy)) * yStride;
+                            int bRow = Math.Min(cb.SH - 1, (int)(py * cb.Sy)) * bStride;
+                            int rRow = Math.Min(cr.SH - 1, (int)(py * cr.Sy)) * rStride;
+                            int k = py * outW * 4;
+                            for (int px = 0; px < outW; px++, k += 4)
                             {
                                 double yy = ys[yRow + yX[px]];
                                 double b = bs[bRow + cbX[px]];
@@ -746,7 +817,7 @@ public static class ManagedJpegDecoder
                         }
                     }
                 }
-                return new RasterBitmap(_w, _h, rgba);
+                return new RasterBitmap(outW, outH, rgba);
             }
 
             /// <summary>把色度分量坐标从全分辨率映射到分量采样坐标。</summary>

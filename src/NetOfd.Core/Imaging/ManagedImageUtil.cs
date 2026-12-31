@@ -26,8 +26,23 @@ public static class ManagedImageUtil
     }
 
     /// <summary>
+    /// 按目标像素尺寸解码：JPEG 在 DCT 域按 2/4/8 整数因子缩小解码（输出不小于目标尺寸），
+    /// 用于大尺寸底纹/背景图缩小绘制时降低托管堆峰值与解码耗时；其余格式回退全尺寸解码。
+    /// </summary>
+    public static RasterBitmap? Decode(byte[] data, int targetWidth, int targetHeight)
+    {
+        if (data is null || data.Length < 8) return null;
+        if (ManagedJpegDecoder.IsJpeg(data) && targetWidth > 0 && targetHeight > 0)
+        {
+            try { return ManagedJpegDecoder.Decode(data, targetWidth, targetHeight); }
+            catch { return null; }
+        }
+        return Decode(data);
+    }
+
+    /// <summary>
     /// 轻量读取图片宽高（只解析文件头，不解码像素）。
-    /// 支持 PNG / JPEG / BMP / GIF / WebP(VP8/VP8L/VP8X)，与 <see cref="Decode"/> 的格式集合一致。
+    /// 支持 PNG / JPEG / BMP / GIF / WebP(VP8/VP8L/VP8X)，与 <see cref="Decode(byte[])"/> 的格式集合一致。
     /// 用于 SVG 原始字节直通场景：只需宽高计算几何，无需完整解码。
     /// </summary>
     public static bool TryGetSize(byte[] data, out int width, out int height)

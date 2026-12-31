@@ -48,6 +48,13 @@ public sealed class SKBitmap : IDisposable
         return bmp is null ? null : new SKBitmap(bmp);
     }
 
+    /// <summary>按目标设备像素尺寸解码；大图（尤其大尺寸底纹 JPEG）在 DCT 域缩放解码以降低内存峰值。</summary>
+    public static SKBitmap? Decode(byte[] data, int targetWidth, int targetHeight)
+    {
+        var bmp = ManagedImageUtil.Decode(data, targetWidth, targetHeight);
+        return bmp is null ? null : new SKBitmap(bmp);
+    }
+
     public static SKBitmap? Decode(string path) => File.Exists(path) ? Decode(File.ReadAllBytes(path)) : null;
 
     public static SKBitmap? Decode(Stream stream)

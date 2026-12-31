@@ -247,7 +247,9 @@ public class SKCanvas : IDisposable
                     var m = run.Matrices[i].ToMatrix();
                     var saved = _matrix;
                     _matrix = SKMatrix.Concat(_matrix, m);
-                    DrawGlyph(run.Font, run.GlyphIds[i], p.X, p.Y, paint);
+                    // rotation-scale run 的矩阵已含译码平移到目标位置，不能再叠加 p.X/p.Y，
+                    // 否则竖排字形坐标被平移两次（实测字距放大到 2em）。
+                    DrawGlyph(run.Font, run.GlyphIds[i], 0, 0, paint);
                     _matrix = saved;
                 }
                 else

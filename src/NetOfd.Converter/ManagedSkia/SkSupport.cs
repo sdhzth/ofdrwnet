@@ -259,7 +259,9 @@ public readonly record struct SKRotationScaleMatrix(float ScaleX, float SkewX, f
     {
         float r = degrees * MathF.PI / 180f;
         float c = MathF.Cos(r) * scale, s = MathF.Sin(r) * scale;
-        return new SKRotationScaleMatrix(c, -s, tx, s, c, ty);
+        // 旋转矩阵 [[c,-s,tx],[s,c,ty]]：
+        // ScaleX=c, SkewX=-s, ScaleY=c, SkewY=s（曾把 ScaleY/SkewY 写反，导致竖排字形退化为斜线 y=x+tx）。
+        return new SKRotationScaleMatrix(ScaleX: c, SkewX: -s, TransX: tx, ScaleY: c, SkewY: s, TransY: ty);
     }
     public SKMatrix ToMatrix() => new(ScaleX, SkewX, TransX, SkewY, ScaleY, TransY, 0, 0, 1);
 }

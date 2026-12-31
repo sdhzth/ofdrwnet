@@ -11,5 +11,7 @@ namespace NetOfd.Converter;
 public static class ManagedImageUtil
 {
     public static RasterBitmap? Decode(byte[] data) => CoreImaging.ManagedImageUtil.Decode(data);
+    public static RasterBitmap? Decode(byte[] data, int targetWidth, int targetHeight)
+        => CoreImaging.ManagedImageUtil.Decode(data, targetWidth, targetHeight);
     public static RasterBitmap Resample(RasterBitmap src, int width, int height) => CoreImaging.ManagedImageUtil.Resample(src, width, height);
 }

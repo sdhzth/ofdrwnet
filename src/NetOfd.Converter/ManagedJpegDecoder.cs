@@ -12,4 +12,8 @@ public static class ManagedJpegDecoder
 {
     public static bool IsJpeg(ReadOnlySpan<byte> data) => CoreImaging.ManagedJpegDecoder.IsJpeg(data);
     public static RasterBitmap Decode(byte[] data) => CoreImaging.ManagedJpegDecoder.Decode(data);
+    public static RasterBitmap Decode(byte[] data, int targetWidth, int targetHeight)
+        => CoreImaging.ManagedJpegDecoder.Decode(data, targetWidth, targetHeight);
+    public static int SelectScale(int width, int height, int targetWidth, int targetHeight)
+        => CoreImaging.ManagedJpegDecoder.SelectScale(width, height, targetWidth, targetHeight);
 }
