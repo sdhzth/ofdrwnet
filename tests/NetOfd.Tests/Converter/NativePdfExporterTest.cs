@@ -142,10 +142,15 @@ public class NativePdfExporterTest
     {
         var simhei = OwnPdfFontRegistry.LoadSystemFont("SimSun");
         Assert.NotNull(simhei);
-        var baseline = TrueTypeReader.Parse(simhei!);
+        // CI 的 SimSun 字体可能是 TTC 集合（ttcf 头），必须先抽成独立 sfnt 再替换版本号，
+        // 否则把 ttcf 头改成 "true" 会让表目录解析错位并抛「字体缺少 head 表」。
+        var sfnt = simhei!.AsSpan(0, 4).SequenceEqual("ttcf"u8)
+            ? TrueTypeReader.ExtractTtcFace(simhei!, 0)
+            : simhei!;
+        var baseline = TrueTypeReader.Parse(sfnt);
         Assert.True(baseline.IsSubsettable);
 
-        var patched = (byte[])simhei!.Clone();
+        var patched = (byte[])sfnt.Clone();
         "true"u8.CopyTo(patched); // 仅改版本号（表内容不变）
         var fromTrue = TrueTypeReader.Parse(patched);
         Assert.Equal(baseline.NumGlyphs, fromTrue.NumGlyphs);
