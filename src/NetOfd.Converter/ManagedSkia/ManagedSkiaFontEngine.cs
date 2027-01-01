@@ -153,7 +153,7 @@ internal sealed class ManagedSkiaFontEngine
         return NetOfd.Font.EmbeddedFonts.SansBytes;
     }
 
-    private static IEnumerable<string> CandidateNames(string family)
+    internal static IEnumerable<string> CandidateNames(string family)
     {
         switch (family)
         {

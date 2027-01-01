@@ -307,6 +307,20 @@ public static class SystemFontIndex
 
     private readonly record struct RawNameRecord(int NameId, int PlatformId, int LanguageId, string Value);
 
+    /// <summary>
+    /// 读取字体文件 name 表中登记的首个族名（支持 sfnt 与 TTC，只读 name 表）。
+    /// 用于测试按「字体自身登记的族名」验证 <see cref="FindByFamily"/>，避免假设 CI 安装了特定族名。
+    /// </summary>
+    public static string? GetPrimaryFamilyName(string? path)
+    {
+        if (string.IsNullOrEmpty(path) || !File.Exists(path)) return null;
+        var faces = ReadFontFaces(path!);
+        foreach (var face in faces ?? Enumerable.Empty<(List<string> Names, string? Subfamily)>())
+            foreach (var name in face.Names)
+                if (!string.IsNullOrWhiteSpace(name)) return name;
+        return null;
+    }
+
     /// <summary>读取字体文件内所有 face 的族名（支持 sfnt 与 TTC 集合，只读 name 表，不加载全文件）。</summary>
     private static List<(List<string> Names, string? Subfamily)>? ReadFontFaces(string path)
     {

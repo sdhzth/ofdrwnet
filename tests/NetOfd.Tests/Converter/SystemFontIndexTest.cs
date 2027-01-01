@@ -34,14 +34,21 @@ public sealed class SystemFontIndexTest
         Assert.Null(SystemFontIndex.FindByFileName("netofd-nonexistent-font-9f3e2a.ttf"));
     }
 
-    [Theory]
-    [InlineData("SimHei")]
-    [InlineData("黑体")]
-    public void FindByFamily_ShouldMatchLocalizedAndEnglishNames(string family)
+    [Fact]
+    public void FindByFamily_ShouldMatchFamilyRecordedInFontNameTable()
     {
-        var path = SystemFontIndex.FindByFamily(family);
+        // 不假设 CI 一定安装了某个具体族名（如 SimHei）：CI 常用 wqy-zenhei.ttc 充当
+        // simhei.ttf，其 name 表族名并不是 "SimHei"。改为取一个实际存在的字体文件，
+        // 断言按该字体自身登记的族名能被 FindByFamily 精确索引到。
+        string? path = SystemFontIndex.FindByFileName("simhei.ttf")
+            ?? SystemFontIndex.FindByFileName("simsun.ttc")
+            ?? SystemFontIndex.FindByFileName("arial.ttf");
         Assert.NotNull(path);
-        Assert.True(File.Exists(path));
+        var family = SystemFontIndex.GetPrimaryFamilyName(path!);
+        Assert.False(string.IsNullOrWhiteSpace(family));
+        var found = SystemFontIndex.FindByFamily(family);
+        Assert.NotNull(found);
+        Assert.True(File.Exists(found));
     }
 
     [Fact]

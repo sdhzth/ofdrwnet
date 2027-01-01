@@ -1,4 +1,5 @@
 using NetOfd.Core.Rendering;
+using NetOfd.Font;
 
 namespace NetOfd.Converter.ManagedSkia;
 
@@ -144,12 +145,29 @@ public sealed class SKTypeface : IDisposable
     public void Dispose() { GC.SuppressFinalize(this); }
 }
 
-/// <summary>纯托管字体族匹配（按文件名定位，不用 GDI/平台 API）。</summary>
+/// <summary>纯托管字体族匹配（按文件名/族名递归索引定位，不用 GDI/平台 API）。</summary>
 public sealed class SKFontManager
 {
     public static SKFontManager Default { get; } = new();
-    public SKTypeface? MatchFamily(string familyName) => new(familyName);
-    public SKTypeface? MatchFamily(string familyName, SKFontStyle style) => new(familyName, style);
+
+    /// <summary>
+    /// 精确匹配字体族：族不存在时返回 <see langword="null"/>（对齐 Skia 语义）。
+    /// 不能无条件返回 <c>new SKTypeface(name)</c>——否则未知字体名会绕过
+    /// <see cref="OfdFontCache"/> 的中文字体兜底链，落到无中文的拉丁字体上。
+    /// </summary>
+    public SKTypeface? MatchFamily(string familyName) => MatchFamily(familyName, SKFontStyle.Normal);
+
+    public SKTypeface? MatchFamily(string familyName, SKFontStyle style)
+    {
+        if (string.IsNullOrWhiteSpace(familyName)) return null;
+        string name = familyName.Trim();
+        if (name.Equals("Sans", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("Serif", StringComparison.OrdinalIgnoreCase))
+            return new SKTypeface(name, style);
+        return SystemFontIndex.Find(name, ManagedSkiaFontEngine.CandidateNames(name)) is not null
+            ? new SKTypeface(name, style)
+            : null;
+    }
 }
 
 public enum SKEncodedImageFormat { Png = 0, Jpeg = 1, Webp = 2, Gif = 3, Bmp = 4 }
