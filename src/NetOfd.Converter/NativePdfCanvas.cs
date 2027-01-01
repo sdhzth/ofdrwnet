@@ -74,12 +74,33 @@ public sealed class NativePdfCanvas
         return Math.Atan2(b, a) * 180.0 / Math.PI;
     }
 
-    /// <summary>当前矩阵的等效缩放（用于字号）。</summary>
+    /// <summary>
+    /// 当前矩阵的等效缩放（用于字号）。
+    /// </summary>
     public double GetScale()
     {
         double sx = Math.Sqrt(_m[0] * _m[0] + _m[1] * _m[1]);
         double sy = Math.Sqrt(_m[2] * _m[2] + _m[3] * _m[3]);
         return Math.Max(sx, sy);
+    }
+
+    /// <summary>
+    /// 当前矩阵线性部分在 PDF 空间的归一化文本矩阵 (a b c d)：
+    /// 已除以 <see cref="GetScale"/>（字号 emPt 已含该缩放），文本空间单位向量映射到
+    /// PDF 页面方向。无 CTM / 无旋转时为 (1, 0, 0, 1)。
+    /// <para>
+    /// 旋转文本（如 45° 斜向水印）必须把该线性部分并入文本矩阵 Tm / 字形轮廓矩阵，
+    /// 否则字形虽定位在旋转后的位置却仍直立。
+    /// </para>
+    /// </summary>
+    public (double a, double b, double c, double d) GetPdfTextMatrix()
+    {
+        double s = GetScale();
+        if (s <= 1e-12) return (1, 0, 0, 1);
+        // 文本空间 x 轴（基线方向）→ OFD 对象 (1,0) → PDF (m0, -m1)/s；
+        // 文本空间 y 轴（字形向上）→ OFD 对象 (0,-1) → PDF (-m2, m3)/s。
+        // 纯旋转时 (a,b,c,d) = (cosθ, -sinθ, sinθ, cosθ)，行列式 +1（纯旋转，非镜像）。
+        return (_m[0] / s, -_m[1] / s, -_m[2] / s, _m[3] / s);
     }
 
     /// <summary>
@@ -108,10 +129,20 @@ public sealed class NativePdfCanvas
     /// </summary>
     internal Dictionary<string, PreEncodedImage>? PreEncodedImages { get; set; }
 
-    // ── 页面级资源登记（ExtGState / Pattern）────────────────────────
+    // ── 页面级资源登记（ExtGState / Pattern / XObject）────────────────
 
-    private readonly Dictionary<string, string> _pageResCache = new();
-    private int _resCounter;
+    /// <summary>
+    /// 资源命名与去重状态。子画布（<see cref="CreateSubCanvas"/>）与主画布共享同一实例，
+    /// 保证同一页内资源名（GS0 / P0）不冲突、相同资源去重生效。
+    /// </summary>
+    private sealed class ResourceScope
+    {
+        public readonly Dictionary<string, string> PageResCache = new();
+        public int ResCounter;
+        public int FormCounter;
+    }
+
+    private ResourceScope _scope = new();
 
     /// <summary>
     /// 向当前页登记一个资源字典对象并返回资源名（GS0 / P0…）。
@@ -119,14 +150,56 @@ public sealed class NativePdfCanvas
     /// </summary>
     public string AddPageResource(string category, PdfDictionary dict, string dedupKey)
     {
-        if (_pageResCache.TryGetValue(category + "|" + dedupKey, out var cached)) return cached;
+        if (_scope.PageResCache.TryGetValue(category + "|" + dedupKey, out var cached)) return cached;
         string name = category switch
         {
-            "ExtGState" => $"GS{_resCounter++}",
-            _ => $"P{_resCounter++}",
+            "ExtGState" => $"GS{_scope.ResCounter++}",
+            _ => $"P{_scope.ResCounter++}",
         };
         Page.AddResource(category, name, Document.Add(dict));
-        _pageResCache[category + "|" + dedupKey] = name;
+        _scope.PageResCache[category + "|" + dedupKey] = name;
+        return name;
+    }
+
+    /// <summary>
+    /// 创建共享资源命名空间的子画布：用于注释透明组等独立内容流（Form XObject）。
+    /// 子画布与主画布共用同一 <see cref="PdfPage"/>、字体管理器、图像缓存与资源命名状态。
+    /// </summary>
+    internal NativePdfCanvas CreateSubCanvas()
+    {
+        var sub = new NativePdfCanvas(Document, Page, Fonts, _pageHeightPt, _ppm, ImageCache);
+        sub._scope = _scope;
+        return sub;
+    }
+
+    /// <summary>
+    /// 注册透明组 Form XObject 并返回资源名（Fm0…）。
+    /// <para>
+    /// 内容流 <paramref name="content"/> 以页面坐标系（pt，原点左下）绘制；
+    /// <c>/Group &lt;&lt; /S /Transparency /CS /DeviceRGB &gt;&gt;</c> 使组内图元先在独立缓冲
+    /// 合成，再在 <c>Do</c> 处按当前图形状态 α（ExtGState /ca）一次性合成到页面——
+    /// 对齐参考 PDF 中水印「Form XObject + /ca」的组透明度语义，避免重叠处逐图元叠加变深。
+    /// </para>
+    /// </summary>
+    public string RegisterFormXObject(byte[] content, double widthPt, double heightPt)
+    {
+        var stream = new PdfStream(content);
+        stream.Dictionary
+            .Set("Type", "XObject")
+            .Set("Subtype", "Form")
+            .Set("FormType", 1)
+            .Set("BBox", new PdfArray(
+                new PdfNumber(0), new PdfNumber(0),
+                new PdfNumber(widthPt), new PdfNumber(heightPt)))
+            .Set("Group", new PdfDictionary()
+                .Set("Type", "Group")
+                .Set("S", "Transparency")
+                .Set("CS", "DeviceRGB"))
+            .Set("Resources", Page.Resources);
+        stream.UseFlate();
+        var reference = Document.Add(stream);
+        string name = "Fm" + _scope.FormCounter++;
+        Page.AddResource("XObject", name, reference);
         return name;
     }
 
@@ -186,15 +259,15 @@ public sealed class NativePdfCanvas
     public string RegisterShadingPattern(PdfReference shadingStreamRef, string dedupKey)
     {
         string cacheKey = "Pattern|" + dedupKey;
-        if (_pageResCache.TryGetValue(cacheKey, out var cached)) return cached;
-        string name = $"P{_resCounter++}";
+        if (_scope.PageResCache.TryGetValue(cacheKey, out var cached)) return cached;
+        string name = $"P{_scope.ResCounter++}";
         var pattern = new PdfDictionary()
             .Set("Type", "Pattern")
             .Set("PatternType", 2)
             .Set("Shading", shadingStreamRef);
         var reference = Document.Add(pattern);
         Page.AddResource("Pattern", name, reference);
-        _pageResCache[cacheKey] = name;
+        _scope.PageResCache[cacheKey] = name;
         return name;
     }
 
@@ -205,10 +278,10 @@ public sealed class NativePdfCanvas
     public string RegisterTilingPattern(PdfReference streamRef, string dedupKey)
     {
         string cacheKey = "Pattern|" + dedupKey;
-        if (_pageResCache.TryGetValue(cacheKey, out var cached)) return cached;
-        string name = $"P{_resCounter++}";
+        if (_scope.PageResCache.TryGetValue(cacheKey, out var cached)) return cached;
+        string name = $"P{_scope.ResCounter++}";
         Page.AddResource("Pattern", name, streamRef);
-        _pageResCache[cacheKey] = name;
+        _scope.PageResCache[cacheKey] = name;
         return name;
     }
 

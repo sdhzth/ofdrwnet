@@ -295,15 +295,18 @@ internal static class OwnPdfImageRenderer
         double x, double y, double w, double h)
     {
         // PDF 图像绘制在单位正方形 [0,1]²（Y 向上），用 cm 映射到目标矩形。
-        // 关键：经 canvas.ToPdf 取左上角与右下角的 PDF 坐标差作为实际尺寸，
-        // 不能直接用 w*PPM——有 CTM 时 w=1 是「单位正方形」，实际尺寸由 CTM 决定。
-        var (x0, yTop) = canvas.ToPdf(x, y);
-        var (x1, yBottom) = canvas.ToPdf(x + w, y + h);
-        double wpt = x1 - x0;
-        double hpt = yTop - yBottom;
-        if (wpt <= 0 || hpt <= 0) return;
+        // 取三个角（左上/右上/左下）经 canvas.ToPdf 得到完整仿射：画布含旋转/斜切 CTM 时
+        // （如旋转扫描页），只取两角差会算出轴对齐矩形（错位/变形），旋转 90° 时甚至得到负宽高而整图不画。
+        var (p0x, p0y) = canvas.ToPdf(x, y);          // OFD 左上角 → 图像 (0,1) 角
+        var (p1x, p1y) = canvas.ToPdf(x + w, y);      // OFD 右上角 → 图像 (1,1) 角
+        var (p3x, p3y) = canvas.ToPdf(x, y + h);      // OFD 左下角 → 图像 (0,0) 角
+        // cm：u 轴 = P0→P1，v 轴 = P3→P0，原点 = P3
+        double a = p1x - p0x, b = p1y - p0y;
+        double c = p0x - p3x, d = p0y - p3y;
+        if (Math.Abs(a) < 1e-9 && Math.Abs(b) < 1e-9) return;
+        if (Math.Abs(c) < 1e-9 && Math.Abs(d) < 1e-9) return;
         canvas.Content.Save();
-        canvas.Content.Concat(wpt, 0, 0, hpt, x0, yBottom);
+        canvas.Content.Concat(a, b, c, d, p3x, p3y);
         canvas.Content.DrawXObject(name);
         canvas.Content.Restore();
     }

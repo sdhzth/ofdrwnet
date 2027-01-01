@@ -91,8 +91,10 @@ public sealed class NativePdfExporter : IDisposable
 
             var pageId = _reader.GetPageObjectId(i + 1)?.Value.ToString();
             var stamps = StampExtractor.ExtractForPage(_reader, pageId);
+            // 注释（水印 / 电子印章）按页过滤：GetAnnotationEntities 返回全文档所有页的实体。
+            var pageAnnots = annots?.FindAll(a => pageId is not null && a.PageId == pageId);
 
-            OwnPdfRenderer.RenderPage(canvas, page, resMgt, Options, templates, stamps);
+            OwnPdfRenderer.RenderPage(canvas, page, resMgt, Options, templates, stamps, pageAnnots);
             pdfPage.AddContent(canvas.ToBytes());
         }
 

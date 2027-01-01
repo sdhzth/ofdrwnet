@@ -204,12 +204,14 @@ public static class OfdPageRenderer
         var prevSvg = _textAsPath.Value;
         _textAsPath.Value = (svgCanvas && opts.SvgTextAsPath) || (pdfCanvas && opts.PdfTextAsPath);
         if (svgCanvas && opts.SvgImagePassthrough) BeginSvgImageRecords();
+        long tProfRecord = RenderProfiler.On ? RenderProfiler.Now() : 0;
         try
         {
             RenderToCore(canvas, page, resMgt, opts, annots, templates, stamps, tplCache);
         }
         finally
         {
+            if (RenderProfiler.On) RenderProfiler.AddRecord(RenderProfiler.Now() - tProfRecord);
             _textAsPath.Value = prevSvg;
         }
     }
@@ -921,8 +923,10 @@ public static class OfdPageRenderer
     {
         var ctFont = text.Font is not null ? resMgt.GetFont(text.Font.Value) : null;
 
-        // 文本级 Bold/Italic 覆盖字体资源设置（很多 OFD 在 Text 上标粗而非 Font 上）
-        bool bold = text.Bold || (ctFont?.Bold ?? false);
+        // 文本级 Bold/Weight/Italic 覆盖字体资源设置（很多 OFD 在 Text 上标粗/只写 Weight 而非 Font）
+        bool weightBold = (text.Weight ?? 0) >= 600;
+        bool fontBold = ctFont?.Bold ?? false;
+        bool bold = text.Bold || weightBold || fontBold;
         bool italic = text.Italic || (ctFont?.Italic ?? false);
 
         // 填充色来自 TextColor(FillColor)，缺省回退 DrawParam 继承链，再退黑色；OFD 默认 Fill=true
@@ -964,6 +968,15 @@ public static class OfdPageRenderer
             TextAlign = SKTextAlign.Left,
             TextScaleX = fillPaint.TextScaleX,
         };
+
+        // 合成粗体：Weight>=600 或 Text.Bold 但字体资源非粗体面（楷体/宋体等无粗体文件）时，
+        // 用填充色以 0.0182em 细描边字身——对齐参考 PDF 的 2 Tr 伪粗体（hello.ofd Weight=700）。
+        if ((text.Bold || weightBold) && !fontBold && !doStroke)
+        {
+            doStroke = true;
+            strokePaint.Color = fillColor;
+            strokePaint.StrokeWidth = (float)(0.0182 * fillPaint.TextSize);
+        }
 
         fillPaint.GetFontMetrics(out var fm);
         float emPx = fillPaint.TextSize;                       // 字身框(em box)高度(px)

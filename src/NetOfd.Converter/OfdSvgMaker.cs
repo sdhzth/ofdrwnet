@@ -91,7 +91,9 @@ public class OfdSvgMaker : IDisposable
         var stamps = StampExtractor.ExtractForPage(_reader, pageId);
 
         return new SvgRenderSource(page, _reader.GetResourceManager(), wmm, hmm,
-            Options.PPM, Options.SvgImagePassthrough, _annots, null, stamps, _reader);
+            Options.PPM, Options.SvgImagePassthrough,
+            _annots?.FindAll(a => pageId is not null && a.PageId == pageId),
+            null, stamps, _reader);
     }
 
     /// <summary>

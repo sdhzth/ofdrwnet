@@ -108,8 +108,18 @@ public class OfdImageMaker : IDisposable
         // 页面内容文件根节点通常不带 ID，须经 GetPageObjectId（1-based）获取。
         var pageId = _reader.GetPageObjectId(pageIndex + 1)?.Value.ToString();
         var stamps = StampExtractor.ExtractForPage(_reader, pageId);
-        using var skBitmap = OfdPageRenderer.Render(page, _reader.GetResourceManager(), w, h, opts, _annots, ResolveTemplates(page), stamps);
+        // 注释按页过滤：GetAnnotationEntities 返回全文档所有页的注释实体；整表传给渲染器会把
+        // 其他页的注释也画到本页（ano.ofd 第 1 页因此被叠画第 0/2 页两组水印、每个水印还叠 2 次）。
+        var pageAnnots = _annots?.FindAll(a => pageId is not null && a.PageId == pageId);
+        long tProf0 = RenderProfiler.On ? RenderProfiler.Now() : 0;
+        using var skBitmap = OfdPageRenderer.Render(page, _reader.GetResourceManager(), w, h, opts, pageAnnots, ResolveTemplates(page), stamps);
+        long tProf1 = RenderProfiler.On ? RenderProfiler.Now() : 0;
         var bitmap = DefaultPageCompiler.ToRasterBitmap(skBitmap);
+        if (RenderProfiler.On)
+        {
+            RenderProfiler.AddRender(tProf1 - tProf0);
+            RenderProfiler.AddRaster(RenderProfiler.Now() - tProf1);
+        }
         if (Cache is { } outCache && bitmap is not null)
             outCache.Put(key, bitmap);
         return bitmap;

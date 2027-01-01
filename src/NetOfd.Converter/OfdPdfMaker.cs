@@ -78,8 +78,10 @@ public class OfdPdfMaker : IDisposable
         _annots ??= _reader.GetAnnotationEntities();
         var pageId = _reader.GetPageObjectId(pageIndex + 1)?.Value.ToString();
         var stamps = StampExtractor.ExtractForPage(_reader, pageId);
+        // 注释按页过滤：全文档列表直接传给渲染器会把其他页的注释也画到本页。
+        var pageAnnots = _annots?.FindAll(a => pageId is not null && a.PageId == pageId);
         return new PdfPageSource(page, _reader.GetResourceManager(), wmm, hmm,
-            _annots, null, stamps);
+            pageAnnots, null, stamps);
     }
 
     /// <summary>

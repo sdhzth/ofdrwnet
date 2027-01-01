@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using NetOfd.Core.Rendering;
 
@@ -84,15 +84,25 @@ public sealed class ManagedRasterBackend : IRasterBackend, IRasterSceneBackend
     {
         // 编译器（GraphicLevelCompiler / DefaultPageCompiler）已在命令 Transform 中完成 mm→px 缩放，
         // 此处不得重复乘 page.Dpi/25.4（否则图元飞出画布，整页全黑）。
+        bool prof = RenderProfiler.On;
         foreach (var cmd in page.Commands)
         {
+            if (prof) RenderProfiler.AddCmd();
             // 整页背景：对应 Skia canvas.Clear，直接清屏为纯色，
             // 不走多边形超采样（否则边界像素会变成半透明，与 Skia 不一致）。
             if (cmd.IsBackground)
             {
                 var bc = cmd.Paint.Color;
-                for (int i = 0; i + 3 < dst.Length; i += 4)
-                { dst[i] = bc.R; dst[i + 1] = bc.G; dst[i + 2] = bc.B; dst[i + 3] = bc.A; }
+                if (BitConverter.IsLittleEndian)
+                {
+                    uint pattern = (uint)(bc.R | (bc.G << 8) | (bc.B << 16) | (bc.A << 24));
+                    System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(dst.AsSpan()).Fill(pattern);
+                }
+                else
+                {
+                    for (int i = 0; i + 3 < dst.Length; i += 4)
+                    { dst[i] = bc.R; dst[i + 1] = bc.G; dst[i + 2] = bc.B; dst[i + 3] = bc.A; }
+                }
                 continue;
             }
             if (cmd.Group != RasterGroupKind.None) continue;
@@ -640,6 +650,112 @@ public sealed class ManagedRasterBackend : IRasterBackend, IRasterSceneBackend
         }
     }
 
+    /// <summary>把一段 RGBA 字节区间整体写为同一颜色（Span&lt;uint&gt;.Fill 走向量化写）。</summary>
+    private static void FillSolidSpan(byte[] dst, int start, int length, RasterColor c)
+    {
+        if (length <= 0) return;
+        if (BitConverter.IsLittleEndian)
+        {
+            uint pattern = (uint)(c.R | (c.G << 8) | (c.B << 16) | (c.A << 24));
+            System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(dst.AsSpan(start, length)).Fill(pattern);
+            return;
+        }
+        for (int i = start; i + 3 < start + length; i += 4)
+        {
+            dst[i] = c.R; dst[i + 1] = c.G; dst[i + 2] = c.B; dst[i + 3] = c.A;
+        }
+    }
+
+    /// <summary>
+    /// 判定轮廓是否为轴对齐矩形（4~5 个顶点，覆盖四角；允许非整数像素边界）。
+    /// 该情形下超采样覆盖率可按行/列分离精确计算，与通用扫描线路径逐像素等价。
+    /// </summary>
+    private static bool TryGetAxisAlignedRect(IReadOnlyList<IReadOnlyList<Pt>> contours,
+        out double x0, out double y0, out double x1, out double y1)
+    {
+        x0 = y0 = x1 = y1 = 0;
+        if (contours.Count != 1) return false;
+        var poly = contours[0];
+        if (poly.Count < 4 || poly.Count > 5) return false;
+        double minX = double.MaxValue, minY = double.MaxValue;
+        double maxX = double.MinValue, maxY = double.MinValue;
+        for (int i = 0; i < poly.Count; i++)
+        {
+            var p = poly[i];
+            if (p.X < minX) minX = p.X;
+            if (p.X > maxX) maxX = p.X;
+            if (p.Y < minY) minY = p.Y;
+            if (p.Y > maxY) maxY = p.Y;
+        }
+        if (!(maxX > minX) || !(maxY > minY)) return false;
+        const double eps = 1e-9;
+        bool tl = false, tr = false, bl = false, br = false;
+        for (int i = 0; i < poly.Count; i++)
+        {
+            var p = poly[i];
+            bool left = Math.Abs(p.X - minX) <= eps, right = Math.Abs(p.X - maxX) <= eps;
+            bool top = Math.Abs(p.Y - minY) <= eps, bottom = Math.Abs(p.Y - maxY) <= eps;
+            if (!(left || right) || !(top || bottom)) return false;
+            if (left && top) tl = true;
+            else if (right && top) tr = true;
+            else if (left && bottom) bl = true;
+            else if (right && bottom) br = true;
+            else return false;
+        }
+        if (!(tl && tr && bl && br)) return false;
+        x0 = minX; y0 = minY; x1 = maxX; y1 = maxY;
+        return true;
+    }
+
+    /// <summary>
+    /// 轴对齐矩形（可带矩形裁剪）的解析填充：覆盖率 = 横向交叠长度 × 纵向子采样命中数/4，
+    /// 与 4× 超采样扫描线逐像素相等（含边界像素），但省去逐行交点排序与覆盖率数组。
+    /// </summary>
+    private static void FillAxisAlignedRect(byte[] dst, double x0, double y0, double x1, double y1,
+        RasterColor c, int w, int h)
+    {
+        double cx0 = Math.Max(0.0, x0), cy0 = Math.Max(0.0, y0);
+        double cx1 = Math.Min(w, x1), cy1 = Math.Min(h, y1);
+        if (!(cx1 > cx0) || !(cy1 > cy0)) return;
+        int iy0 = Math.Max(0, (int)Math.Floor(cy0));
+        int iy1 = Math.Min(h - 1, (int)Math.Ceiling(cy1) - 1);
+        // 与 AccumulateSpan 的像素范围一致：px ∈ [floor(a), floor(b - 1e-12)]
+        int ix0 = Math.Max(0, (int)Math.Floor(cx0));
+        int ix1 = Math.Min(w - 1, (int)Math.Floor(cx1 - 1e-12));
+        if (iy1 < iy0 || ix1 < ix0) return;
+        for (int py = iy0; py <= iy1; py++)
+        {
+            int cnt = 0;
+            for (int sy = 0; sy < Sub; sy++)
+            {
+                double y = py + (sy + 0.5) / Sub;
+                if (y >= cy0 && y < cy1) cnt++;
+            }
+            if (cnt == 0) continue;
+            int rowBase = py * w * 4;
+            int spanStart = -1, spanEnd = -1;
+            for (int px = ix0; px <= ix1; px++)
+            {
+                double l = Math.Max(cx0, px), r = Math.Min(cx1, px + 1);
+                if (r <= l) continue;
+                double fx = r - l;
+                if (fx >= 1.0 && cnt == Sub && c.A == 255)
+                {
+                    if (spanStart < 0) spanStart = px;
+                    spanEnd = px;
+                    continue;
+                }
+                double unit = fx / Sub;
+                double alpha = 0;
+                for (int s = 0; s < cnt; s++) alpha += unit;
+                if (alpha <= 1e-9) continue; // 与通用路径一致：极薄交叠不落墨
+                Blend(dst, px, py, w, c, alpha);
+            }
+            if (spanStart >= 0)
+                FillSolidSpan(dst, rowBase + spanStart * 4, (spanEnd - spanStart + 1) * 4, c);
+        }
+    }
+
     private static void FillPolygon(byte[] dst, IReadOnlyList<IReadOnlyList<Pt>> contours,
         RasterPaint paint, bool evenOdd, ClipMask? clipMask, int w, int h,
         bool clipEvenOdd = false)
@@ -649,6 +765,30 @@ public sealed class ManagedRasterBackend : IRasterBackend, IRasterSceneBackend
         x0 = Math.Max(0, x0 - 1); y0 = Math.Max(0, y0 - 1);
         x1 = Math.Min(w - 1, x1 + 1); y1 = Math.Min(h - 1, y1 + 1);
         if (y0 > y1 || x0 > x1) return;
+
+        // 轴对齐矩形（可带矩形裁剪）解析填充：整页底色块/大面积纯色块占填充耗时主要部分，
+        // 仅对「宽高均 ≥ 0.5px」的矩形启用；其余走通用扫描线。
+        if (Environment.GetEnvironmentVariable("NETOFD_NO_RECTFAST") != "1" && paint.Gradient is null
+            && TryGetAxisAlignedRect(contours, out double rx0, out double ry0, out double rx1, out double ry1)
+            && (rx1 - rx0) >= 0.5 && (ry1 - ry0) >= 0.5)
+        {
+            double fx0 = rx0, fy0 = ry0, fx1 = rx1, fy1 = ry1;
+            bool usable = true;
+            if (clip is not null)
+            {
+                if (TryGetAxisAlignedRect(clip, out double cx0, out double cy0, out double cx1, out double cy1))
+                {
+                    fx0 = Math.Max(fx0, cx0); fy0 = Math.Max(fy0, cy0);
+                    fx1 = Math.Min(fx1, cx1); fy1 = Math.Min(fy1, cy1);
+                }
+                else usable = false;
+            }
+            if (usable)
+            {
+                FillAxisAlignedRect(dst, fx0, fy0, fx1, fy1, paint.Color, w, h);
+                return;
+            }
+        }
 
         int sub = CanUseSingleSample(contours, paint, evenOdd, clip) ? 1 : Sub;
         var sc = Scratch;

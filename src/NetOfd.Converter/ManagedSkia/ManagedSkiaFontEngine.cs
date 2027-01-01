@@ -1,4 +1,5 @@
 using NetOfd.Core.Rendering;
+using NetOfd.Font;
 using NetOfd.Font.Managed;
 
 namespace NetOfd.Converter.ManagedSkia;
@@ -133,21 +134,21 @@ internal sealed class ManagedSkiaFontEngine
             family.Equals("Serif", StringComparison.OrdinalIgnoreCase))
             return NetOfd.Font.EmbeddedFonts.ForSerifBytes(family.Equals("Serif", StringComparison.OrdinalIgnoreCase));
 
-        foreach (var dir in new[]
+        // 1) 先按文件名候选在全部搜索目录（递归，含 Linux XDG ~/.local/share/fonts、
+        //    ~/.fonts、/usr/share/fonts 子目录）定位；2) 再按字体内部 name 表族名定位。
+        string? found = SystemFontIndex.Find(family, CandidateNames(family));
+        if (found is not null)
         {
-            Environment.GetEnvironmentVariable("NETOFD_FONTS"),
-            Path.Combine(AppContext.BaseDirectory, "fonts"),
-            OperatingSystem.IsWindows() ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Fonts") : null,
-            OperatingSystem.IsLinux() ? "/usr/share/fonts" : null,
-            OperatingSystem.IsMacOS() ? "/Library/Fonts" : null
-        })
+            try { return File.ReadAllBytes(found); }
+            catch { /* 读取失败：继续兜底 */ }
+        }
+        // 3) 兜底：各平台常见中文字体文件名 → 4) 内置思源黑体
+        foreach (var name in new[] { "NotoSansCJKsc-Regular.otf", "NotoSansSC-VF.ttf", "DejaVuSans.ttf", "LiberationSans-Regular.ttf", "Arial.ttf" })
         {
-            if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir)) continue;
-            foreach (var name in CandidateNames(family))
-            {
-                string path = Path.Combine(dir, name);
-                if (File.Exists(path)) return File.ReadAllBytes(path);
-            }
+            string? path = SystemFontIndex.FindByFileName(name);
+            if (path is null) continue;
+            try { return File.ReadAllBytes(path); }
+            catch { }
         }
         return NetOfd.Font.EmbeddedFonts.SansBytes;
     }

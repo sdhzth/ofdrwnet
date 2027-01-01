@@ -56,8 +56,16 @@ public class SKCanvas : IDisposable
         if (_target is not null)
         {
             var p = _target.Inner.Pixels;
-            for (int i = 0; i + 3 < p.Length; i += 4)
-            { p[i] = c.R; p[i + 1] = c.G; p[i + 2] = c.B; p[i + 3] = c.A; }
+            if (BitConverter.IsLittleEndian)
+            {
+                uint pattern = (uint)(c.R | (c.G << 8) | (c.B << 16) | (c.A << 24));
+                System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(p.AsSpan()).Fill(pattern);
+            }
+            else
+            {
+                for (int i = 0; i + 3 < p.Length; i += 4)
+                { p[i] = c.R; p[i + 1] = c.G; p[i + 2] = c.B; p[i + 3] = c.A; }
+            }
         }
         _commands.Add(new RasterCommand
         {

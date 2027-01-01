@@ -1,5 +1,6 @@
-using System.Collections.Concurrent;
+﻿using System.Collections.Concurrent;
 using NetOfd.Core.PageDescription.Font;
+using NetOfd.Font;
 using NetOfd.Reader;
 using NetOfd.PdfWriter;
 
@@ -33,50 +34,19 @@ public static class OwnPdfFontRegistry
     }
 
     // OFD 内码名 / 中文名 → 字体文件名（在搜索目录中按此名定位）。
-    // 注意：不映射微软雅黑（msyh.ttc）——雅黑文档统一走 SimSun→simhei.ttf 兜底。
+    // 注意：不映射微软雅黑（msyh.ttc）——雅黑文档统一走系统宋体/内置思源宋体兜底。
     private static readonly Dictionary<string, string> s_systemFonts = new(StringComparer.OrdinalIgnoreCase)
     {
         ["SimSun"] = "simhei.ttf", ["宋体"] = "simhei.ttf", ["NSimSun"] = "simhei.ttf", ["新宋体"] = "simhei.ttf",
         ["SimHei"] = "simhei.ttf", ["黑体"] = "simhei.ttf",
         ["Arial"] = "arial.ttf", ["KaiTi"] = "simkai.ttf", ["楷体"] = "simkai.ttf",
         ["FangSong"] = "simfang.ttf", ["仿宋"] = "simfang.ttf",
+        ["Courier New"] = "cour.ttf", ["Times New Roman"] = "times.ttf",
     };
 
     /// <summary>跨平台字体搜索目录（懒加载，按存在性过滤）。</summary>
-    private static readonly Lazy<string[]> s_searchDirs = new(BuildSearchDirs);
-
-    private static string[] BuildSearchDirs()
-    {
-        var dirs = new List<string>();
-
-        // 1. 显式配置：环境变量 NETOFD_FONTS（部署侧无需改代码即可指定字体目录）
-        string? env = Environment.GetEnvironmentVariable("NETOFD_FONTS");
-        if (!string.IsNullOrWhiteSpace(env)) dirs.Add(env!);
-
-        // 2. 应用自带字体：{应用目录}/fonts/（Linux 容器部署推荐把 simhei.ttf/arial.ttf 放这里）
-        dirs.Add(Path.Combine(AppContext.BaseDirectory, "fonts"));
-
-        // 3. 各平台系统字体目录（不使用 System.Drawing.Common）
-        if (OperatingSystem.IsWindows())
-        {
-            dirs.Add(Environment.GetFolderPath(Environment.SpecialFolder.Fonts));
-        }
-        else if (OperatingSystem.IsMacOS())
-        {
-            dirs.Add("/System/Library/Fonts");
-            dirs.Add("/Library/Fonts");
-            dirs.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Library", "Fonts"));
-        }
-        else // Linux 及其他 Unix
-        {
-            dirs.Add("/usr/share/fonts");
-            dirs.Add("/usr/local/share/fonts");
-            dirs.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".fonts"));
-            dirs.Add("/usr/share/fonts/truetype"); // Debian/Ubuntu 常见布局
-        }
-
-        return dirs.Where(Directory.Exists).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-    }
+    private static readonly Lazy<string[]> s_searchDirs = new(() =>
+        SystemFontIndex.GetSearchDirs().Where(Directory.Exists).Distinct(StringComparer.OrdinalIgnoreCase).ToArray());
 
     /// <summary>注册 OFD 内嵌字体字节（key 为字体名或资源 ID）。</summary>
     public static void Register(string key, byte[] bytes)
@@ -164,7 +134,7 @@ public static class OwnPdfFontRegistry
         set => s_systemFontLoaderOverride.Value = value;
     }
 
-    /// <summary>按字体名映射到文件名，并在全部搜索目录中定位读取。</summary>
+    /// <summary>按字体名映射到文件名，并在全部搜索目录（递归）中定位读取。</summary>
     public static byte[]? LoadSystemFont(string? name)
     {
         if (SystemFontLoaderOverride is { } loader) return loader(name);
@@ -173,13 +143,56 @@ public static class OwnPdfFontRegistry
         if (s_cache.TryGetValue(key, out var cached))
             return cached.Length == 0 ? null : cached; // 空数组表示 miss
 
-        if (!s_systemFonts.TryGetValue(key, out var file)) return null;
-
-        // 中文候选字体需具备「中」字字形：精简系统（如 GitHub Windows runner）上
-        // 可能存在同名但仅含拉丁字形的 stub 字体，会导致 PDF 内嵌空字体。
         bool chinese = IsChineseFontName(key);
-        var bytes = s_cache.GetOrAdd(key, _ => TryReadFontFile(file, chinese) ?? Array.Empty<byte>());
+        if (!s_systemFonts.TryGetValue(key, out var file))
+        {
+            // 未登记的系统字体：按字体内部族名索引定位（Courier New / Arial Bold 等拉丁字体及其他族名）
+            var byFamily = s_cache.GetOrAdd(key, _ => ReadSystemFontByFamily(key, chinese) ?? Array.Empty<byte>());
+            return byFamily.Length == 0 ? null : byFamily;
+        }
+
+        var bytes = s_cache.GetOrAdd(key, _ => LoadMappedFont(file, chinese, key) ?? Array.Empty<byte>());
         return bytes.Length == 0 ? null : bytes;
+    }
+
+    /// <summary>
+    /// 先按映射文件名查找；文件名缺失时按族名索引查找；中文字体最后退回其他常见中文字体文件名，
+    /// 避免精简系统上仅装有一种中文字体时 PDF 缺字。
+    /// </summary>
+    private static byte[]? LoadMappedFont(string file, bool chinese, string familyName)
+    {
+        byte[]? bytes = TryReadFontFile(file, chinese);
+        if (bytes is not null) return bytes;
+        bytes = ReadSystemFontByFamily(familyName, chinese);
+        if (bytes is not null) return bytes;
+        if (chinese)
+        {
+            foreach (string alt in new[] { "simsun.ttc", "simhei.ttf", "simfang.ttf", "simkai.ttf" })
+            {
+                if (alt.Equals(file, StringComparison.OrdinalIgnoreCase)) continue;
+                bytes = TryReadFontFile(alt, requireChineseGlyph: true);
+                if (bytes is not null) return bytes;
+            }
+        }
+        return null;
+    }
+
+    private static byte[]? ReadSystemFontByFamily(string name, bool requireChineseGlyph)
+    {
+        string? path = SystemFontIndex.FindByFamily(name);
+        if (path is null)
+        {
+            if (requireChineseGlyph) path = SystemFontIndex.FindByFamily("宋体") ?? SystemFontIndex.FindByFamily("SimSun");
+            if (path is null) return null;
+        }
+        try
+        {
+            byte[] bytes = File.ReadAllBytes(path);
+            if (requireChineseGlyph && !HasChineseGlyph(bytes)) return null;
+            return bytes;
+        }
+        catch (IOException) { return null; }
+        catch (UnauthorizedAccessException) { return null; }
     }
 
     private static bool IsChineseFontName(string name)
@@ -193,20 +206,17 @@ public static class OwnPdfFontRegistry
             || name.Equals("FangSong", StringComparison.OrdinalIgnoreCase);
     }
 
-    /// <summary>在搜索目录中按文件名定位字体文件；中文字体额外校验「中」字字形。</summary>
+    /// <summary>在搜索目录（递归，含 XDG 用户字体目录）中按文件名定位字体文件；中文字体额外校验「中」字字形。</summary>
     private static byte[]? TryReadFontFile(string fileName, bool requireChineseGlyph = false)
     {
-        foreach (string dir in s_searchDirs.Value)
-        {
-            string path = Path.Combine(dir, fileName);
-            if (!File.Exists(path)) continue;
-            byte[] bytes;
-            try { bytes = File.ReadAllBytes(path); }
-            catch (IOException) { continue; } // 目录不可读，继续找下一个
-            if (requireChineseGlyph && !HasChineseGlyph(bytes)) continue;
-            return bytes;
-        }
-        return null;
+        string? path = SystemFontIndex.FindByFileName(fileName);
+        if (path is null) return null;
+        byte[] bytes;
+        try { bytes = File.ReadAllBytes(path); }
+        catch (IOException) { return null; }
+        catch (UnauthorizedAccessException) { return null; }
+        if (requireChineseGlyph && !HasChineseGlyph(bytes)) return null;
+        return bytes;
     }
 
     private static bool HasChineseGlyph(byte[] bytes)

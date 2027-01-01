@@ -1,6 +1,7 @@
 using NetOfd.Core.BasicStructure.PageObj;
 using NetOfd.Core.BasicStructure.PageObj.Layer;
 using NetOfd.Core;
+using NetOfd.Core.Annotation.PageAnnot;
 using NetOfd.Core.CompositeObj;
 using NetOfd.Core.PageDescription.DrawParam;
 using NetOfd.Core.BasicType;
@@ -8,6 +9,7 @@ using NetOfd.Core.PageDescription;
 using NetOfd.Core.PageDescription.Color;
 using NetOfd.Core.PageDescription.Font;
 using NetOfd.Reader;
+using NetOfd.Reader.Model;
 using NetOfd.PdfWriter;
 
 namespace NetOfd.Converter;
@@ -22,13 +24,18 @@ namespace NetOfd.Converter;
 /// </summary>
 public static class OwnPdfRenderer
 {
+    /// <summary>
+    /// 合成粗体的描边线宽（相对字号 em）：对齐参考 PDF 的 2 Tr 伪粗体（0.928pt / 51.02pt ≈ 0.0182）。
+    /// </summary>
+    private const double FakeBoldStrokeEm = 0.0182;
     /// <summary>渲染一整页。</summary>
     public static void RenderPage(NativePdfCanvas canvas,
         PageObject page,
         ResourceManage resMgt,
         ConverterOptions opts,
         IReadOnlyList<(LayerType ZOrder, PageObject Page)>? templates = null,
-        IReadOnlyList<(STBox Boundary, byte[] Picture, string PictureType)>? stamps = null)
+        IReadOnlyList<(STBox Boundary, byte[] Picture, string PictureType)>? stamps = null,
+        IReadOnlyList<AnnotionEntity>? annots = null)
     {
         if (page is null) return;
         canvas.Save();
@@ -43,6 +50,11 @@ public static class OwnPdfRenderer
             if (content is not null)
                 foreach (var layer in content.GetLayers())
                     DrawLayer(canvas, layer, resMgt, opts);
+            // 页面注释外观（电子印章 / 水印等）：图层之后、签名印章贴图之前，
+            // 与光栅 OfdPageRenderer.RenderToCore 顺序一致。此前 native PDF 路径缺失该步，
+            // 导出 PDF 丢注释水印（ano.ofd 参考 PDF 有水印而输出无水印）。
+            if (annots is not null && annots.Count > 0)
+                DrawAnnots(canvas, annots, resMgt, opts);
             if (stamps is not null)
                 foreach (var (boundary, picture, pictureType) in stamps)
                 {
@@ -93,7 +105,7 @@ public static class OwnPdfRenderer
     }
 
     private static void DrawGraphicUnit(NativePdfCanvas canvas, CTGraphicUnit obj,
-        ResourceManage resMgt, ConverterOptions opts, double layerAlpha, int depth = 0)
+        ResourceManage resMgt, ConverterOptions opts, double layerAlpha, int depth = 0, bool ignoreOwnAlpha = false)
     {
         double alpha = layerAlpha;
         bool visible = obj.Visible;
@@ -104,10 +116,10 @@ public static class OwnPdfRenderer
             if (dp is not null)
             {
                 if (!dp.Visible) visible = false;
-                if (dp.RawAlpha is not null) alpha *= dp.RawAlpha.Value / 255.0;
+                if (!ignoreOwnAlpha && dp.RawAlpha is not null) alpha *= dp.RawAlpha.Value / 255.0;
             }
         }
-        if (obj.Alpha is not null) alpha *= obj.Alpha.Value / 255.0;
+        if (!ignoreOwnAlpha && obj.Alpha is not null) alpha *= obj.Alpha.Value / 255.0;
         if (!visible || alpha <= 0) return;
 
         canvas.Save();
@@ -168,7 +180,8 @@ public static class OwnPdfRenderer
 
     /// <summary>递归遍历页块内图元（Text/Image/Path/Composite 与嵌套 PageBlock）。</summary>
     private static void DrawBlockChildren(NativePdfCanvas canvas, OFDElement block,
-        ResourceManage resMgt, ConverterOptions opts, int depth, double parentAlpha)
+        ResourceManage resMgt, ConverterOptions opts, int depth, double parentAlpha,
+        bool ignoreOwnAlpha = false)
     {
         if (depth > 32) return;
         foreach (var e in block.Element.Elements())
@@ -183,22 +196,10 @@ public static class OwnPdfRenderer
             };
             if (unit is not null)
             {
-                // 与页面图层走同一套样式解析（DrawParam 继承链 × 自身 Alpha/Visible）
-                double alpha = parentAlpha;
-                bool visible = unit.Visible;
-                CT_DrawParam? dp = null;
-                if (unit.DrawParam is not null)
-                {
-                    dp = resMgt.GetDrawParamResolved(unit.DrawParam);
-                    if (dp is not null)
-                    {
-                        if (!dp.Visible) visible = false;
-                        if (dp.RawAlpha is not null) alpha *= dp.RawAlpha.Value / 255.0;
-                    }
-                }
-                if (unit.Alpha is not null) alpha *= unit.Alpha.Value / 255.0;
-                if (visible && alpha > 0)
-                    DrawGraphicUnit(canvas, unit, resMgt, opts, alpha, depth);
+                // 图元自身 Visible / DrawParam α / Alpha 统一由 DrawGraphicUnit 计算一次。
+                // 修复前此处先乘一遍 Alpha（及其 DrawParam.RawAlpha）再传 alpha 给
+                // DrawGraphicUnit，后者又乘一遍 → 复合对象/注释外观内部图元 α 被平方。
+                DrawGraphicUnit(canvas, unit, resMgt, opts, parentAlpha, depth, ignoreOwnAlpha);
             }
             else
             {
@@ -207,11 +208,89 @@ public static class OwnPdfRenderer
                     case "PageBlock":
                     case "Content":
                     case "Layer":
-                        DrawBlockChildren(canvas, new CT_PageBlock(e), resMgt, opts, depth + 1, parentAlpha);
+                        DrawBlockChildren(canvas, new CT_PageBlock(e), resMgt, opts, depth + 1, parentAlpha, ignoreOwnAlpha);
                         break;
                 }
             }
         }
+    }
+
+    /// <summary>
+    /// 绘制页面注释外观（电子印章 / 水印等）：每个 <see cref="Annot.Appearance"/>（CT_PageBlock）
+    /// 按 Appearance.Boundary 平移到页面位置后递归绘制其中的图元。
+    /// <para>
+    /// 水印组透明度：外观内所有带 Alpha 的图元共享同一 Alpha（且无 DrawParam α）时，
+    /// 先用子画布把整组图元以不透明方式写入 Form XObject（带 /Group /S /Transparency 透明组），
+    /// 再以 ExtGState /ca=alpha 一次性合成——对齐光栅路径的临时层合成与参考 PDF 的
+    /// 「Form XObject + /ca」语义，避免逐图元 source-over 导致重叠处 α 叠乘偏深。
+    /// </para>
+    /// </summary>
+    private static void DrawAnnots(NativePdfCanvas canvas, IReadOnlyList<AnnotionEntity> annots,
+        ResourceManage resMgt, ConverterOptions opts)
+    {
+        foreach (var entity in annots)
+        {
+            if (entity.Annots is null) continue;
+            foreach (var annot in entity.Annots)
+            {
+                var appearance = annot.Appearance;
+                if (appearance is null) continue;
+
+                var b = appearance.Boundary;
+                if (TryGetUniformAnnotAlpha(appearance, out byte groupAlpha))
+                {
+                    var sub = canvas.CreateSubCanvas();
+                    if (b is not null) sub.Translate(b.TopLeftX, b.TopLeftY);
+                    DrawBlockChildren(sub, appearance, resMgt, opts, 0, 1.0, ignoreOwnAlpha: true);
+                    var contentBytes = sub.Content.ToBytes();
+                    if (contentBytes.Length == 0) continue;
+                    string formName = canvas.RegisterFormXObject(contentBytes, canvas.Page.WidthPt, canvas.Page.HeightPt);
+                    canvas.Save();
+                    try
+                    {
+                        canvas.SetGraphicsState(groupAlpha / 255.0, null);
+                        canvas.Content.DrawXObject(formName);
+                    }
+                    finally { canvas.Restore(); }
+                }
+                else
+                {
+                    canvas.Save();
+                    try
+                    {
+                        if (b is not null) canvas.Translate(b.TopLeftX, b.TopLeftY);
+                        DrawBlockChildren(canvas, appearance, resMgt, opts, 0, 1.0);
+                    }
+                    finally { canvas.Restore(); }
+                }
+            }
+        }
+    }
+
+    /// <summary>检测注释外观是否所有带 Alpha 的图元共享同一非空 Alpha（且无 DrawParam α）。</summary>
+    private static bool TryGetUniformAnnotAlpha(OFDElement appearance, out byte alpha)
+    {
+        alpha = 255;
+        bool found = false;
+        foreach (var e in appearance.Element.Descendants())
+        {
+            switch (e.Name.LocalName)
+            {
+                case "TextObject":
+                case "ImageObject":
+                case "PathObject":
+                case "CompositeObject":
+                    // DrawParam α 与组透明度语义可能不同，保守回退逐图元混合
+                    if (e.Attribute("DrawParam") is not null) return false;
+                    var a = e.Attribute("Alpha");
+                    if (a is null) continue;
+                    if (!byte.TryParse(a.Value, out var v) || v == 255) return false;
+                    if (found && v != alpha) return false;
+                    alpha = v; found = true;
+                    break;
+            }
+        }
+        return found;
     }
 
     /// <summary>
@@ -301,8 +380,15 @@ public static class OwnPdfRenderer
         ConverterOptions opts, double effAlpha, CT_DrawParam? dp)
     {
         var ctFont = text.Font is not null ? resMgt.GetFont(text.Font.Value) : null;
-        bool bold = text.Bold || (ctFont?.Bold ?? false);
+        // 文本级 Bold / Weight（700 粗体、600 半粗；OFD 表 45）/ 字体资源 Bold。
+        // 很多 OFD 只在 TextObject 上写 Weight="700" 或 Bold（hello.ofd 即 Weight=700），
+        // 此前忽略 Weight 导致粗体渲染成常规字重（参考 PDF 以 2 Tr 伪粗体输出）。
+        bool weightBold = (text.Weight ?? 0) >= 600;
+        bool fontBold = ctFont?.Bold ?? false;
+        bool bold = text.Bold || weightBold || fontBold;
         bool italic = text.Italic || (ctFont?.Italic ?? false);
+        // 字体资源本身已是粗体面（Arial Bold / HelveticaNeue-Bold 等）时不再叠加合成加粗。
+        bool fakeBold = (text.Bold || weightBold) && !fontBold;
 
         var fontRes = ResolveFont(canvas.Fonts, ctFont, resMgt, bold, italic);
         if (fontRes is null) return;
@@ -323,7 +409,7 @@ public static class OwnPdfRenderer
         // 与 Skia 后端 SvgTextAsPath/PdfTextAsPath 语义一致。逐字形走 WYSIWYG 定位。
         if (opts.PdfTextAsPath)
         {
-            DrawTextOutline(canvas, text, fontRes, fillColor, opts, vertical, readDir, emMm, emPt, hscale);
+            DrawTextOutline(canvas, text, fontRes, fillColor, opts, vertical, readDir, emMm, emPt, hscale, fakeBold);
             return;
         }
 
@@ -346,6 +432,13 @@ public static class OwnPdfRenderer
         var c = canvas.Content;
         c.Save();
         c.SetFillColor(fillColor.r, fillColor.g, fillColor.b);
+        if (fakeBold)
+        {
+            // 合成粗体：填充 + 与填充同色的细描边（对齐参考 PDF 的 2 Tr，线宽 0.0182em）。
+            c.SetStrokeColor(fillColor.r, fillColor.g, fillColor.b);
+            c.SetLineWidth(emPt * FakeBoldStrokeEm);
+            c.SetTextRenderingMode(2);
+        }
         c.BeginText().SetFont(fontRes.ResourceName, emPt);
         try
         {
@@ -452,11 +545,15 @@ public static class OwnPdfRenderer
     /// </summary>
     private static void DrawTextOutline(NativePdfCanvas canvas, CTText text,
         PdfFontResource fontRes, (double r, double g, double b) fillColor,
-        ConverterOptions opts, bool vertical, int readDir, double emMm, double emPt, double hscale)
+        ConverterOptions opts, bool vertical, int readDir, double emMm, double emPt, double hscale,
+        bool fakeBold = false)
     {
         var content = canvas.Content;
         var reader = fontRes.Reader;
         double unit = emPt / reader.UnitsPerEm; // 字体单位 → PDF pt
+        // 画布当前矩阵的归一化线性部分（含 CTM 旋转/缩放）：字形轮廓/文本矩阵须与之合成，
+        // 否则旋转文本（如 45° 斜向水印）在 text-as-path 模式下同样直立错位。
+        var (tmA, tmB, tmC, tmD) = canvas.GetPdfTextMatrix();
         // CGTransform 显式字形映射（与文本模式/光栅同源）：内嵌字体按 GID 取字，
         // 否则 pdf2ofd 类文档（TextCode 文字不可靠）在路径模式下会丢字。
         GlyphTransformMap? glyphMap = null;
@@ -471,6 +568,11 @@ public static class OwnPdfRenderer
         int globalOffset = 0;
         content.Save();
         content.SetFillColor(fillColor.r, fillColor.g, fillColor.b);
+        if (fakeBold)
+        {
+            content.SetStrokeColor(fillColor.r, fillColor.g, fillColor.b);
+            content.SetLineWidth(emPt * FakeBoldStrokeEm);
+        }
         try
         {
             foreach (var tc in text.GetTextCodes())
@@ -511,14 +613,16 @@ public static class OwnPdfRenderer
                         double vEm = -(vRes.Reader.Ascender + vRes.Reader.Descender)
                                      / (2.0 * (vRes.Reader.UnitsPerEm > 0 ? vRes.Reader.UnitsPerEm : 1000));
                         double vrad = (text.CharDirection != 0 ? -text.CharDirection : 0) * Math.PI / 180.0;
-                        double va = Math.Cos(vrad) * hscale, vb = Math.Sin(vrad) * hscale;
-                        double vc = -Math.Sin(vrad), vd = Math.Cos(vrad);
+                        double gA = Math.Cos(vrad) * hscale, gB = Math.Sin(vrad) * hscale;
+                        double gC = -Math.Sin(vrad), gD = Math.Cos(vrad);
+                        double va = tmA * gA + tmC * gB, vb = tmB * gA + tmD * gB;
+                        double vc = tmA * gC + tmC * gD, vd = tmB * gC + tmD * gD;
                         double vpx = vx + (va * (-w1 * 0.5) + vc * vEm) * emPt;
                         double vpy = vy + (vb * (-w1 * 0.5) + vd * vEm) * emPt;
                         var vContours = ResolveGlyphContours(vRes.Reader, vGid);
                         if (vContours.Count > 0)
                             EmitPathContours(content, vContours, vRes.Reader.IsCff, vpx, vpy, unit,
-                                va, vb, vc, vd);
+                                va, vb, vc, vd, fakeBold ? emPt * FakeBoldStrokeEm : 0);
                         continue;
                     }
                     else if (justified)
@@ -556,7 +660,9 @@ public static class OwnPdfRenderer
                     var contours = ResolveGlyphContours(fontRes.Reader, gid);
                     if (contours.Count == 0) continue;
                     var (px, py) = canvas.ToPdf(gx, gy);
-                    EmitPathContours(content, contours, reader.IsCff, px, py, unit, hscale, 0, 0, 1);
+                    EmitPathContours(content, contours, reader.IsCff, px, py, unit,
+                        tmA * hscale, tmB * hscale, tmC, tmD,
+                        fakeBold ? emPt * FakeBoldStrokeEm : 0);
                 }
             }
         }
@@ -594,17 +700,26 @@ public static class OwnPdfRenderer
     /// <summary>
     /// 把字形轮廓写成 PDF 路径填充：以线性矩阵 [a b c d] + 平移 (px,py) 放置字形
     /// （HScale 用 a=hscale、竖排旋转用 [cos·hscale, sin·hscale; -sin, cos]）。
+    /// <paramref name="fakeBoldStrokePt"/> &gt; 0 时改为填+描（合成粗体，描边宽度折算到当前 CTM）。
     /// </summary>
     private static void EmitPathContours(PdfContentStream content,
         List<List<TrueTypeReader.OutlinePoint>> contours, bool cff,
         double px, double py, double unit,
-        double a, double b, double c, double d)
+        double a, double b, double c, double d,
+        double fakeBoldStrokePt = 0)
     {
         content.Save();
         content.Concat(a, b, c, d, px, py);
+        if (fakeBoldStrokePt > 0)
+        {
+            // 线宽在用户空间指定、随 CTM 缩放：目标设备宽度 ÷ 当前 CTM 的等效缩放（unit·|[a b]|）
+            double scale = Math.Max(1e-9, Math.Sqrt(a * a + b * b) * unit);
+            content.SetLineWidth(fakeBoldStrokePt / scale);
+        }
         if (cff) EmitCffContours(content, contours, unit);
         else EmitTrueTypeContours(content, contours, unit);
-        content.Fill();
+        if (fakeBoldStrokePt > 0) content.FillAndStroke();
+        else content.Fill();
         content.Restore();
     }
 
@@ -747,40 +862,54 @@ public static class OwnPdfRenderer
     }
 
     /// <summary>
-    /// 批量绘制横向字形：同字体、同基线、x 单调前进的连续字形合并为一条 TJ 指令，
+    /// 批量绘制横向字形：同字体、同基线、沿文本 x 轴单调前进的连续字形合并为一条 TJ 指令，
     /// 字距偏差（期望步进 − 字体自然步进）用 TJ 数值修正（1/1000 em 口径）。
     /// 换字体/换行/回退（RTL）时拆分新段，各自 SetTextMatrix 定位——渲染结果与逐字形 Tm 一致。
+    /// <para>
+    /// 文本矩阵的线性部分取画布当前矩阵在 PDF 空间的归一化线性部分（含 CTM 旋转/缩放，
+    /// 如 45° 斜向水印）：此前固定 (hscale, 0, 0, 1)，旋转文本的字形会直立错位。
+    /// </para>
     /// </summary>
     private static void DrawRunBatch(NativePdfCanvas canvas,
         List<(double px, double py, PdfFontResource res, string fontName, int gid, int cid)> glyphs, double emPt, double hscale)
     {
         if (glyphs.Count == 0) return;
         var content = canvas.Content;
+        var (ta, tb, tc, td) = canvas.GetPdfTextMatrix();
+        double a = ta * hscale, b = tb * hscale, c = tc, d = td;
+        double lx = Math.Sqrt(a * a + b * b);           // 文本 x 轴向量长度（含 HScale）
+        double ux = lx > 1e-12 ? a / lx : 1, uy = lx > 1e-12 ? b / lx : 0;
         int start = 0;
         while (start < glyphs.Count)
         {
             string fontName = glyphs[start].fontName;
             int end = start + 1;
-            while (end < glyphs.Count
-                   && glyphs[end].fontName == fontName
-                   && Math.Abs(glyphs[end].py - glyphs[start].py) < 0.01
-                   && glyphs[end].px > glyphs[end - 1].px)
+            while (end < glyphs.Count && glyphs[end].fontName == fontName)
+            {
+                // 同一基线上、沿文本 x 轴正向单调前进（无旋转时等价于 py 相等且 px 递增）
+                double sdx = glyphs[end].px - glyphs[end - 1].px;
+                double sdy = glyphs[end].py - glyphs[end - 1].py;
+                double along = sdx * ux + sdy * uy;
+                double perp = -sdx * uy + sdy * ux;
+                if (Math.Abs(perp) > 0.01 || along <= 0) break;
                 end++;
+            }
 
             content.SetFont(fontName, emPt);
-            content.SetTextMatrix(hscale, 0, 0, 1, glyphs[start].px, glyphs[start].py);
+            content.SetTextMatrix(a, b, c, d, glyphs[start].px, glyphs[start].py);
             var runs = new List<(int cid, double adjust1000)>(end - start);
             for (int k = start; k < end; k++)
             {
                 double adjust = 0;
                 if (k + 1 < end)
                 {
-                    // 期望步进（OFD 布局）与字体自然步进的差，TJ 数值补偿（正数缩小间距）。
+                    // 期望步进（OFD 布局，沿文本 x 轴）与字体自然步进的差，TJ 数值补偿（正数缩小间距）。
                     // ShowCidsWithAdjustments 内部取负写出：位移 = 自然宽 + adjust。
-                    double desired = glyphs[k + 1].px - glyphs[k].px;
-                    double natural = glyphs[k].res.Reader.GetAdvanceWidth1000(glyphs[k].gid) / 1000.0 * emPt;
-                    // Tm 的 a=HScale 会同时缩放字形与步进/调整量，故先还原到文本空间再求差
-                    adjust = (desired / hscale - natural) * 1000.0 / emPt;
+                    double dx = glyphs[k + 1].px - glyphs[k].px;
+                    double dy = glyphs[k + 1].py - glyphs[k].py;
+                    double desired = dx * ux + dy * uy;
+                    double natural = glyphs[k].res.Reader.GetAdvanceWidth1000(glyphs[k].gid) / 1000.0 * emPt * lx;
+                    adjust = (desired - natural) * 1000.0 / (emPt * lx);
                 }
                 runs.Add((glyphs[k].cid, adjust));
             }
@@ -806,10 +935,15 @@ public static class OwnPdfRenderer
 
         var (px, py) = canvas.ToPdf(x, y);
         // Tf 已设置字号 emPt，Tm 只承担旋转/平移（缩放保持 1），否则字号被乘两次。
+        // 字形自身旋转（CharDirection）与画布当前矩阵的线性部分（CTM 旋转/缩放）合成，
+        // 旋转后的文本（如 45° 水印）不再直立。
+        var (tmA, tmB, tmC, tmD) = canvas.GetPdfTextMatrix();
         double angle = charDir != 0 ? -charDir : 0;
         double rad = angle * Math.PI / 180.0;
-        double a = Math.Cos(rad) * hscale, b = Math.Sin(rad) * hscale;
-        double c = -Math.Sin(rad), d = Math.Cos(rad);
+        double gA = Math.Cos(rad) * hscale, gB = Math.Sin(rad) * hscale;
+        double gC = -Math.Sin(rad), gD = Math.Cos(rad);
+        double a = tmA * gA + tmC * gB, b = tmB * gA + tmD * gB;
+        double c = tmA * gC + tmC * gD, d = tmB * gC + tmD * gD;
         // centered=true：锚点是字身框中心（竖排 cell 中心），偏移量必须在字形空间求
         // (-advance/2, -(Ascent+Descent)/2) 再乘完整文本矩阵 [a b c d]：
         // 与光栅 DrawVerticalGlyph（Translate(cx,cy) → Rotate(charDir) → 基线 -vCenterOff +

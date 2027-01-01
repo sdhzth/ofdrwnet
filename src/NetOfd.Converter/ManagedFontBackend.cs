@@ -1,5 +1,6 @@
 using System.Reflection;
 using NetOfd.Core.Rendering;
+using NetOfd.Font;
 using NetOfd.Font.Managed;
 
 namespace NetOfd.Converter;
@@ -255,17 +256,18 @@ public sealed class ManagedFontBackend : IFontBackend
                 ? "NetOfd.Font.Resources.fonts.NotoSerifCJKsc-Regular.otf"
                 : "NetOfd.Font.Resources.fonts.NotoSansCJKsc-Regular.otf", key);
         }
-        foreach (var dir in FontSearchDirs())
+        // 跨平台系统字体定位（递归搜索目录 + 字体内部族名索引，见 SystemFontIndex）
+        string? found = SystemFontIndex.Find(family, CandidateNames(family));
+        if (found is not null)
         {
-            if (!Directory.Exists(dir)) continue;
-            foreach (var name in CandidateNames(family))
+            try
             {
-                string path = Path.Combine(dir, name);
-                if (!File.Exists(path)) continue;
-                byte[] data = File.ReadAllBytes(path);
+                byte[] data = File.ReadAllBytes(found);
                 lock (_sync) _cache[key] = data;
                 return data;
             }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
         }
         // 内置兜底（思源黑体 OTF）
         return LoadEmbedded("NetOfd.Font.Resources.fonts.NotoSansCJKsc-Regular.otf", key);
@@ -284,28 +286,7 @@ public sealed class ManagedFontBackend : IFontBackend
         return embedded;
     }
 
-    private static IEnumerable<string> FontSearchDirs()
-    {
-        string? env = Environment.GetEnvironmentVariable("NETOFD_FONTS");
-        if (!string.IsNullOrWhiteSpace(env)) yield return env;
-        yield return Path.Combine(AppContext.BaseDirectory, "fonts");
-        if (OperatingSystem.IsWindows())
-        {
-            yield return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Fonts");
-        }
-        else if (OperatingSystem.IsLinux())
-        {
-            yield return "/usr/share/fonts";
-            yield return "/usr/local/share/fonts";
-            yield return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".fonts");
-        }
-        else if (OperatingSystem.IsMacOS())
-        {
-            yield return "/Library/Fonts";
-            yield return "/System/Library/Fonts";
-            yield return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Library/Fonts");
-        }
-    }
+    private static IEnumerable<string> FontSearchDirs() => SystemFontIndex.GetSearchDirs();
 
     private static IEnumerable<string> CandidateNames(string? family)
     {

@@ -12,29 +12,7 @@ public static class EnvFont
     private static readonly object _lock = new();
 
     /// <summary>获取系统字体目录列表</summary>
-    public static IEnumerable<string> GetFontDirs()
-    {
-        if (OperatingSystem.IsWindows())
-        {
-            yield return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Fonts));
-            string? localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            string userFonts = Path.Combine(localAppData, "Microsoft", "Windows", "Fonts");
-            if (Directory.Exists(userFonts)) yield return userFonts;
-        }
-        else if (OperatingSystem.IsMacOS())
-        {
-            yield return "/System/Library/Fonts";
-            yield return "/Library/Fonts";
-            yield return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Library/Fonts");
-        }
-        else // Linux
-        {
-            yield return "/usr/share/fonts";
-            yield return "/usr/local/share/fonts";
-            yield return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".fonts");
-            yield return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local/share/fonts");
-        }
-    }
+    public static IEnumerable<string> GetFontDirs() => SystemFontIndex.GetSearchDirs();
 
     /// <summary>
     /// 扫描系统字体，返回 字体名称（小写） → 字体文件路径 的映射
@@ -112,7 +90,8 @@ public static class EnvFont
             if (key.Contains(lowerName) || lowerName.Contains(key))
                 return value;
         }
-        return null;
+        // 文件名未命中：按字体内部 name 表族名/全名/PostScript 名查找（支持文件名与族名不一致的字体）
+        return SystemFontIndex.FindByFamily(fontName);
     }
 
     /// <summary>检查是否安装了指定字体</summary>

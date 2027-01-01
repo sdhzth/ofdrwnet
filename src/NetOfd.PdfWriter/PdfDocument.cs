@@ -351,6 +351,18 @@ public sealed class PdfPage
 
     internal PdfReference Reference { get; }
 
+    /// <summary>页面宽度（pt）。</summary>
+    public double WidthPt => _widthPt;
+
+    /// <summary>页面高度（pt）。</summary>
+    public double HeightPt => _heightPt;
+
+    /// <summary>
+    /// 页面资源字典（字体 / XObject / ExtGState / Pattern）。
+    /// Form XObject 等需要与所在页共享同一资源表时可直接引用此实例。
+    /// </summary>
+    public PdfDictionary Resources => _resources;
+
     internal PdfPage(PdfDocument doc, double widthPt, double heightPt)
     {
         _doc = doc;
