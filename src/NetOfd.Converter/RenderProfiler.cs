@@ -6,8 +6,9 @@ namespace NetOfd.Converter;
 internal static class RenderProfiler
 {
     private static readonly bool s_on = Environment.GetEnvironmentVariable("NETOFD_PROFILE") == "1";
-    private static long s_renderTicks, s_rasterTicks, s_flattenTicks, s_fillTicks, s_strokeTicks, s_imageTicks, s_bgTicks;
+    private static long s_renderTicks, s_rasterTicks, s_flattenTicks, s_fillTicks, s_strokeTicks, s_imageTicks, s_bgTicks, s_bitmapTicks, s_pngTicks, s_renderToTicks;
     private static long s_renderCount, s_cmds, s_fills, s_strokes, s_images, s_strokeSegs;
+    private static long s_flushTicks, s_flushCount;
     private static long s_recordTicks, s_pageCount;
 
     public static bool On => s_on;
@@ -68,12 +69,16 @@ internal static class RenderProfiler
     public static void AddStroke(long t, long segs) { s_strokeTicks += t; s_strokes++; s_strokeSegs += segs; }
     public static void AddImage(long t) { s_imageTicks += t; s_images++; }
     public static void AddBg(long t) => s_bgTicks += t;
+    public static void AddBitmap(long t) => s_bitmapTicks += t;
+    public static void AddRenderTo(long t) => s_renderToTicks += t;
+    public static void AddPng(long t) => s_pngTicks += t;
     public static void AddCmd() => s_cmds++;
+    public static void AddFlush(long render) { s_flushTicks += render; s_flushCount++; }
 
     private static void Dump()
     {
         Console.Error.WriteLine($"[prof] pages={s_pageCount} renderCalls={s_renderCount} cmds={s_cmds} fills={s_fills} strokes={s_strokes} strokeSegs={s_strokeSegs} images={s_images}");
-        Console.Error.WriteLine($"[prof] makePage.render={Ms(s_renderTicks):F0}ms raster+copy={Ms(s_rasterTicks):F0}ms recordInRender={Ms(s_recordTicks):F0}ms");
+        Console.Error.WriteLine($"[prof] makePage.render={Ms(s_renderTicks):F0}ms raster+copy={Ms(s_rasterTicks):F0}ms recordInRender={Ms(s_recordTicks):F0}ms renderToTotal={Ms(s_renderToTicks):F0}ms bitmap+clear={Ms(s_bitmapTicks):F0}ms flush={Ms(s_flushTicks):F0}ms flushCalls={s_flushCount}");
         Console.Error.WriteLine($"[prof] RenderCore total~={Ms(s_rasterTicks):F0}ms | bg={Ms(s_bgTicks):F0} flatten={Ms(s_flattenTicks):F0} fill={Ms(s_fillTicks):F0} stroke={Ms(s_strokeTicks):F0} image={Ms(s_imageTicks):F0}");
         Console.Error.WriteLine("[prof] fill buckets (area<2^b): " + string.Join(", ",
             Enumerable.Range(0, 24).Where(i => s_fillBucketCount[i] > 0).Select(i => $"b{i}:{s_fillBucketCount[i]}x/{Ms(s_fillBucketTicks[i]):F0}ms")));

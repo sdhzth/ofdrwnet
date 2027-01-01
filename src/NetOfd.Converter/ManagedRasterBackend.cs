@@ -37,6 +37,13 @@ public sealed class ManagedRasterBackend : IRasterBackend, IRasterSceneBackend
         return true;
     }
 
+    /// <summary>
+    /// 直接渲染到调用方已分配并清屏的目标缓冲（SKCanvas.FlushToTarget 使用）。
+    /// 避免每页再分配一张 w*h*4 的 RasterBitmap 并整页拷贝（200DPI 约 15MB/页）。
+    /// </summary>
+    internal void RenderIntoTarget(RasterPage page, byte[] dst)
+        => RenderCore(page, dst, page.PixelWidth, page.PixelHeight);
+
     public IRasterScene Prepare(RasterPage page, RasterColorSpace colorSpace)
         => new ManagedRasterScene(page.Clone(), colorSpace);
 

@@ -331,6 +331,9 @@ public sealed class GraphicLevelCompiler : IGraphicPageCompilerBackend
                 ?? (ctFont?.Serif == true ? "Serif" : "Sans");
             double sizeMm = text.Size > 0 ? text.Size : 3;
             double hscale = text.HScale > 0 ? text.HScale : 1.0;
+            // 字形轮廓复用键：同族/同风格/同字号/同 glyphId 的轮廓在 SVG 中只写一次
+            // <defs><path id>，其余位置用 <use transform> 引用；只在支持精确字形身份时填充。
+            string shapePrefix = string.Concat(family, "|", style.ToString(), "|", sizeMm.ToString("R", System.Globalization.CultureInfo.InvariantCulture), "|");
             var paint = new RasterPaint(ManagedColorUtil.ToColorOrNull(text.TextColor) ?? ManagedColorUtil.Black);
             bool any = false;
             foreach (var code in text.GetTextCodes())
@@ -346,7 +349,13 @@ public sealed class GraphicLevelCompiler : IGraphicPageCompilerBackend
                     {
                         var gm = m.Concat(RasterMatrix.Translate(penX, penY));
                         if (Math.Abs(hscale - 1.0) > 1e-6) gm = gm.Concat(RasterMatrix.Scale(hscale, 1));
-                        commands.Add(new RasterCommand { Path = glyph.Segments, Paint = paint, Transform = gm });
+                        commands.Add(new RasterCommand
+                        {
+                            Path = glyph.Segments,
+                            Paint = paint,
+                            Transform = gm,
+                            GlyphShapeKey = string.Concat(shapePrefix, glyph.GlyphId.ToString(System.Globalization.CultureInfo.InvariantCulture))
+                        });
                         any = true;
                     }
                     penX += glyph.Advance;

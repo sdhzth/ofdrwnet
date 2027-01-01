@@ -97,6 +97,11 @@ public sealed record RasterCommand
     /// 光栅后端据此走精确清屏而非多边形填充，避免边界像素出现半透明。
     /// </summary>
     public bool IsBackground { get; init; }
+    /// <summary>
+    /// 字形轮廓复用身份（如 "family|style|size|glyphId"），仅 SVG 写出器用于
+    /// <c>&lt;defs&gt;&lt;path id&gt; + &lt;use&gt;</c> 去重；光栅后端忽略。
+    /// </summary>
+    public string? GlyphShapeKey { get; init; }
 }
 
 /// <summary>纯托管 RGBA 位图（不依赖 SkiaSharp，后端可转换为各自图像对象）。</summary>

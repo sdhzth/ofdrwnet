@@ -28,8 +28,8 @@ public static class SystemFontIndex
         public List<string> Files = new();
         // "simsun.ttc" / "simsun" → 路径
         public Dictionary<string, string> ByFileName = new(StringComparer.OrdinalIgnoreCase);
-        // 字体内部族名（小写）→ 路径（首次需要时构建）
-        public Dictionary<string, string>? ByFamily;
+        // 按需族名查询缓存（命中与未命中都缓存，避免重复读 name 表）
+        public Dictionary<string, string?> ByFamilyQuery = new(StringComparer.OrdinalIgnoreCase);
     }
 
     private static readonly object s_lock = new();
@@ -216,32 +216,70 @@ public static class SystemFontIndex
         return null;
     }
 
-    /// <summary>按字体内部族名（英文/中文/PostScript 名）查找系统字体路径。</summary>
+    /// <summary>
+    /// 按字体内部族名（英文/中文/PostScript 名）查找系统字体路径。
+    /// <para>
+    /// 两级懒加载：先按文件名/主名猜候选，再按需只读候选文件的 <c>name</c> 表，
+    /// 命中常规字重即停；不再一次性解析全部字体文件（精简/CI 环境常装数十 MB 中文字体集合）。
+    /// </para>
+    /// </summary>
     public static string? FindByFamily(string? family)
     {
         if (string.IsNullOrWhiteSpace(family)) return null;
         string key = family!.Trim().ToLowerInvariant();
         var snap = GetSnapshot();
-        var index = snap.ByFamily;
-        if (index is null)
+        lock (s_lock)
         {
-            lock (s_lock)
+            if (snap.ByFamilyQuery.TryGetValue(key, out var cached)) return cached;
+            var found = FindFamilyOnDemand(snap.Files, key);
+            snap.ByFamilyQuery[key] = found;
+            if (Diag) Console.Error.WriteLine($"[font] family '{key}' -> {(found is null ? "MISS" : Path.GetFileName(found))}");
+            return found;
+        }
+    }
+
+    private static string? FindFamilyOnDemand(List<string> files, string key)
+    {
+        string compact = key.Replace(" ", string.Empty);
+        // 优先检查文件名/主名与族名相同的文件（如 SimHei → simhei.ttf）
+        string? anyHit = null;
+        bool checkedPreferred = false;
+        for (int pass = 0; pass < 2; pass++)
+        {
+            foreach (var file in files)
             {
-                index = snap.ByFamily;
-                if (index is null)
+                bool preferred = FileNameMatchesFamily(file, key, compact);
+                if (preferred != (pass == 0)) continue;
+                if (pass == 1 && checkedPreferred && anyHit is not null) return anyHit;
+                var faces = ReadFontFaces(file);
+                if (faces is null || faces.Count == 0) continue;
+                foreach (var (names, subfamily) in faces)
                 {
-                    index = BuildFamilyIndex(snap.Files);
-                    snap.ByFamily = index;
-                    if (Diag)
-                        Console.Error.WriteLine($"[font] family index entries={index.Count}");
+                    bool isRegular = IsRegularSubfamily(subfamily);
+                    foreach (var n in names)
+                    {
+                        if (string.IsNullOrWhiteSpace(n)) continue;
+                        string nk = n.Trim().ToLowerInvariant();
+                        if (nk.Length == 0) continue;
+                        if (nk == key || (compact.Length > 0 && nk.Replace(" ", string.Empty) == compact))
+                        {
+                            if (isRegular) return file; // 常规字重优先，命中即停
+                            anyHit ??= file;
+                        }
+                    }
                 }
+                if (pass == 0) checkedPreferred = true;
             }
         }
-        if (index.TryGetValue(key, out var path)) return path;
-        // 忽略空格再试一次（"Courier New" / "CourierNew"）
-        string compact = key.Replace(" ", string.Empty);
-        if (index.TryGetValue(compact, out path)) return path;
-        return null;
+        return anyHit;
+    }
+
+    private static bool FileNameMatchesFamily(string file, string key, string compact)
+    {
+        string stem = Path.GetFileNameWithoutExtension(file);
+        if (stem.Length == 0) return false;
+        string s = stem.ToLowerInvariant();
+        return s == key || (compact.Length > 0 && s.Replace(" ", string.Empty) == compact);
     }
 
     /// <summary>
@@ -259,38 +297,6 @@ public static class SystemFontIndex
             }
         }
         return FindByFamily(family);
-    }
-
-    private static Dictionary<string, string> BuildFamilyIndex(List<string> files)
-    {
-        var regular = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        var any = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var file in files)
-        {
-            var faces = ReadFontFaces(file);
-            if (faces is null || faces.Count == 0) continue;
-            foreach (var (names, subfamily) in faces)
-            {
-                bool isRegular = IsRegularSubfamily(subfamily);
-                foreach (var n in names)
-                {
-                    if (string.IsNullOrWhiteSpace(n)) continue;
-                    string key = n.Trim().ToLowerInvariant();
-                    if (key.Length == 0) continue;
-                    string compact = key.Replace(" ", string.Empty);
-                    if (isRegular)
-                    {
-                        regular.TryAdd(key, file);
-                        if (compact.Length > 0) regular.TryAdd(compact, file);
-                    }
-                    any.TryAdd(key, file);
-                    if (compact.Length > 0) any.TryAdd(compact, file);
-                }
-            }
-        }
-        // 常规字重优先；没有常规面（只有 Bold/Italic 等）时退回任意面
-        foreach (var (k, v) in any) regular.TryAdd(k, v);
-        return regular;
     }
 
     private static bool IsRegularSubfamily(string? subfamily)

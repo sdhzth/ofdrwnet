@@ -22,6 +22,9 @@ public class SKCanvas : IDisposable
     private readonly SKPath _rectScratch = new();
 
     private readonly SKBitmap? _target;
+    /// <summary>SVG 逐字形轮廓复用身份（由 OfdPageRenderer.DrawCharsAsPath 设置）。</summary>
+    internal string? CurrentGlyphShapeKey;
+    internal void SetGlyphShapeKey(string? key) => CurrentGlyphShapeKey = key;
     public SKCanvas(int width, int height) { _width = Math.Max(1, width); _height = Math.Max(1, height); }
     public SKCanvas(SKBitmap bitmap) : this(bitmap.Width, bitmap.Height)
     {
@@ -100,6 +103,20 @@ public class SKCanvas : IDisposable
     public void DrawPath(SKPath path, SKPaint paint)
     {
         if (path.IsEmpty) return;
+        if (CurrentGlyphShapeKey is not null && _clip is null
+            && paint.Style == SKPaintStyle.Fill && paint.Shader?.Gradient is null && paint.PathEffect is null)
+        {
+            _commands.Add(new RasterCommand
+            {
+                Path = path.Segments,
+                Paint = new RasterPaint(new RasterColor(paint.Color.Red, paint.Color.Green,
+                    paint.Color.Blue, paint.Color.Alpha)),
+                Transform = _matrix.ToRaster(),
+                EvenOdd = path.FillType == SKPathFillType.EvenOdd,
+                GlyphShapeKey = CurrentGlyphShapeKey
+            });
+            return;
+        }
         RecordPath(path.GetTransformed(_matrix), path.FillType == SKPathFillType.EvenOdd, paint);
     }
 
@@ -223,9 +240,23 @@ public class SKCanvas : IDisposable
     internal void FlushToTarget()
     {
         if (_target is null || _commands.Count == 0) return;
-        var rendered = Render();
-        if (rendered.Width == _target.Width && rendered.Height == _target.Height)
-            Array.Copy(rendered.Pixels, _target.Inner.Pixels, rendered.Pixels.Length);
+        long t0 = RenderProfiler.On ? RenderProfiler.Now() : 0;
+        var page = ToPage();
+        bool direct = page.PixelWidth == _target.Width && page.PixelHeight == _target.Height;
+        if (direct)
+        {
+            // 直写目标缓冲：省去整页 RasterBitmap 分配（200DPI 约 15MB/页）与 Array.Copy。
+            // Clear() 已同步填好背景，RenderCore 的 IsBackground 命令也会再清一次，语义等价。
+            new ManagedRasterBackend().RenderIntoTarget(page, _target.Inner.Pixels);
+        }
+        else
+        {
+            var rendered = new ManagedRasterBackend().Render(page) ?? new RasterBitmap(_width, _height);
+            if (rendered.Width == _target.Width && rendered.Height == _target.Height)
+                Array.Copy(rendered.Pixels, _target.Inner.Pixels, rendered.Pixels.Length);
+        }
+        if (RenderProfiler.On)
+            RenderProfiler.AddFlush(RenderProfiler.Now() - t0);
         // 一次性提交：清空命令，后续 GetPixel 不再重绘（避免逐像素 O(n²)）。
         _commands.Clear();
     }
@@ -302,7 +333,31 @@ public class SKCanvas : IDisposable
         if (font.ScaleX != 1f && font.ScaleX > 0f)
             m = SKMatrix.Concat(m, SKMatrix.CreateScale(font.ScaleX, 1f));
         _matrix = m;
-        RecordPath(TransformSegments(segs, m), false, paint);
+        // SVG 字形复用：同 (FontId, Size, gid) 的局部轮廓只在 <defs> 写一次，
+        // 其余位置以 <use transform="matrix(...)"> 引用；仅纯填充/无裁剪/无渐变/无描边时启用。
+        if (this is SKSvgCanvas && _clip is null && paint.Style == SKPaintStyle.Fill
+            && paint.Shader?.Gradient is null && paint.PathEffect is null)
+        {
+            var rasterPaint = new RasterPaint(new RasterColor(paint.Color.Red, paint.Color.Green,
+                paint.Color.Blue, paint.Color.Alpha));
+            // FontId 对系统字体恒为 0，必须带族名；G:/P: 区分 DrawGlyph 与 DrawPath 两条轮廓来源，
+            // 避免同字形不同缩放/取整实现互相串用。
+            string key = string.Concat("G|", font.Typeface.FamilyName, "|",
+                font.Typeface.FontId.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                "|", font.Size.ToString("R", System.Globalization.CultureInfo.InvariantCulture),
+                "|", gid.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            _commands.Add(new RasterCommand
+            {
+                Path = segs,
+                Paint = rasterPaint,
+                Transform = m.ToRaster(),
+                GlyphShapeKey = key
+            });
+        }
+        else
+        {
+            RecordPath(TransformSegments(segs, m), false, paint);
+        }
         _matrix = saved;
     }
 

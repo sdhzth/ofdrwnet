@@ -161,10 +161,14 @@ public static class OfdPageRenderer
         int w = (int)Math.Max(1, Math.Round(pageWmm * opts.PPM));
         int h = (int)Math.Max(1, Math.Round(pageHmm * opts.PPM));
 
+        long tProfBitmap = RenderProfiler.On ? RenderProfiler.Now() : 0;
         var bitmap = new SKBitmap(w, h);
         using var canvas = new SKCanvas(bitmap);
         canvas.Clear(new SKColor(opts.Background.R, opts.Background.G, opts.Background.B, opts.Background.A));
+        if (RenderProfiler.On) RenderProfiler.AddBitmap(RenderProfiler.Now() - tProfBitmap);
+        long tProfRenderTo = RenderProfiler.On ? RenderProfiler.Now() : 0;
         RenderTo(canvas, page, resMgt, opts, annots, templates, stamps);
+        if (RenderProfiler.On) RenderProfiler.AddRenderTo(RenderProfiler.Now() - tProfRenderTo);
         return bitmap;
     }
 
@@ -1274,16 +1278,27 @@ public static class OfdPageRenderer
         if (explicitIds is null) font.GetGlyphs(text, ids);
         float sx = fillPaint.TextScaleX;
         bool scaleX = Math.Abs(sx - 1f) > 0.001f;
+        bool glyphReuse = canvas is ManagedSkia.SKSvgCanvas && !doStroke;
+        string glyphPrefix = string.Concat("P|", font.Typeface.FamilyName, "|",
+            font.Typeface.FontId.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            "|", fillPaint.TextSize.ToString("R", System.Globalization.CultureInfo.InvariantCulture), "|");
         for (int i = 0; i < ids.Length; i++)
         {
             var glyphPath = GetGlyphPathCached(font, ids[i]);
             canvas.Save();
             canvas.Translate(pts[i].X, pts[i].Y);
             if (scaleX) canvas.Scale(sx, 1f);
-            if (doStroke) canvas.DrawPath(glyphPath, strokePaint);
-            if (doFill) canvas.DrawPath(glyphPath, fillPaint);
+            if (doStroke) { canvas.SetGlyphShapeKey(null); canvas.DrawPath(glyphPath, strokePaint); }
+            if (doFill)
+            {
+                if (glyphReuse)
+                    canvas.SetGlyphShapeKey(string.Concat(glyphPrefix,
+                        ids[i].ToString(System.Globalization.CultureInfo.InvariantCulture)));
+                canvas.DrawPath(glyphPath, fillPaint);
+            }
             canvas.Restore();
         }
+        if (glyphReuse) canvas.SetGlyphShapeKey(null);
     }
 
     /// <summary>

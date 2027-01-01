@@ -46,6 +46,10 @@ public static class ManagedSvgWriter
         int defSeq = 0;
         var defs = new StringBuilder();
         var body = new StringBuilder();
+        // 字形轮廓复用：同 (family, style, size, glyphId) 只输出一份局部坐标 <path id>，
+        // 其余位置用 <use xlink:href="#gN" transform="matrix(...)"/> 定位。
+        // 只对「纯填充、无渐变、无裁剪、无描边」的字形命令启用，保证 fill/opacity/clip 语义等价。
+        var glyphDefs = new Dictionary<string, string>(StringComparer.Ordinal);
         int groupDepth = 0;
         var pageM = pageMatrix(page);
 
@@ -116,9 +120,36 @@ public static class ManagedSvgWriter
 
             if (cmd.Path is { Count: > 0 } path)
             {
-                body.Append("<path d=\"");
-                AppendPathData(body, path, m);
-                body.Append('"');
+                string? reuseId = null;
+                // 透明组内的字形同样可复用：<use> 本身位于 <g opacity> 内，语义一致。
+                if (cmd.GlyphShapeKey is not null && cmd.Stroke is null && cmd.Paint.Gradient is null && cmd.Clip is null)
+                {
+                    if (!glyphDefs.TryGetValue(cmd.GlyphShapeKey, out reuseId))
+                    {
+                        reuseId = "g" + (++defSeq);
+                        glyphDefs[cmd.GlyphShapeKey] = reuseId;
+                        defs.Append("<path id=\"").Append(reuseId).Append("\" d=\"");
+                        AppendPathData(defs, path, RasterMatrix.Identity);
+                        defs.Append("\"/>\n");
+                    }
+                }
+                if (reuseId is null)
+                {
+                    body.Append("<path d=\"");
+                    AppendPathData(body, path, m);
+                    body.Append('"');
+                }
+                else
+                {
+                    body.Append("<use xlink:href=\"#").Append(reuseId).Append("\" transform=\"matrix(");
+                    AppendNum(body, m.A); body.Append(' ');
+                    AppendNum(body, m.B); body.Append(' ');
+                    AppendNum(body, m.C); body.Append(' ');
+                    AppendNum(body, m.D); body.Append(' ');
+                    AppendNum(body, m.E); body.Append(' ');
+                    AppendNum(body, m.F);
+                    body.Append(")\"");
+                }
                 var grad = cmd.Paint.Gradient;
                 // 与 ManagedRasterBackend.RenderCore 语义一致：Stroke != null 的命令为纯描边
                 // （SkCanvas.DrawPath 对 FillAndStroke 会拆成 fill-only + stroke-only 两条命令），
