@@ -409,7 +409,16 @@ public static class OwnPdfRenderer
         // 与 Skia 后端 SvgTextAsPath/PdfTextAsPath 语义一致。逐字形走 WYSIWYG 定位。
         if (opts.PdfTextAsPath)
         {
-            DrawTextOutline(canvas, text, fontRes, fillColor, opts, vertical, readDir, emMm, emPt, hscale, fakeBold);
+            var outlineStrokeColor = OwnPdfColorUtil.ToRgb(text.StrokeColor, resMgt, fillColor);
+            double outlineWidthPt = (text.LineWidth ?? dp?.RawLineWidth ?? 0.35) * canvas.PPM * canvas.GetScale();
+            bool pathCustom = text.Stroke || !text.Fill;
+            bool pathFill = text.Fill;
+            double pathStrokePt = pathCustom
+                ? (text.Stroke ? outlineWidthPt : 0)
+                : (fakeBold ? emPt * FakeBoldStrokeEm : 0);
+            if (!pathCustom && fakeBold) outlineStrokeColor = fillColor;
+            DrawTextOutline(canvas, text, fontRes, fillColor, opts, vertical, readDir, emMm, emPt, hscale,
+                outlineStrokeColor, pathStrokePt, pathFill);
             return;
         }
 
@@ -428,17 +437,45 @@ public static class OwnPdfRenderer
         }
         int globalOffset = 0;
 
-        // 颜色
-        var c = canvas.Content;
-        c.Save();
-        c.SetFillColor(fillColor.r, fillColor.g, fillColor.b);
-        if (fakeBold)
+        // 轮廓字（CT_Text.Stroke / Fill，GB/T 33190 §11.4.1）：
+        // 描边色取 StrokeColor，未设时回退填充色；线宽取 LineWidth → DrawParam 链 → 0.35mm，
+        // 与光栅 OfdPageRenderer.DrawText 口径一致（含画布缩放）。
+        bool explicitStroke = text.Stroke;
+        bool explicitFill = text.Fill;
+        var strokeColor = OwnPdfColorUtil.ToRgb(text.StrokeColor, resMgt, fillColor);
+        double lineWidthMm = text.LineWidth ?? dp?.RawLineWidth ?? 0.35;
+        double outlineStrokePt = lineWidthMm * canvas.PPM * canvas.GetScale();
+
+        // 颜色与文本渲染模式 Tr：0=仅填充、1=仅描边、2=填充+描边。
+        // 显式 Stroke/Fill 优先；仅当未声明轮廓字时才叠加合成粗体（避免把 Fill=false 改回填充）。
+        bool outlineCustom = explicitStroke || !explicitFill;
+        bool doFill = explicitFill;
+        bool doStroke = explicitStroke;
+        double strokePt = 0;
+        if (outlineCustom)
+        {
+            if (doStroke) strokePt = outlineStrokePt;
+        }
+        else if (fakeBold)
         {
             // 合成粗体：填充 + 与填充同色的细描边（对齐参考 PDF 的 2 Tr，线宽 0.0182em）。
-            c.SetStrokeColor(fillColor.r, fillColor.g, fillColor.b);
-            c.SetLineWidth(emPt * FakeBoldStrokeEm);
-            c.SetTextRenderingMode(2);
+            doStroke = true;
+            strokeColor = fillColor;
+            strokePt = emPt * FakeBoldStrokeEm;
         }
+        int trMode = doFill && doStroke ? 2 : doStroke ? 1 : 0;
+
+        var c = canvas.Content;
+        c.Save();
+        if (doFill) c.SetFillColor(fillColor.r, fillColor.g, fillColor.b);
+        if (doStroke)
+        {
+            c.SetStrokeColor(strokeColor.r, strokeColor.g, strokeColor.b);
+            c.SetLineWidth(strokePt);
+            c.SetLineCap(1);   // Round，与光栅 SKStrokeCap.Round 对齐
+            c.SetLineJoin(1);  // Round，与光栅 SKStrokeJoin.Round 对齐
+        }
+        if (trMode != 0) c.SetTextRenderingMode(trMode);
         c.BeginText().SetFont(fontRes.ResourceName, emPt);
         try
         {
@@ -546,7 +583,7 @@ public static class OwnPdfRenderer
     private static void DrawTextOutline(NativePdfCanvas canvas, CTText text,
         PdfFontResource fontRes, (double r, double g, double b) fillColor,
         ConverterOptions opts, bool vertical, int readDir, double emMm, double emPt, double hscale,
-        bool fakeBold = false)
+        (double r, double g, double b) strokeColor, double strokePt, bool doFill = true)
     {
         var content = canvas.Content;
         var reader = fontRes.Reader;
@@ -567,11 +604,11 @@ public static class OwnPdfRenderer
         }
         int globalOffset = 0;
         content.Save();
-        content.SetFillColor(fillColor.r, fillColor.g, fillColor.b);
-        if (fakeBold)
+        if (doFill) content.SetFillColor(fillColor.r, fillColor.g, fillColor.b);
+        if (strokePt > 0)
         {
-            content.SetStrokeColor(fillColor.r, fillColor.g, fillColor.b);
-            content.SetLineWidth(emPt * FakeBoldStrokeEm);
+            content.SetStrokeColor(strokeColor.r, strokeColor.g, strokeColor.b);
+            content.SetLineWidth(strokePt);
         }
         try
         {
@@ -622,7 +659,7 @@ public static class OwnPdfRenderer
                         var vContours = ResolveGlyphContours(vRes.Reader, vGid);
                         if (vContours.Count > 0)
                             EmitPathContours(content, vContours, vRes.Reader.IsCff, vpx, vpy, unit,
-                                va, vb, vc, vd, fakeBold ? emPt * FakeBoldStrokeEm : 0);
+                                va, vb, vc, vd, strokePt, doFill);
                         continue;
                     }
                     else if (justified)
@@ -662,7 +699,7 @@ public static class OwnPdfRenderer
                     var (px, py) = canvas.ToPdf(gx, gy);
                     EmitPathContours(content, contours, reader.IsCff, px, py, unit,
                         tmA * hscale, tmB * hscale, tmC, tmD,
-                        fakeBold ? emPt * FakeBoldStrokeEm : 0);
+                        strokePt, doFill);
                 }
             }
         }
@@ -700,26 +737,29 @@ public static class OwnPdfRenderer
     /// <summary>
     /// 把字形轮廓写成 PDF 路径填充：以线性矩阵 [a b c d] + 平移 (px,py) 放置字形
     /// （HScale 用 a=hscale、竖排旋转用 [cos·hscale, sin·hscale; -sin, cos]）。
-    /// <paramref name="fakeBoldStrokePt"/> &gt; 0 时改为填+描（合成粗体，描边宽度折算到当前 CTM）。
+    /// <paramref name="strokePt"/> &gt; 0 时按 <paramref name="doFill"/> 决定填+描或仅描（线宽折算到当前 CTM）。
     /// </summary>
     private static void EmitPathContours(PdfContentStream content,
         List<List<TrueTypeReader.OutlinePoint>> contours, bool cff,
         double px, double py, double unit,
         double a, double b, double c, double d,
-        double fakeBoldStrokePt = 0)
+        double strokePt = 0, bool doFill = true)
     {
         content.Save();
         content.Concat(a, b, c, d, px, py);
-        if (fakeBoldStrokePt > 0)
+        if (strokePt > 0)
         {
             // 线宽在用户空间指定、随 CTM 缩放：目标设备宽度 ÷ 当前 CTM 的等效缩放（unit·|[a b]|）
             double scale = Math.Max(1e-9, Math.Sqrt(a * a + b * b) * unit);
-            content.SetLineWidth(fakeBoldStrokePt / scale);
+            content.SetLineWidth(strokePt / scale);
+            content.SetLineCap(1);
+            content.SetLineJoin(1);
         }
         if (cff) EmitCffContours(content, contours, unit);
         else EmitTrueTypeContours(content, contours, unit);
-        if (fakeBoldStrokePt > 0) content.FillAndStroke();
-        else content.Fill();
+        if (doFill && strokePt > 0) content.FillAndStroke();
+        else if (strokePt > 0) content.Stroke();
+        else if (doFill) content.Fill();
         content.Restore();
     }
 
