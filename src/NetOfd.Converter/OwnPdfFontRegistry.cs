@@ -17,7 +17,7 @@ public static class OwnPdfFontRegistry
     private static readonly ConcurrentDictionary<string, byte[]> s_embedded = new(StringComparer.OrdinalIgnoreCase);
     // P1-性能：查找缓存与解析结果改为带预算 LRU（原 ConcurrentDictionary 无界）。
     private static BoundedLruCache<string, byte[]> s_cache =
-        new(CachePolicy.Default.MaxPdfFontEntries, static v => v.LongLength, capacity: 128);
+        new(CachePolicy.Default.MaxPdfFontBytes, static v => v.LongLength, capacity: 128);
     private static BoundedLruCache<string, TrueTypeReader> s_readers =
         new(CachePolicy.Default.MaxPdfFontEntries, static _ => 1, capacity: 128);
 
@@ -28,7 +28,7 @@ public static class OwnPdfFontRegistry
     internal static void Configure(CachePolicy policy)
     {
         // P1-F：原地更新预算，不替换实例，避免与并发 GetOrAdd 竞态。
-        s_cache.Reconfigure(policy.MaxPdfFontEntries);
+        s_cache.Reconfigure(policy.MaxPdfFontBytes);
         s_readers.Reconfigure(policy.MaxPdfFontEntries);
     }
 
@@ -98,8 +98,19 @@ public static class OwnPdfFontRegistry
         {
             if (!string.IsNullOrWhiteSpace(key) && s_embedded.TryGetValue(key!, out var bytes)) return bytes;
         }
-        return null;
+        // 未显式注册时使用 OFD 包内真正的内嵌字体文件（Font/@FontFile），
+        // 与光栅渲染共用同一份字体字节（按 CT_Font 引用缓存）。
+        return resMgt?.GetFontFileBytes(ctFont);
     }
+
+    // 内嵌字体字节（引用相等）→ PDF 字体资源 key。同一份字节始终得到同一个 key，
+    // 不同字体（哪怕同名字体但字节不同）得到不同 key，避免 PDF 字体对象串用。
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<byte[], string> s_embedKeys = new();
+    private static int s_embedKeySeq;
+
+    /// <summary>为内嵌字体字节生成稳定的 PDF 字体资源 key（O(1)，按字节数组引用记忆）。</summary>
+    public static string EmbeddedKey(string canonical, byte[] bytes)
+        => s_embedKeys.GetValue(bytes, _ => "embed:" + canonical + "#" + System.Threading.Interlocked.Increment(ref s_embedKeySeq));
 
     public static string? Normalize(string? name)
     {
@@ -118,9 +129,45 @@ public static class OwnPdfFontRegistry
         return s_systemFonts.TryGetValue(n, out var file) ? file : n;
     }
 
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<byte[], string> s_builtinKeys = new();
+
+    /// <summary>字体名是否偏衬线（宋/仿宋/楷/Serif/Song/Kai）：无系统字体时决定内置思源宋体还是黑体。</summary>
+    public static bool PreferSerif(string? name, string? family)
+    {
+        string n = (name ?? "") + " " + (family ?? "");
+        return n.Contains('宋', StringComparison.Ordinal)
+            || n.Contains('楷', StringComparison.Ordinal)
+            || n.Contains("Serif", StringComparison.OrdinalIgnoreCase)
+            || n.Contains("Song", StringComparison.OrdinalIgnoreCase)
+            || n.Contains("Kai", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// 无系统字体环境的内置兜底字体字节（随包思源黑体/宋体 OTF，CFF 轮廓）。
+    /// 返回 null 表示内置资源缺失。
+    /// </summary>
+    public static byte[]? LoadBuiltinFont(bool serif)
+    {
+        byte[]? bytes = serif
+            ? NetOfd.Font.EmbeddedFonts.SerifBytes ?? NetOfd.Font.EmbeddedFonts.SansBytes
+            : NetOfd.Font.EmbeddedFonts.SansBytes;
+        return bytes;
+    }
+
+    // 测试钩子：模拟无系统字体环境（返回 null 表示系统无该字体）。
+    // 用 AsyncLocal 而非普通静态字段：xUnit 并行跑不同测试类时，某测试设的
+    // "无系统字体" 不能串到兄弟测试的同进程导出里（否则其它测试字体度量/嵌入类型被污染）。
+    private static readonly AsyncLocal<Func<string?, byte[]?>?> s_systemFontLoaderOverride = new();
+    internal static Func<string?, byte[]?>? SystemFontLoaderOverride
+    {
+        get => s_systemFontLoaderOverride.Value;
+        set => s_systemFontLoaderOverride.Value = value;
+    }
+
     /// <summary>按字体名映射到文件名，并在全部搜索目录中定位读取。</summary>
     public static byte[]? LoadSystemFont(string? name)
     {
+        if (SystemFontLoaderOverride is { } loader) return loader(name);
         if (string.IsNullOrWhiteSpace(name)) return null;
         string key = name!;
         if (s_cache.TryGetValue(key, out var cached))

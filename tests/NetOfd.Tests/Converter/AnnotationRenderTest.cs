@@ -297,3 +297,84 @@ public class AnnotationRenderTest
         Add("Doc_0/Res/img.png", pngBytes);
     }
 }
+
+/// <summary>
+/// 注释外观组透明度：同一 Appearance 内多个共享 Alpha 的图元应先在不透明层绘制，
+/// 再按组 Alpha 一次性合成（对齐参考 PDF 的 Form XObject + /ca 语义），
+/// 避免斜向水印交叠处 alpha 重复相乘而整体偏深（ano.ofd 实测 0.3418→0.8109 F1）。
+/// </summary>
+public class AnnotationGroupAlphaTest
+{
+    [Fact]
+    public void OverlappingAlphaUnits_ShouldCompositeOnceAsGroup()
+    {
+        string path = Path.Combine(Path.GetTempPath(), "netofd_annot_group_alpha.ofd");
+        const string ofdXml =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>" +
+            "<OFD><DocBody><DocInfo/><DocRoot>Doc_0/Document.xml</DocRoot></DocBody></OFD>";
+        const string documentXml =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>" +
+            "<ofd:Document xmlns:ofd=\"http://www.ofdspec.org/2016\">" +
+            "<ofd:CommonData><ofd:MaxUnitID>100</ofd:MaxUnitID><ofd:PageArea><ofd:PhysicalBox>0 0 210 297</ofd:PhysicalBox></ofd:PageArea>" +
+            "<ofd:PublicRes>PublicRes.xml</ofd:PublicRes>" +
+            "<ofd:DocumentRes>DocumentRes.xml</ofd:DocumentRes>" +
+            "</ofd:CommonData><ofd:Pages><ofd:Page ID=\"1\" BaseLoc=\"Pages/Page_0/Content.xml\"/></ofd:Pages>" +
+            "<ofd:Annotations>Annotations.xml</ofd:Annotations></ofd:Document>";
+        const string resXml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Res/>";
+        const string contentXml =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>" +
+            "<Page><Area><PhysicalBox>0 0 210 297</PhysicalBox></Area>" +
+            "<Content><Layer ID=\"2\"/></Content></Page>";
+        const string annotationsXml =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>" +
+            "<ofd:Annotations xmlns:ofd=\"http://www.ofdspec.org/2016\">" +
+            "<ofd:Page PageID=\"1\"><ofd:FileLoc>/Doc_0/Pages/Page_0/Annotation.xml</ofd:FileLoc></ofd:Page>" +
+            "</ofd:Annotations>";
+        const string annotXml =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>" +
+            "<ofd:PageAnnot xmlns:ofd=\"http://www.ofdspec.org/2016\">" +
+            "<ofd:Annot Type=\"Stamp\" ID=\"10\"><ofd:Appearance Boundary=\"0 0 210 297\">" +
+            "<ofd:PathObject ID=\"11\" Boundary=\"0 0 210 297\" Fill=\"true\" Stroke=\"false\" Alpha=\"51\">" +
+            "<ofd:FillColor Value=\"170 160 165\"/>" +
+            "<ofd:AbbreviatedData>M 40 40 L 120 40 L 120 120 L 40 120 C</ofd:AbbreviatedData></ofd:PathObject>" +
+            "<ofd:PathObject ID=\"12\" Boundary=\"0 0 210 297\" Fill=\"true\" Stroke=\"false\" Alpha=\"51\">" +
+            "<ofd:FillColor Value=\"170 160 165\"/>" +
+            "<ofd:AbbreviatedData>M 40 40 L 120 40 L 120 120 L 40 120 C</ofd:AbbreviatedData></ofd:PathObject>" +
+            "</ofd:Appearance></ofd:Annot></ofd:PageAnnot>";
+
+        using (var fs = File.Create(path))
+        using (var zip = new ZipArchive(fs, ZipArchiveMode.Create))
+        {
+            void Add(string entry, string xml)
+            {
+                using var s = zip.CreateEntry(entry).Open();
+                var b = Encoding.UTF8.GetBytes(xml);
+                s.Write(b, 0, b.Length);
+            }
+            Add("OFD.xml", ofdXml);
+            Add("Doc_0/Document.xml", documentXml);
+            Add("Doc_0/PublicRes.xml", resXml);
+            Add("Doc_0/DocumentRes.xml", resXml);
+            Add("Doc_0/Annotations.xml", annotationsXml);
+            Add("Doc_0/Pages/Page_0/Content.xml", contentXml);
+            Add("Doc_0/Pages/Page_0/Annotation.xml", annotXml);
+        }
+
+        using var maker = new OfdImageMaker(path);
+        using var bmp = maker.MakePage(0, new ConverterOptions { PPM = 96.0 / 25.4 });
+        Assert.NotNull(bmp);
+        // 取非白像素的主灰度（两个Alpha=51图元重叠区域的填充色）：
+        // 组透明度：170*0.2 + 255*0.8 ≈ 238；若逐图元叠乘则 α=0.36 → ≈224
+        int best = -1, bestCount = 0;
+        var hist = new int[256];
+        for (int y = 0; y < bmp!.Height; y++)
+            for (int x = 0; x < bmp.Width; x++)
+            {
+                var c = bmp.GetPixel(x, y);
+                if (c.Red < 250 && c.Red > 100) hist[c.Red]++;
+            }
+        for (int v = 0; v < 256; v++) if (hist[v] > bestCount) { bestCount = hist[v]; best = v; }
+        Assert.True(bestCount > 100, $"未渲染出水印填充像素（best={best}, count={bestCount}）");
+        Assert.InRange(best, 232, 244);
+    }
+}

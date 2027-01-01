@@ -35,10 +35,10 @@ public class ImageExporterParallelBudgetTest
     public void AutoParallelism_IsConstrainedByMemoryBudget()
     {
         var ofd = MakeOfd("budget_auto.ofd", 3);
-        // A4 210×297mm @15ppm = 3150×4455×4B ≈ 56MB/页；×2 工作集 ≈ 112MB
-        // 预算 120MB → 1 路；预算 500MB → 4 路（但受处理器数上限）
+        // A4 210×297mm @15ppm = 3150×4455×4B ≈ 56MB/页；×5 工作集 ≈ 280MB
+        // 预算 120MB → 1 路；预算 1500MB → 5 路（受处理器数上限）
         using var small = NewExporter(ofd, 120L * 1024 * 1024, 0);
-        using var large = NewExporter(ofd, 500L * 1024 * 1024, 0);
+        using var large = NewExporter(ofd, 1500L * 1024 * 1024, 0);
         int s = small.EffectiveMaxParallelism(0, 3);
         int l = large.EffectiveMaxParallelism(0, 3);
         Assert.True(s >= 1 && s <= 2);

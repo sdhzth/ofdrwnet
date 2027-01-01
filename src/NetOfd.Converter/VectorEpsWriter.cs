@@ -81,7 +81,7 @@ public static class VectorEpsWriter
         if (cmd.Clip is { Count: > 0 })
         {
             WritePath(w, cmd.Clip);
-            w.WriteLine(cmd.EvenOdd ? "eoclip" : "clip");
+            w.WriteLine(cmd.ClipEvenOdd ? "eoclip" : "clip");
             w.WriteLine("newpath");
         }
 

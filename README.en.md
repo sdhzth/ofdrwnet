@@ -385,7 +385,8 @@ Release notes for every version (one Chinese and one English file per version) l
 
 | Version | 中文 | English |
 |---|---|---|
-| **v1.11.15** (current) | [v1.11.15.md](docs/releases/v1.11.15.md) | [v1.11.15.en.md](docs/releases/v1.11.15.en.md) |
+| **v1.11.16** (current) | [v1.11.16.md](docs/releases/v1.11.16.md) | [v1.11.16.en.md](docs/releases/v1.11.16.en.md) |
+| v1.11.15 | [v1.11.15.md](docs/releases/v1.11.15.md) | [v1.11.15.en.md](docs/releases/v1.11.15.en.md) |
 | v1.11.14 | [v1.11.14.md](docs/releases/v1.11.14.md) | [v1.11.14.en.md](docs/releases/v1.11.14.en.md) |
 | v1.11.13 | [v1.11.13.md](docs/releases/v1.11.13.md) | [v1.11.13.en.md](docs/releases/v1.11.13.en.md) |
 | v1.11.12 | [v1.11.12.md](docs/releases/v1.11.12.md) | [v1.11.12.en.md](docs/releases/v1.11.12.en.md) |

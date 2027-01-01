@@ -70,12 +70,12 @@ public static class OfdPathParser
     {
         if (string.IsNullOrWhiteSpace(abbreviatedData))
             return;
-        var tokens = abbreviatedData
-            .Split(new[] { ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
-
+        // 直接在原始字符串上按分隔符扫描 token（不 Split 出 string[]、不产生每 token 的子串），
+        // 数字用 ReadOnlySpan<char> 重载解析：路径热路径的托管分配从 O(token 数) 降到 O(命令数)。
+        ReadOnlySpan<char> s = abbreviatedData.AsSpan();
         double cx = 0, cy = 0;          // 当前点
         string? pendingCmd = null;
-        var values = new List<double>();
+        var values = new List<double>(8);
 
         void Flush()
         {
@@ -85,33 +85,44 @@ public static class OfdPathParser
             pendingCmd = null;
         }
 
-        foreach (var tok in tokens)
+        int pos = 0;
+        while (pos < s.Length)
         {
+            while (pos < s.Length && IsSeparator(s[pos])) pos++;
+            if (pos >= s.Length) break;
+            int start = pos;
+            while (pos < s.Length && !IsSeparator(s[pos])) pos++;
+            var tok = s.Slice(start, pos - start);
             if (IsCommand(tok))
             {
                 Flush();
-                pendingCmd = tok;
+                pendingCmd = tok.ToString();
             }
             else
             {
-                if (double.TryParse(tok, NumberStyles.Float, CultureInfo.InvariantCulture, out var v))
-                    values.Add(v);
-                else
-                    values.Add(0); // 无法解析的数字按 0 处理（与 Java 一致）
+                values.Add(double.TryParse(tok, NumberStyles.Float, CultureInfo.InvariantCulture, out var v) ? v : 0);
             }
         }
         Flush();
     }
 
-    private static bool IsCommand(string tok)
+    private static bool IsSeparator(char c) => c == ' ' || c == '\t' || c == '\r' || c == '\n';
+
+    private static bool IsCommand(ReadOnlySpan<char> tok)
     {
         // 单/双字母命令，全部大写或小写
-        return tok.Length switch
+        if (tok.Length == 1)
         {
-            1 => "SMLQBCAZsmlqbcaz".Contains(tok),
-            2 => tok.Equals("CM", StringComparison.OrdinalIgnoreCase),
-            _ => false
-        };
+            switch (tok[0])
+            {
+                case 'S': case 'M': case 'L': case 'Q': case 'B': case 'C': case 'A': case 'Z':
+                case 's': case 'm': case 'l': case 'q': case 'b': case 'c': case 'a': case 'z':
+                    return true;
+                default:
+                    return false;
+            }
+        }
+        return tok.Length == 2 && (tok[0] == 'C' || tok[0] == 'c') && (tok[1] == 'M' || tok[1] == 'm');
     }
 
     private static void Emit(IPathSink path, string cmd, List<double> v, ref double cx, ref double cy)

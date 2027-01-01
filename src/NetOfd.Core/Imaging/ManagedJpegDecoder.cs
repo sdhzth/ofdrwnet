@@ -79,6 +79,8 @@ public static class ManagedJpegDecoder
         public int ScanBlocksX, ScanBlocksY;
         public double[] Coeff = Array.Empty<double>();
         public bool[] CoeffTouched = Array.Empty<bool>();
+        // 当前扫描解析出的 DC/AC 霍夫曼表引用（每块/每符号复用，避免热路径里反复字典查找）。
+        public Huff? DcHuff, AcHuff;
     }
 
     private sealed class Huff
@@ -89,8 +91,8 @@ public static class ManagedJpegDecoder
         public int[] Length = new int[256];
         // O(1) 前缀查表：覆盖码长 ≤ 9 的 Huffman 码（JPEG 绝大多数码在此范围）。
         // 索引 = 码左对齐到 9 位后的高 9 位；值为符号（+1 表示有效，0 表示需走慢路径）。
-        private const int FastBits = 9;
-        private const int FastSize = 1 << FastBits;
+        internal const int FastBits = 11;
+        internal const int FastSize = 1 << FastBits;
         public int[] FastSym = new int[FastSize];
         public int[] FastLen = new int[FastSize];
         public void Build(int[] syms)
@@ -261,6 +263,8 @@ public static class ManagedJpegDecoder
                     int cs = _d[p], td = _d[p + 1] >> 4, ta = _d[p + 1] & 15; p += 2;
                     var c = _comps.Find(x => x.Id == cs) ?? throw new InvalidDataException($"SOS 引用未知分量 {cs}");
                     c.Td = td; c.Ta = ta;
+                    c.DcHuff = _dc.TryGetValue(td, out var dh) ? dh : null;
+                    c.AcHuff = _ac.TryGetValue(ta, out var ah) ? ah : null;
                 }
                 _pos = p + 3; // Ss/Se/AhAl
 
@@ -285,10 +289,13 @@ public static class ManagedJpegDecoder
                 {
                     if (_restartInterval > 0 && restart > 0 && (restart % _restartInterval) == 0)
                     {
-                        bits.AlignToByte();
-                        // 跳过 RSTn 标记
-                        if (_pos < _d.Length && _d[_pos] == 0xFF && (_d[_pos + 1] & 0xF8) == 0xD0) _pos += 2;
-                        bits = new BitReader(_d, ref _pos);
+                        // 重启间隔：熵段在字节边界结束，丢弃余位并跳过 RSTn 标记后重建读取器。
+                        // 本方法不再使用外部 _pos（BitReader 自持游标），直接让读取器自身跨过 RSTn。
+                        // T.81 同时要求重置全部颜色分量的 DC 预测值，否则预测误差跨重启累积
+                        // 漂移，Apple 报告首页（DRI=137，76 次重启）即因未重置 Pred 导致 Cb/Cr
+                        // 饱和（渲染中心呈 (45,255,0) 荧光绿）。
+                        bits.SkipRestartMarker();
+                        foreach (var c in _comps) c.Pred = 0;
                     }
                     restart++;
                     foreach (var c in _comps)
@@ -368,7 +375,7 @@ public static class ManagedJpegDecoder
                     for (int my = 0; my < mcusY && !bits.AtMarker; my++)
                     for (int mx = 0; mx < mcusX && !bits.AtMarker; mx++)
                     {
-                        if (RestartIfNeeded(bits, ref restart)) eobRun = 0;
+                        if (RestartIfNeeded(bits, ref restart, scanComps)) eobRun = 0;
                         foreach (var c in scanComps)
                         {
                             // 交错扫描中 MCU 边缘填充块仍被编码，必须逐块消费，不能按图像实际宽高跳过
@@ -389,19 +396,21 @@ public static class ManagedJpegDecoder
                     for (int by = 0; by < c.ScanBlocksY && !bits.AtMarker; by++)
                     for (int bx = 0; bx < c.ScanBlocksX && !bits.AtMarker; bx++)
                     {
-                        if (RestartIfNeeded(bits, ref restart)) eobRun = 0;
+                        if (RestartIfNeeded(bits, ref restart, scanComps)) eobRun = 0;
                         DecodeProgressiveBlock(c, bits, by * gridX + bx, ss, se, ah, al, ref eobRun);
                     }
                 }
                 _pos = bits.AtMarker ? bits.MarkerPos : bits.Position;
             }
 
-            private bool RestartIfNeeded(BitReader bits, ref int restart)
+            private bool RestartIfNeeded(BitReader bits, ref int restart, List<Component> scanComps)
             {
                 restart++;
                 if (_restartInterval > 0 && restart > 0 && (restart % _restartInterval) == 0)
                 {
                     bits.SkipRestartMarker();
+                    // 重启边界重置 DC 预测器（T.81 G.1.2.1），否则 DC 差分跨重启累积漂移
+                    foreach (var c in scanComps) c.Pred = 0;
                     return true;
                 }
                 return false;
@@ -561,22 +570,25 @@ public static class ManagedJpegDecoder
             {
                 var block = _coeffBuf;
                 Array.Clear(block);
-                int dcN = bits.ReceiveHuff(_dc[c.Td]); // DC Huffman 返回符号 = 位数
+                var dcH = c.DcHuff ?? _dc[c.Td];
+                var acH = c.AcHuff ?? _ac[c.Ta];
+                var quant = c.Quant;
+                int dcN = bits.ReceiveHuff(dcH); // DC Huffman 返回符号 = 位数
                 int t = Extend(bits.Receive(dcN), dcN);
                 c.Pred += t;
                 // Quant 为 natural 布局且已折叠 AAN 缩放；DC 的 natural 索引为 0。
-                block[0] = c.Pred * c.Quant[0];
+                block[0] = c.Pred * quant[0];
                 int k = 1;
                 while (k < 64)
                 {
-                    int rs = bits.ReceiveHuff(_ac[c.Ta]);
+                    int rs = bits.ReceiveHuff(acH);
                     int r = rs >> 4, s = rs & 15;
                     if (s == 0) { if (r == 15) { k += 16; continue; } break; }
                     k += r;
                     if (k >= 64) break;
                     int v = Extend(bits.Receive(s), s);
                     int natural = ZigZag[k];
-                    block[natural] = v * c.Quant[natural];
+                    block[natural] = v * quant[natural];
                     k++;
                 }
                 Idsct(block);
@@ -621,6 +633,7 @@ public static class ManagedJpegDecoder
                 }
             }
 
+            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
             private static int Extend(int v, int n)
             {
                 if (n == 0) return 0;
@@ -842,7 +855,10 @@ public static class ManagedJpegDecoder
         {
             private readonly byte[] _d;
             private int _p;
-            private int _buf, _cnt;
+            // 64 位位缓冲：低位对齐有效位（旧实现用 int _buf，Append 左移后高位为最早读入的位）。
+            // 一次补满至 ≥57 位，把原先"每 1~2 符号补一次 8 位"的补位调用降到每 3~6 符号一次。
+            private ulong _buf;
+            private int _cnt;
             /// <summary>熵编码遇非 0xFF00 标记时为 true，<see cref="MarkerPos"/> 指向该标记的 0xFF。</summary>
             public bool AtMarker { get; private set; }
             public int MarkerPos { get; private set; } = -1;
@@ -862,15 +878,16 @@ public static class ManagedJpegDecoder
                     else throw new InvalidDataException("JPEG 缺少预期的 RSTn 标记");
                 }
             }
+            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
             public int ReceiveHuff(Huff h)
             {
-                // O(1) 查表：peek 9 位，若该码长 ≤9 直接得到符号与码长。
+                // O(1) 查表：peek FastBits 位，若该码长 ≤FastBits 直接得到符号与码长。
                 // 预读不得越过 0xFF 标记（用 EnsureForPeek，遇标记即停），否则会误把
                 // EOI/RST 当数据或提前抛异常——这是此前 9 个测试失败的根因。
-                EnsureForPeek(9);
-                if (_cnt >= 9)
+                EnsureForPeek(Huff.FastBits);
+                if (_cnt >= Huff.FastBits)
                 {
-                    int idx = (_buf >> (_cnt - 9)) & 0x1FF;
+                    int idx = (int)((_buf >> (_cnt - Huff.FastBits)) & (Huff.FastSize - 1));
                     int len = h.FastLen[idx];
                     if (len != 0)
                     {
@@ -878,7 +895,12 @@ public static class ManagedJpegDecoder
                         return h.FastSym[idx];
                     }
                 }
-                // 慢路径：长度 >9 的码或临近标记，逐位累积后线性匹配。
+                return ReceiveHuffSlow(h);
+            }
+
+            private int ReceiveHuffSlow(Huff h)
+            {
+                // 慢路径：长度 >FastBits 的码或临近标记，逐位累积后线性匹配。
                 int code = 0;
                 for (int l = 1; l <= 16; l++)
                 {
@@ -891,11 +913,17 @@ public static class ManagedJpegDecoder
                 throw new InvalidDataException($"JPEG Huffman 码非法 code={code} counts=[{string.Join(",", h.Count)}]");
             }
             /// <summary>预读填充：遇 0xFF 标记即停止（不消费、不抛），避免 peek 越界。</summary>
+            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
             private void EnsureForPeek(int n)
             {
-                while (_cnt < n)
+                if (_cnt >= n) return;
+                RefillPeek();
+            }
+            private void RefillPeek()
+            {
+                // 一次补到 ≥57 位（留出 8 位余量避免溢出），后续多次 peek/receive 不必再补位。
+                while (_cnt <= 56 && _p < _d.Length)
                 {
-                    if (_p >= _d.Length) break;
                     byte b = _d[_p];
                     if (b == 0xFF)
                     {
@@ -922,13 +950,26 @@ public static class ManagedJpegDecoder
                     _buf = b; _cnt = 8;
                 }
                 _cnt--;
-                return (_buf >> _cnt) & 1;
+                return (int)((_buf >> _cnt) & 1);
             }
+            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
             public int Receive(int n)
             {
                 if (n == 0) return 0;
                 // 批量取值：确保缓冲区有 n 位后一次移位屏蔽，替代逐位 ReadBit
                 // （每个 JPEG 系数都会调用，n 通常 1~16，逐位版本是显著热点）。
+                if (_cnt < n)
+                {
+                    if (_cnt < Huff.FastBits) RefillPeek(); // 先把位缓冲补满（多数情况一次补齐即可）
+                    if (_cnt < n) RefillBits(n);
+                }
+                int v = (int)((_buf >> (_cnt - n)) & (ulong)((1 << n) - 1));
+                _cnt -= n;
+                return v;
+            }
+
+            private void RefillBits(int n)
+            {
                 while (_cnt < n)
                 {
                     if (_p >= _d.Length) throw new InvalidDataException("JPEG 数据提前结束");
@@ -936,15 +977,12 @@ public static class ManagedJpegDecoder
                     if (b == 0xFF)
                     {
                         if (_p < _d.Length && _d[_p] == 0x00) _p++;
-                        else if (StopAtMarker) { AtMarker = true; MarkerPos = _p - 1; return 0; }
+                        else if (StopAtMarker) { AtMarker = true; MarkerPos = _p - 1; return; }
                         else throw new InvalidDataException("JPEG 熵编码中遇到未预期标记");
                     }
                     _buf = (_buf << 8) | b;
                     _cnt += 8;
                 }
-                int v = (_buf >> (_cnt - n)) & ((1 << n) - 1);
-                _cnt -= n;
-                return v;
             }
         }
 }

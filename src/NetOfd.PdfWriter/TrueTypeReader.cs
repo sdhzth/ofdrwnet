@@ -24,6 +24,107 @@ public sealed class TrueTypeReader
     public string FamilyName { get; private set; } = "Unknown";
     public string PostScriptName { get; private set; } = "NetOfdFont";
 
+    /// <summary>
+    /// 是否具备 glyf/loca 轮廓表（<see cref="TrueTypeSubsetter"/> 只能子集化 TrueType 轮廓）。
+    /// </summary>
+    public bool IsSubsettable => _tables.ContainsKey("glyf") && _tables.ContainsKey("loca");
+
+    /// <summary>
+    /// 是否为 OTTO（CFF 轮廓）字体：PDF 侧以 CIDFontType0 + FontFile3(CIDFontType0C) 嵌入，
+    /// 轮廓以三次贝塞尔输出。裸 CFF 数据流（无 sfnt 外壳）不在支持范围（无 cmap 无法映射字符）。
+    /// </summary>
+    public bool IsCff => _tables.ContainsKey("CFF ") && _tables.ContainsKey("head") && _tables.ContainsKey("maxp");
+
+    private CffInfo? _cffInfo;
+    private NetOfd.Font.Managed.CffOutliner? _cffOutliner;
+    private bool _cffParsed;
+
+    /// <summary>CFF 嵌入信息（CID-keyed 判定与 GID→CID 映射）；非 CFF 字体返回 null。</summary>
+    public CffInfo? CffInfo
+    {
+        get
+        {
+            if (!IsCff) return null;
+            EnsureCff();
+            return _cffInfo;
+        }
+    }
+
+    /// <summary>CFF 表原始字节（供 FontFile3 嵌入，内含 CID-keyed charset 与 charstrings）。</summary>
+    public byte[] GetCffData()
+    {
+        var (off, len) = GetTable("CFF ");
+        var bytes = new byte[len];
+        Buffer.BlockCopy(_data, off, bytes, 0, len);
+        return bytes;
+    }
+
+    /// <summary>PDF 内容流中使用的 CID（TrueType/name-keyed CFF 为 GID；CID-keyed CFF 为 charset CID）。</summary>
+    public int GetPdfCid(int gid)
+    {
+        if (!IsCff) return gid;
+        var info = CffInfo;
+        if (info is not { IsCidKeyed: true } || info.GidToCid is null) return gid;
+        return info.GidToCid.TryGetValue(gid, out int cid) ? cid : gid;
+    }
+
+    private void EnsureCff()
+    {
+        if (_cffParsed) return;
+        _cffParsed = true;
+        try
+        {
+            _cffInfo = CffSupport.Parse(GetCffData());
+            var sfnt = NetOfd.Font.Managed.SfntFont.Parse(_data);
+            var cmap = NetOfd.Font.Managed.CmapTable.Parse(sfnt);
+            _cffOutliner = new NetOfd.Font.Managed.CffOutliner(sfnt, cmap);
+        }
+        catch
+        {
+            _cffInfo = null;
+            _cffOutliner = null;
+        }
+    }
+
+    /// <summary>CFF 字体是否可解析（CffInfo 与 Type2 解释器均就绪）。</summary>
+    public bool IsCffUsable
+    {
+        get
+        {
+            if (!IsCff) return false;
+            EnsureCff();
+            return _cffInfo is not null && _cffOutliner is not null;
+        }
+    }
+
+    /// <summary>
+    /// 读取 CFF 字形轮廓（三次贝塞尔：连续两个 off-curve 为控制点，随后 on-curve 为终点）。
+    /// 与 <see cref="GetGlyphContours"/> 返回结构相同，但 off-curve 语义为三次控制点。
+    /// </summary>
+    public List<List<OutlinePoint>> GetCffGlyphContours(int gid)
+    {
+        var result = new List<List<OutlinePoint>>();
+        if (gid <= 0) return result;
+        EnsureCff();
+        if (_cffOutliner is null) return result;
+        var g = _cffOutliner.GetGlyph((ushort)gid);
+        if (g.IsEmpty) return result;
+        int start = 0;
+        foreach (int end in g.ContourEnds)
+        {
+            if (end < start || end >= g.Points.Count) continue;
+            var contour = new List<OutlinePoint>(end - start + 1);
+            for (int i = start; i <= end; i++)
+            {
+                var pt = g.Points[i];
+                contour.Add(new OutlinePoint((int)Math.Round((double)pt.X), (int)Math.Round((double)pt.Y), pt.OnCurve));
+            }
+            result.Add(contour);
+            start = end + 1;
+        }
+        return result;
+    }
+
     /// <summary>cmap 子表：Unicode → GID（仅取格式 4 与格式 12）。</summary>
     private readonly Dictionary<int, int> _unicodeToGid = new();
 
@@ -43,7 +144,7 @@ public sealed class TrueTypeReader
             if (ReadU32(tableDir) == 0x74746366) throw new InvalidDataException("不支持嵌套 TTC");
             numTables = ReadU16(tableDir + 4);
         }
-        else if (version == 0x00010000 || version == 0x4F54544F) // TrueType / CFF
+        else if (version == 0x00010000 || version == 0x74727565 || version == 0x4F54544F) // TrueType / 'true' (Apple) / 'OTTO' (CFF)
         {
             tableDir = 0;
             numTables = ReadU16(4);

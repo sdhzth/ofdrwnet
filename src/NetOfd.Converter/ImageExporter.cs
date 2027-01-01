@@ -67,12 +67,14 @@ public class ImageExporter : IDisposable
     public int MaxParallelism { get; set; }
 
     /// <summary>
-    /// 并行导出允许的总内存工作集预算（字节），默认 512MB。仅当
+    /// 并行导出允许的总内存工作集预算（字节），默认 170MB。仅当
     /// <see cref="MaxParallelism"/> 为 0（自动）时生效：并行度 = clamp(预算 / 单页估算工作集, 1, 处理器数)。
-    /// <para>并行阶段每页驻留一份 RasterBitmap + PNG 编码缓冲，估算按页像素字节 ×2；
+    /// <para>并行阶段每页驻留 RasterBitmap + PNG 行滤波 raw/Deflate 状态 + 压缩输出/编码缓存，
+    /// 实测峰值约为页像素字节的 5 倍；实测 intro（1209×907，42 页）8 路并行 2.5~2.9s / 208~251MB，
+    /// 综合优于 6 路（2.6~3.0s / 228~312MB）与 12 路（2.6~3.5s / 375~492MB），故默认预算取 170MB。
     /// 设为 0 或负数表示不按内存约束（退化为 MaxParallelism / 处理器数）。</para>
     /// </summary>
-    public long ParallelMemoryBudgetBytes { get; set; } = 512L * 1024 * 1024;
+    public long ParallelMemoryBudgetBytes { get; set; } = 170L * 1024 * 1024;
 
     /// <summary>
     /// 统一转换调度池（见 <see cref="ConversionPool"/>）。默认 <c>null</c> = 沿用本类自带的
@@ -97,13 +99,13 @@ public class ImageExporter : IDisposable
         return Math.Max(1, Math.Min(cap, byBudget));
     }
 
-    /// <summary>单页并行工作集估算（位图 BGRA + 编码缓冲 ≈ 2 份），供并行度与池记账共用。</summary>
+    /// <summary>单页并行工作集估算（位图 BGRA + 滤波 raw/Deflate + 压缩输出/缓存 ≈ 5 份），供并行度与池记账共用。</summary>
     internal long EstimatePageWorkingBytes(int pageIndex)
     {
         var (wMm, hMm) = _maker.GetPageSize(pageIndex);
         double ppm = _opts.PPM;
         long bytesPerPage = (long)Math.Max(1, wMm * ppm) * (long)Math.Max(1, hMm * ppm) * 4; // BGRA
-        return bytesPerPage <= 0 ? 0 : bytesPerPage * 2;
+        return bytesPerPage <= 0 ? 0 : bytesPerPage * 5;
     }
 
     /// <summary>

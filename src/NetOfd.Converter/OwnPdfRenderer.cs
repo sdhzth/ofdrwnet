@@ -218,28 +218,75 @@ public static class OwnPdfRenderer
     /// 原生路径裁剪：同一 Clip 内各 Area 作为子路径拼进同一路径，一次 W* n（偶奇规则）
     /// 求并集——对齐 Java ofdrw ClipApplier.UNION_FILL_RULE = EVEN_ODD；多个 Clip 依次
     /// 施加即为交集。Area 自带 CTM 时在其局部 q/Q 中施加。
-    /// <para>坐标为页坐标 mm，经 canvas.ToPdf 换算（此时画布矩阵尚为页级恒等）。</para>
+    /// <para>
+    /// 坐标变换与 <see cref="OfdPageRenderer"/> 的 ApplyClips 一致：存在规范子节点
+    /// ClipObject/Path 时路径位于对象空间，需 <c>Translate(Boundary.TopLeft) · [obj.CTM
+    /// if TransFlag] · AreaCTM · [归一化/1×1 盒按 Boundary 放大]</c>；否则历史写法
+    /// （Area 直属 Boundary）坐标已是页绝对 mm，仅乘 AreaCTM。
+    /// 修复前恒按页绝对 mm 施加，像 Apple 报告第 7/37/59 页这种对象空间裁剪会把裁剪窗口
+    /// 落到页首，PDF 导出同样只保留图片左半边（与光栅裁剪错误一致）。
+    /// </para>
     /// </summary>
     private static void ApplyClips(NativePdfCanvas canvas, CTGraphicUnit obj)
     {
         var clips = obj.GetClips();
         if (clips is null) return;
+        var boundary = obj.Boundary;
+        bool useObjCtm = clips.TransFlag && obj.CTM is { Count: >= 6 };
         foreach (var clip in clips.Clips)
         {
             int emitted = 0;
             foreach (var area in clip.Areas)
             {
                 if (string.IsNullOrWhiteSpace(area.AbbreviatedData)) continue;
-                var ctm = area.CTM ?? (area.ClipObject as CTPath)?.CTM;
-                bool scoped = ctm is { Count: >= 6 };
-                if (scoped) canvas.Save();
-                try
+                var clipObj = area.ClipObject;
+                var areaCtm = area.CTM ?? (clipObj as CTPath)?.CTM;
+                if (clipObj is not null)
                 {
-                    if (scoped) canvas.Concat(ctm![0], ctm[1], ctm[2], ctm[3], ctm[4], ctm[5]);
+                    canvas.Save();
+                    try
+                    {
+                        if (boundary is not null)
+                            canvas.Translate(boundary.TopLeftX, boundary.TopLeftY);
+                        if (useObjCtm)
+                            canvas.Concat(obj.CTM![0], obj.CTM[1], obj.CTM[2], obj.CTM[3], obj.CTM[4], obj.CTM[5]);
+                        if (areaCtm is { Count: >= 6 })
+                        {
+                            bool normalized = boundary is not null &&
+                                boundary.Width > 0 && boundary.Height > 0 &&
+                                Math.Abs(Math.Abs(areaCtm[0]) * boundary.Width - 1) < 0.05 &&
+                                Math.Abs(Math.Abs(areaCtm[3]) * boundary.Height - 1) < 0.05;
+                            canvas.Concat(areaCtm[0], areaCtm[1], areaCtm[2], areaCtm[3], areaCtm[4], areaCtm[5]);
+                            if (normalized) canvas.Scale(boundary!.Width, boundary.Height);
+                        }
+                        else if (!useObjCtm && clipObj is CTPath cp && cp.Boundary is { } cb &&
+                                 Math.Abs(cb.Width - 1) < 1e-3 && Math.Abs(cb.Height - 1) < 1e-3 &&
+                                 boundary is not null && boundary.Width > 0 && boundary.Height > 0)
+                        {
+                            canvas.Scale(boundary.Width, boundary.Height);
+                        }
+                        OwnPdfPathRenderer.EmitPath(canvas, area.AbbreviatedData);
+                        emitted++;
+                    }
+                    finally { canvas.Restore(); }
+                }
+                else if (areaCtm is { Count: >= 6 })
+                {
+                    // 历史写法 + AreaCTM：坐标已是页绝对 mm，只乘 CTM
+                    canvas.Save();
+                    try
+                    {
+                        canvas.Concat(areaCtm[0], areaCtm[1], areaCtm[2], areaCtm[3], areaCtm[4], areaCtm[5]);
+                        OwnPdfPathRenderer.EmitPath(canvas, area.AbbreviatedData);
+                        emitted++;
+                    }
+                    finally { canvas.Restore(); }
+                }
+                else
+                {
                     OwnPdfPathRenderer.EmitPath(canvas, area.AbbreviatedData);
                     emitted++;
                 }
-                finally { if (scoped) canvas.Restore(); }
             }
             if (emitted == 0) continue;
             // 单 Area 用 W；多 Area 用 W*（偶奇）合并为并集，与 Java 一致
@@ -262,6 +309,7 @@ public static class OwnPdfRenderer
 
         var fillColor = OwnPdfColorUtil.ToRgb((CT_Color?)(text.TextColor ?? dp?.FillColor), resMgt);
         double emMm = text.Size * opts.TextSizeScale;
+        double hscale = text.HScale > 0 ? text.HScale : 1.0;
         // 字号必须乘画布当前矩阵的线性缩放（图元 CTM/复合对象 CTM）：
         // 字形位置经 ToPdf 全矩阵变换（含 CTM 缩放），字号不同步缩放会导致
         // 位置正确而字形微小（实测地理常识 OFD：Size=0.353mm、CTM 缩放 6 → 应为 6pt，
@@ -275,9 +323,24 @@ public static class OwnPdfRenderer
         // 与 Skia 后端 SvgTextAsPath/PdfTextAsPath 语义一致。逐字形走 WYSIWYG 定位。
         if (opts.PdfTextAsPath)
         {
-            DrawTextOutline(canvas, text, fontRes, fillColor, opts, vertical, readDir, emMm, emPt);
+            DrawTextOutline(canvas, text, fontRes, fillColor, opts, vertical, readDir, emMm, emPt, hscale);
             return;
         }
+
+        // CGTransform 显式字形映射：原文 Unicode 不可靠（pdf2ofd 子集字体常见：TextCode 仍是
+        // 乱码/占位文字，真实字形由 CGTransform/Glyphs 指定）时，内嵌字体直接按 GID 取字，
+        // 与光栅/SVG 的 GlyphTransformMap 语义一致；只有内嵌字体才可用 GID（系统回退字体无关）。
+        var codes = text.GetTextCodes();
+        GlyphTransformMap? glyphMap = null;
+        bool embeddedFont = fontRes.Key.StartsWith("embed:", StringComparison.Ordinal);
+        if (embeddedFont)
+        {
+            var lens = new int[codes.Count];
+            for (int k = 0; k < lens.Length; k++)
+                lens[k] = (codes[k].Text ?? "").Replace("\r", "").Replace("\n", "").Length;
+            glyphMap = GlyphTransformMap.TryCreate(text, lens, fontRes.Reader.NumGlyphs);
+        }
+        int globalOffset = 0;
 
         // 颜色
         var c = canvas.Content;
@@ -286,10 +349,15 @@ public static class OwnPdfRenderer
         c.BeginText().SetFont(fontRes.ResourceName, emPt);
         try
         {
-            foreach (var tc in text.GetTextCodes())
+            foreach (var tc in codes)
             {
                 var content = (tc.Text ?? "").Replace("\r", "").Replace("\n", "");
+                int codeBase = globalOffset;
+                globalOffset += content.Length;
                 if (content.Length == 0) continue;
+                var explicitGids = BuildExplicitArray(glyphMap, codeBase, content.Length, fontRes.Reader);
+                bool HasExplicit(int idx) => explicitGids is not null && explicitGids[idx] != 0
+                                              && explicitGids[idx] < fontRes.Reader.NumGlyphs;
 
                 double x = tc.X, y = tc.Y;
                 var dx = DeltaTool.GetDelta(tc.DeltaX, content.Length);
@@ -308,8 +376,9 @@ public static class OwnPdfRenderer
                         double oy = i < dy.Count ? dy[i] : (dy.Count > 0 ? dy[^1] : 0);
                         double gx = x + ox + emMm / 2;
                         double gy = y + vSign * i * step + oy + emMm / 2;
+                        int egid = HasExplicit(i) ? explicitGids![i] : 0;
                         DrawGlyph(canvas, fontRes, content[i], gx, gy, emPt, bold, italic,
-                            text.CharDirection, centered: true);
+                            text.CharDirection, centered: true, hscale: hscale, explicitGid: egid);
                     }
                 }
                 else
@@ -318,7 +387,7 @@ public static class OwnPdfRenderer
                     double step = justified ? width!.Value / (n - 1) : 0;
                     bool yStack = !justified && dx.Count == 0 && dy.Count > 0;
                     double curX = x, curY = y;
-                    var batch = new List<(double px, double py, PdfFontResource res, string fontName, int gid)>();
+                    var batch = new List<(double px, double py, PdfFontResource res, string fontName, int gid, int cid)>();
                     for (int i = 0; i < n; i++)
                     {
                         double gx = curX, gy = curY;
@@ -329,17 +398,39 @@ public static class OwnPdfRenderer
                             for (int k = 0; k < i && dy.Count > 0; k++)
                                 gy += k < dy.Count ? dy[k] : dy[^1];
                         }
-                        if (TryResolveGlyph(canvas, fontRes, content[i],
-                                out var gRes, out var gFont, out int gGid))
+                        int egid = HasExplicit(i) ? explicitGids![i] : 0;
+                        bool resolved;
+                        PdfFontResource gRes;
+                        string gFont;
+                        int gGid;
+                        if (egid > 0)
+                        {
+                            gRes = fontRes; gFont = fontRes.ResourceName; gGid = egid;
+                            canvas.Fonts.UseGlyph(fontRes, egid, content[i]);
+                            resolved = true;
+                        }
+                        else
+                        {
+                            resolved = TryResolveGlyph(canvas, fontRes, content[i],
+                                out gRes, out gFont, out gGid);
+                        }
+                        double? resolvedAdvMm = null;
+                        if (resolved)
                         {
                             var (px, py) = canvas.ToPdf(gx, gy);
-                            batch.Add((px, py, gRes, gFont, gGid));
+                            batch.Add((px, py, gRes, gFont, gGid, gRes.Reader.GetPdfCid(gGid)));
+                            resolvedAdvMm = gRes.Reader.GetAdvanceWidth1000(gGid) / 1000.0 * emMm;
                         }
                         if (!justified)
                         {
                             if (!yStack)
                             {
-                                double adv = i < dx.Count ? dx[i] : (dx.Count > 0 ? dx[^1] : emMm * 0.5);
+                                // DeltaX 缺省：按字形实际推进宽（×HScale），与光栅/SVG 的
+                                // SKFont.GetGlyphWidths 一致；旧实现固定 0.5em，CJK 多字符
+                                // TextCode 在 PDF 中会挤成半宽重叠。
+                                double adv = i < dx.Count ? dx[i]
+                                    : dx.Count > 0 ? dx[^1]
+                                    : (resolvedAdvMm ?? emMm * 0.5) * hscale;
                                 curX += rtl ? -adv : adv;
                             }
                             if (dy.Count > 0) curY += i < dy.Count ? dy[i] : dy[^1];
@@ -348,7 +439,7 @@ public static class OwnPdfRenderer
                     // 同字体、同基线的连续字形合并为一条 TJ：内容流缩小 ~10 倍，
                     // 且提取器（pdfminer/pdfplumber/pdftotext）按文本行重组而非逐字符框，
                     // 提取速度从分钟级降到亚秒级。
-                    DrawRunBatch(canvas, batch, emPt);
+                    DrawRunBatch(canvas, batch, emPt, hscale);
                 }
             }
         }
@@ -361,11 +452,23 @@ public static class OwnPdfRenderer
     /// </summary>
     private static void DrawTextOutline(NativePdfCanvas canvas, CTText text,
         PdfFontResource fontRes, (double r, double g, double b) fillColor,
-        ConverterOptions opts, bool vertical, int readDir, double emMm, double emPt)
+        ConverterOptions opts, bool vertical, int readDir, double emMm, double emPt, double hscale)
     {
         var content = canvas.Content;
         var reader = fontRes.Reader;
         double unit = emPt / reader.UnitsPerEm; // 字体单位 → PDF pt
+        // CGTransform 显式字形映射（与文本模式/光栅同源）：内嵌字体按 GID 取字，
+        // 否则 pdf2ofd 类文档（TextCode 文字不可靠）在路径模式下会丢字。
+        GlyphTransformMap? glyphMap = null;
+        if (fontRes.Key.StartsWith("embed:", StringComparison.Ordinal))
+        {
+            var allCodes = text.GetTextCodes();
+            var lens = new int[allCodes.Count];
+            for (int k = 0; k < lens.Length; k++)
+                lens[k] = (allCodes[k].Text ?? "").Replace("\r", "").Replace("\n", "").Length;
+            glyphMap = GlyphTransformMap.TryCreate(text, lens, reader.NumGlyphs);
+        }
+        int globalOffset = 0;
         content.Save();
         content.SetFillColor(fillColor.r, fillColor.g, fillColor.b);
         try
@@ -373,7 +476,10 @@ public static class OwnPdfRenderer
             foreach (var tc in text.GetTextCodes())
             {
                 var s = (tc.Text ?? "").Replace("\r", "").Replace("\n", "");
+                int codeBase = globalOffset;
+                globalOffset += s.Length;
                 if (s.Length == 0) continue;
+                var explicitGids = BuildExplicitArray(glyphMap, codeBase, s.Length, reader);
                 var dx = DeltaTool.GetDelta(tc.DeltaX, s.Length);
                 var dy = DeltaTool.GetDelta(tc.DeltaY, s.Length);
                 int n = s.Length;
@@ -389,6 +495,31 @@ public static class OwnPdfRenderer
                         double step = justified ? width!.Value / (n - 1) : emMm;
                         gx = tc.X + (i < dx.Count ? dx[i] : (dx.Count > 0 ? dx[^1] : 0)) + emMm / 2;
                         gy = tc.Y + vSign * i * step + (i < dy.Count ? dy[i] : (dy.Count > 0 ? dy[^1] : 0)) + emMm / 2;
+                        // 竖排轮廓：字形需绕字身框中心放置（与文本模式 centered 锚点同一几何），
+                        // 再施加 CharDirection 旋转；直接按 cell 中心当基线会让竖排 PDF 抬高。
+                        PdfFontResource vRes;
+                        int vGid;
+                        if (explicitGids is not null && explicitGids[i] != 0 && explicitGids[i] < reader.NumGlyphs)
+                        {
+                            vRes = fontRes; vGid = explicitGids[i];
+                            canvas.Fonts.UseGlyph(fontRes, vGid, s[i]);
+                        }
+                        else if (!TryResolveGlyph(canvas, fontRes, s[i], out vRes, out _, out vGid)) continue;
+                        var (vx, vy) = canvas.ToPdf(gx, gy);
+                        double w1 = vRes.Reader.GetAdvanceWidth1000(vGid) / 1000.0;
+                        // 与光栅 DrawVerticalGlyph 同一几何：基线在字身框中心下方 (Ascent+Descent)/2
+                        double vEm = -(vRes.Reader.Ascender + vRes.Reader.Descender)
+                                     / (2.0 * (vRes.Reader.UnitsPerEm > 0 ? vRes.Reader.UnitsPerEm : 1000));
+                        double vrad = (text.CharDirection != 0 ? -text.CharDirection : 0) * Math.PI / 180.0;
+                        double va = Math.Cos(vrad) * hscale, vb = Math.Sin(vrad) * hscale;
+                        double vc = -Math.Sin(vrad), vd = Math.Cos(vrad);
+                        double vpx = vx + (va * (-w1 * 0.5) + vc * vEm) * emPt;
+                        double vpy = vy + (vb * (-w1 * 0.5) + vd * vEm) * emPt;
+                        var vContours = ResolveGlyphContours(vRes.Reader, vGid);
+                        if (vContours.Count > 0)
+                            EmitPathContours(content, vContours, vRes.Reader.IsCff, vpx, vpy, unit,
+                                va, vb, vc, vd);
+                        continue;
                     }
                     else if (justified)
                     {
@@ -406,13 +537,26 @@ public static class OwnPdfRenderer
                             double adv = i < dx.Count ? dx[i] : dx[^1];
                             curX += readDir == 180 ? -adv : adv;
                         }
-                        else curX += emMm * 0.5;
+                        else
+                        {
+                            // DeltaX 缺省：字形实际推进宽 ×HScale（与光栅逐字推进一致）
+                            double adv = reader.TryGetGlyph(s[i], out int agid)
+                                ? reader.GetAdvanceWidth1000(agid) / 1000.0 * emMm * hscale
+                                : emMm * 0.5;
+                            curX += readDir == 180 ? -adv : adv;
+                        }
                     }
-                    if (!reader.TryGetGlyph(s[i], out int gid)) continue;
-                    var contours = reader.GetGlyphContours(gid);
+                    int gid;
+                    if (explicitGids is not null && explicitGids[i] != 0 && explicitGids[i] < reader.NumGlyphs)
+                    {
+                        gid = explicitGids[i];
+                        canvas.Fonts.UseGlyph(fontRes, gid, s[i]);
+                    }
+                    else if (!reader.TryGetGlyph(s[i], out gid)) continue;
+                    var contours = ResolveGlyphContours(fontRes.Reader, gid);
                     if (contours.Count == 0) continue;
                     var (px, py) = canvas.ToPdf(gx, gy);
-                    EmitContours(content, contours, px, py, unit, true);
+                    EmitPathContours(content, contours, reader.IsCff, px, py, unit, hscale, 0, 0, 1);
                 }
             }
         }
@@ -420,15 +564,57 @@ public static class OwnPdfRenderer
     }
 
     /// <summary>
+    /// 从 CGTransform 映射构造「每个字符一个 GID」数组（0 表示该位置无显式 GID，走 cmap）；
+    /// 整段无任何有效映射时返回 null。
+    /// </summary>
+    private static ushort[]? BuildExplicitArray(GlyphTransformMap? map, int codeBase, int len, TrueTypeReader reader)
+    {
+        if (map is null || len <= 0) return null;
+        var arr = new ushort[len];
+        bool mapped = false;
+        int i = 0;
+        while (i < len)
+        {
+            if (map.TryGet(codeBase + i, out var gids, out int cc)
+                && gids.Length == cc && cc > 0 && i + cc <= len)
+            {
+                for (int k = 0; k < cc; k++) arr[i + k] = gids[k];
+                i += cc;
+                mapped = true;
+            }
+            else i++;
+        }
+        return mapped ? arr : null;
+    }
+
+    /// <summary>取字形轮廓：TrueType 用 glyf（二次），OTTO/CFF 用 Type2（三次），统一返回点列。</summary>
+    private static List<List<TrueTypeReader.OutlinePoint>> ResolveGlyphContours(TrueTypeReader reader, int gid)
+        => reader.IsCff ? reader.GetCffGlyphContours(gid) : reader.GetGlyphContours(gid);
+
+    /// <summary>
+    /// 把字形轮廓写成 PDF 路径填充：以线性矩阵 [a b c d] + 平移 (px,py) 放置字形
+    /// （HScale 用 a=hscale、竖排旋转用 [cos·hscale, sin·hscale; -sin, cos]）。
+    /// </summary>
+    private static void EmitPathContours(PdfContentStream content,
+        List<List<TrueTypeReader.OutlinePoint>> contours, bool cff,
+        double px, double py, double unit,
+        double a, double b, double c, double d)
+    {
+        content.Save();
+        content.Concat(a, b, c, d, px, py);
+        if (cff) EmitCffContours(content, contours, unit);
+        else EmitTrueTypeContours(content, contours, unit);
+        content.Fill();
+        content.Restore();
+    }
+
+    /// <summary>
     /// 把 TrueType 轮廓写成 PDF 路径。TrueType 二次贝塞尔离线点 → PDF Q；
     /// 起止点不一致时补隐式在线点（TrueType contour 的最后一个点为隐含终点）。
     /// </summary>
-    private static void EmitContours(PdfContentStream content,
-        List<List<TrueTypeReader.OutlinePoint>> contours, double px, double py,
-        double unit, bool fill)
+    private static void EmitTrueTypeContours(PdfContentStream content,
+        List<List<TrueTypeReader.OutlinePoint>> contours, double unit)
     {
-        content.Save();
-        content.Concat(1, 0, 0, 1, px, py);
         foreach (var contour in contours)
         {
             if (contour.Count == 0) continue;
@@ -490,8 +676,43 @@ public static class OwnPdfRenderer
             }
             content.ClosePath();
         }
-        if (fill) content.Fill();
-        content.Restore();
+    }
+
+    /// <summary>
+    /// 把 CFF（Type2）轮廓写成 PDF 路径：连续两个 off-curve 点是三次贝塞尔控制点
+    /// （PDF c 指令直接对应），单个 off-curve 退化处理为控制点重合的曲线。
+    /// </summary>
+    private static void EmitCffContours(PdfContentStream content,
+        List<List<TrueTypeReader.OutlinePoint>> contours, double unit)
+    {
+        foreach (var contour in contours)
+        {
+            if (contour.Count == 0) continue;
+            bool started = false;
+            int i = 0;
+            // CffOutliner 每条 contour 以 on-curve 起点（move）开头；容错跳过前导 off 点
+            while (i < contour.Count)
+            {
+                var p = contour[i];
+                if (p.OnCurve)
+                {
+                    if (!started) { content.MoveTo(p.X * unit, p.Y * unit); started = true; }
+                    else content.LineTo(p.X * unit, p.Y * unit);
+                    i++;
+                    continue;
+                }
+                var c1 = p;
+                var c2 = c1;
+                int k = i + 1;
+                if (k < contour.Count && !contour[k].OnCurve) { c2 = contour[k]; k++; }
+                var end = k < contour.Count && contour[k].OnCurve ? contour[k] : c2;
+                if (!started) { content.MoveTo(c1.X * unit, c1.Y * unit); started = true; }
+                content.CurveTo(c1.X * unit, c1.Y * unit, c2.X * unit, c2.Y * unit,
+                    end.X * unit, end.Y * unit);
+                i = k < contour.Count && contour[k].OnCurve ? k + 1 : k;
+            }
+            if (started) content.ClosePath();
+        }
     }
 
     /// <summary>
@@ -531,7 +752,7 @@ public static class OwnPdfRenderer
     /// 换字体/换行/回退（RTL）时拆分新段，各自 SetTextMatrix 定位——渲染结果与逐字形 Tm 一致。
     /// </summary>
     private static void DrawRunBatch(NativePdfCanvas canvas,
-        List<(double px, double py, PdfFontResource res, string fontName, int gid)> glyphs, double emPt)
+        List<(double px, double py, PdfFontResource res, string fontName, int gid, int cid)> glyphs, double emPt, double hscale)
     {
         if (glyphs.Count == 0) return;
         var content = canvas.Content;
@@ -547,7 +768,7 @@ public static class OwnPdfRenderer
                 end++;
 
             content.SetFont(fontName, emPt);
-            content.SetTextMatrix(1, 0, 0, 1, glyphs[start].px, glyphs[start].py);
+            content.SetTextMatrix(hscale, 0, 0, 1, glyphs[start].px, glyphs[start].py);
             var runs = new List<(int cid, double adjust1000)>(end - start);
             for (int k = start; k < end; k++)
             {
@@ -558,9 +779,10 @@ public static class OwnPdfRenderer
                     // ShowCidsWithAdjustments 内部取负写出：位移 = 自然宽 + adjust。
                     double desired = glyphs[k + 1].px - glyphs[k].px;
                     double natural = glyphs[k].res.Reader.GetAdvanceWidth1000(glyphs[k].gid) / 1000.0 * emPt;
-                    adjust = (desired - natural) * 1000.0 / emPt;
+                    // Tm 的 a=HScale 会同时缩放字形与步进/调整量，故先还原到文本空间再求差
+                    adjust = (desired / hscale - natural) * 1000.0 / emPt;
                 }
-                runs.Add((glyphs[k].gid, adjust));
+                runs.Add((glyphs[k].cid, adjust));
             }
             content.ShowCidsWithAdjustments(runs);
             start = end;
@@ -569,45 +791,91 @@ public static class OwnPdfRenderer
 
     /// <summary>绘制单个字形（竖排/旋转/居中锚点等特殊场景）：按 CID 写出。</summary>
     private static void DrawGlyph(NativePdfCanvas canvas, PdfFontResource fontRes, char ch,
-        double x, double y, double emPt, bool bold, bool italic, int charDir, bool centered)
+        double x, double y, double emPt, bool bold, bool italic, int charDir, bool centered, double hscale = 1.0,
+        int explicitGid = 0)
     {
-        if (!TryResolveGlyph(canvas, fontRes, ch, out _, out string fontName, out int gid)) return;
+        PdfFontResource resolvedRes;
+        string fontName;
+        int gid;
+        if (explicitGid > 0)
+        {
+            resolvedRes = fontRes; fontName = fontRes.ResourceName; gid = explicitGid;
+            canvas.Fonts.UseGlyph(fontRes, explicitGid, ch);
+        }
+        else if (!TryResolveGlyph(canvas, fontRes, ch, out resolvedRes, out fontName, out gid)) return;
 
         var (px, py) = canvas.ToPdf(x, y);
         // Tf 已设置字号 emPt，Tm 只承担旋转/平移（缩放保持 1），否则字号被乘两次。
         double angle = charDir != 0 ? -charDir : 0;
         double rad = angle * Math.PI / 180.0;
-        double a = Math.Cos(rad), b = Math.Sin(rad);
+        double a = Math.Cos(rad) * hscale, b = Math.Sin(rad) * hscale;
         double c = -Math.Sin(rad), d = Math.Cos(rad);
-        // centered=true 时锚点是字身框中心，基线需下移约 0.88em 使字形居中
-        double tx = centered ? px - (a + c) * emPt * 0.5 : px;
-        double ty = centered ? py - (b + d) * emPt * 0.5 - emPt * 0.88 : py;
+        // centered=true：锚点是字身框中心（竖排 cell 中心），偏移量必须在字形空间求
+        // (-advance/2, -(Ascent+Descent)/2) 再乘完整文本矩阵 [a b c d]：
+        // 与光栅 DrawVerticalGlyph（Translate(cx,cy) → Rotate(charDir) → 基线 -vCenterOff +
+        // Center 对齐 -w/2）逐项一致，HScale/旋转/CharDirection 同步生效。
+        double tx = px, ty = py;
+        if (centered)
+        {
+            double w1 = resolvedRes.Reader.GetAdvanceWidth1000(gid) / 1000.0;
+            int upem = resolvedRes.Reader.UnitsPerEm > 0 ? resolvedRes.Reader.UnitsPerEm : 1000;
+            double vEm = -(resolvedRes.Reader.Ascender + resolvedRes.Reader.Descender) / (2.0 * upem);
+            tx = px + (a * (-w1 * 0.5) + c * vEm) * emPt;
+            ty = py + (b * (-w1 * 0.5) + d * vEm) * emPt;
+        }
         canvas.Content.SetFont(fontName, emPt)
-               .SetTextMatrix(a, b, c, d, tx, ty).ShowCids(new[] { gid });
+               .SetTextMatrix(a, b, c, d, tx, ty).ShowCids(new[] { resolvedRes.Reader.GetPdfCid(gid) });
     }
 
     private static PdfFontResource? ResolveFont(PdfFontManager fonts, CT_Font? ctFont,
         ResourceManage resMgt, bool bold, bool italic)
     {
+        string? name = ctFont?.FontName;
+        string? family = ctFont?.FamilyName;
+        string canonical = OwnPdfFontRegistry.CanonicalName(name) ?? OwnPdfFontRegistry.CanonicalName(family) ?? "SimSun";
+
+        // 1) 优先嵌入 OFD 内嵌字体（与光栅渲染同一份字节）：TrueType(glyf+loca) 走子集化 FontFile2，
+        //    OTTO/CFF 走 FontFile3(CIDFontType0C) 整字嵌入（CID-keyed 按 charset 映射 CID）。
+        //    裸 CFF 数据流（无 sfnt/cmap）与损坏字体会解析失败，静默回退系统字体。
+        var embedded = OwnPdfFontRegistry.ResolveBytes(resMgt, ctFont);
+        if (embedded is not null)
+        {
+            string ekey = OwnPdfFontRegistry.EmbeddedKey(canonical, embedded);
+            try
+            {
+                var ereader = OwnPdfFontRegistry.GetReader(ekey, embedded);
+                if (ereader.IsSubsettable || ereader.IsCffUsable) return fonts.Register(ekey, ereader);
+            }
+            catch { /* 落到系统字体路径 */ }
+        }
+
         // 字体资源 key：按「实际解析到的字体文件」去重，而非 OFD 字体资源 ID。
         // intro.ofd 有 10 个 Font ID 但都映射到 simhei.ttf——若按资源 ID 区分会嵌入
         // 10 份相同子集（体积 41MB），按规范家族名区分只嵌 1 份。
-        string? name = ctFont?.FontName;
-        string? family = ctFont?.FamilyName;
-        var embedded = OwnPdfFontRegistry.ResolveBytes(resMgt, ctFont);
-        string canonical = OwnPdfFontRegistry.CanonicalName(name) ?? OwnPdfFontRegistry.CanonicalName(family) ?? "SimSun";
-        byte[]? bytes = embedded ?? OwnPdfFontRegistry.LoadSystemFont(name) ?? OwnPdfFontRegistry.LoadSystemFont(family);
+        byte[]? bytes = OwnPdfFontRegistry.LoadSystemFont(name) ?? OwnPdfFontRegistry.LoadSystemFont(family);
         bool fallback = bytes is null;
         if (fallback) bytes = OwnPdfFontRegistry.LoadSystemFont("SimSun");
-        if (bytes is null) return null;
-        // 所有无法解析的字体统一 fallback 到同一个 key，避免 intro.ofd 的
-        // 12 个内嵌字体名各自生成一份完整 simhei 子集（PDF 体积 40MB 的根因）
-        string key = embedded is not null ? "embed:" + canonical : fallback ? "sys:__fallback__" : "sys:" + canonical;
+        string key;
+        if (bytes is null)
+        {
+            // 无系统字体环境（精简容器 / 离线最小系统）：用随包内置思源字体（OTTO/CFF）兜底嵌入，
+            // 否则 PDF 文字整段丢失（此前直接返回 null）。临时切到内置字体不应污染用户系统字体缓存。
+            bool serif = OwnPdfFontRegistry.PreferSerif(name, family);
+            bytes = OwnPdfFontRegistry.LoadBuiltinFont(serif);
+            if (bytes is null) return null;
+            key = serif ? "builtin:serif" : "builtin:sans";
+        }
+        else
+        {
+            // 所有无法解析的字体统一 fallback 到同一个 key，避免 intro.ofd 的
+            // 12 个内嵌字体名各自生成一份完整 simhei 子集（PDF 体积 40MB 的根因）
+            key = fallback ? "sys:__fallback__" : "sys:" + canonical;
+        }
 
         try
         {
             var reader = OwnPdfFontRegistry.GetReader(key, bytes);
-            return fonts.Register(key, reader);
+            return (reader.IsSubsettable || reader.IsCffUsable) ? fonts.Register(key, reader) : null;
         }
         catch { return null; }
     }

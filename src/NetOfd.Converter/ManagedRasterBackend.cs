@@ -98,28 +98,33 @@ public sealed class ManagedRasterBackend : IRasterBackend, IRasterSceneBackend
             if (cmd.Group != RasterGroupKind.None) continue;
             var m = cmd.Transform;
             // ClipIsPixel：SKCanvas.ClipPath 已把段变换到像素坐标，后端不得再乘命令矩阵。
-            List<List<Pt>>? clip = cmd.Clip is { Count: > 0 }
-                ? Flatten(cmd.Clip, cmd.ClipIsPixel ? RasterMatrix.Identity : m)
-                : null;
-            if (cmd.Clip is not null && cmd.Clip.Count == 0) continue;
+            // 裁剪行桶按整页构建一次，供同一命令的全部描边段/填充复用：
+            // 带裁剪的虚线/描边命令可能有上千条线段，旧实现每段都重建裁剪桶，O(段数×裁剪边数)。
+            ClipMask? clipMask = null;
+            if (cmd.Clip is { Count: > 0 })
+            {
+                var clipContours = Flatten(cmd.Clip, cmd.ClipIsPixel ? RasterMatrix.Identity : m);
+                clipMask = new ClipMask(clipContours, Scratch, h);
+            }
+            else if (cmd.Clip is not null) continue;
 
             if (cmd.Image is { Width: > 0, Height: > 0 } img)
-                DrawImage(dst, img, m, clip, cmd.Interpolate != false, w, h);
+                DrawImage(dst, img, m, clipMask?.Contours, cmd.Interpolate != false, w, h, cmd.ClipEvenOdd);
             // 高洛德网格命令只有 Gradient.Mesh、没有 Path（DrawVertices 直接发指令），
             // 必须在路径分支之前独立处理，否则整块网格被跳过（输出全白）。
             else if (cmd.Paint.Gradient?.Mesh is { } standaloneMesh && cmd.Stroke is null)
                 DrawMesh(dst, standaloneMesh, RasterMatrix.Scale(page.Dpi / 25.4, page.Dpi / 25.4), w, h);
             else if (cmd.Path is { Count: > 0 } path)
             {
-            var contours = Flatten(path, m);
-            // 描边只需两点（开放直线），不可套用填充路径的 ≥3 点门槛。
-            if (cmd.Stroke is null && CountPoints(contours) < 3) continue;
-            if (cmd.Paint.Gradient?.Mesh is { } mesh && cmd.Stroke is null)
-                DrawMesh(dst, mesh, RasterMatrix.Scale(page.Dpi / 25.4, page.Dpi / 25.4), w, h);
-            else if (cmd.Stroke is null)
-                FillPolygon(dst, contours, cmd.Paint, cmd.EvenOdd, clip, w, h);
-            else
-                DrawStroke(dst, contours, cmd, m, clip, w, h);
+                var contours = Flatten(path, m);
+                // 描边只需两点（开放直线），不可套用填充路径的 ≥3 点门槛。
+                if (cmd.Stroke is null && CountPoints(contours) < 3) continue;
+                if (cmd.Paint.Gradient?.Mesh is { } mesh && cmd.Stroke is null)
+                    DrawMesh(dst, mesh, RasterMatrix.Scale(page.Dpi / 25.4, page.Dpi / 25.4), w, h);
+                else if (cmd.Stroke is null)
+                    FillPolygon(dst, contours, cmd.Paint, cmd.EvenOdd, clipMask, w, h, cmd.ClipEvenOdd);
+                else
+                    DrawStroke(dst, contours, cmd, m, clipMask, w, h);
             }
         }
     }
@@ -418,6 +423,13 @@ public sealed class ManagedRasterBackend : IRasterBackend, IRasterSceneBackend
         if (alpha <= 0 || c.A == 0) return;
         int k = (y * w + x) * 4;
         if (k < 0 || k + 3 >= px.Length) return;
+        // 快路径：源不透明且满覆盖（字形/图形内部像素的绝大多数）直接覆盖，
+        // 与下方通用 Porter-Duff 公式（sa=1 → ws=1、wb=0）结果逐位一致。
+        if (c.A == 255 && alpha >= 1.0)
+        {
+            px[k] = c.R; px[k + 1] = c.G; px[k + 2] = c.B; px[k + 3] = 255;
+            return;
+        }
         // Porter-Duff source-over，非预乘 RGBA8888。
         // 背景 alpha=0 时结果 alpha 必须等于源 alpha（半透明图元画在透明背景上），
         // 而不是旧实现那样强行把 dst alpha 推向 255。
@@ -439,50 +451,251 @@ public sealed class ManagedRasterBackend : IRasterBackend, IRasterSceneBackend
         px[k + 3] = (byte)Math.Clamp(Math.Round(combined * 255), 0, 255);
     }
 
-    private static void FillPolygon(byte[] dst, IReadOnlyList<IReadOnlyList<Pt>> contours,
-        RasterPaint paint, bool evenOdd, IReadOnlyList<IReadOnlyList<Pt>>? clip, int w, int h)
+    /// <summary>
+    /// 扫描线分桶边表（复用数组，避免每个字形/路径都 new 一批 List）。
+    /// 语义与原 <c>EdgeTable</c> 完全一致：边按 [floor(YMin), ceil(YMax)] 落入行桶，行内遍历后按 y 半开区间过滤。
+    /// </summary>
+    private sealed class RowBuckets
     {
+        public ScanEdge[] Edges = Array.Empty<ScanEdge>();
+        public int EdgeCount;
+        public int[] RowStart = Array.Empty<int>();  // 长度 rows+1：行 r 的边下标区间 [RowStart[r], RowStart[r+1])
+        public int[] RowFill = Array.Empty<int>();
+        public int[] RowEdges = Array.Empty<int>();
+
+        public void Build(IReadOnlyList<IReadOnlyList<Pt>> contours, int yBase, int rows)
+        {
+            int need = 0;
+            foreach (var poly in contours) need += poly.Count;
+            if (Edges.Length < need) Edges = new ScanEdge[Math.Max(need, 32)];
+            EdgeCount = 0;
+            foreach (var poly in contours)
+                for (int i = 0, j = poly.Count - 1; i < poly.Count; j = i++)
+                {
+                    var a = poly[j]; var b = poly[i];
+                    if (a.Y == b.Y) continue;
+                    Edges[EdgeCount++] = new ScanEdge(a, b);
+                }
+            if (RowStart.Length < rows + 1) RowStart = new int[Math.Max(rows + 1, 32)];
+            Array.Clear(RowStart, 0, rows + 1);
+            // 第一遍：计数（RowStart[r+1] 暂存行 r 的条目数）
+            for (int e = 0; e < EdgeCount; e++)
+            {
+                ref readonly var ed = ref Edges[e];
+                int ys = (int)Math.Floor(ed.YMin) - yBase;
+                int ye = (int)Math.Ceiling(ed.YMax) - yBase;
+                if (ys < 0) ys = 0;
+                if (ye >= rows) ye = rows - 1;
+                if (ys > ye) continue;
+                for (int r = ys; r <= ye; r++) RowStart[r + 1]++;
+            }
+            for (int r = 1; r <= rows; r++) RowStart[r] += RowStart[r - 1];
+            int total = RowStart[rows];
+            if (RowEdges.Length < total) RowEdges = new int[Math.Max(total, 32)];
+            if (RowFill.Length < rows) RowFill = new int[Math.Max(rows, 32)];
+            Array.Copy(RowStart, RowFill, rows);
+            for (int e = 0; e < EdgeCount; e++)
+            {
+                ref readonly var ed = ref Edges[e];
+                int ys = (int)Math.Floor(ed.YMin) - yBase;
+                int ye = (int)Math.Ceiling(ed.YMax) - yBase;
+                if (ys < 0) ys = 0;
+                if (ye >= rows) ye = rows - 1;
+                if (ys > ye) continue;
+                for (int r = ys; r <= ye; r++) RowEdges[RowFill[r]++] = e;
+            }
+        }
+    }
+
+    /// <summary>光栅化线程本地复用缓冲（并行导出按线程隔离，无锁）。</summary>
+    private sealed class RasterScratch
+    {
+        public readonly RowBuckets Contour = new();
+        public readonly RowBuckets Clip = new();
+        public double[] Coverage = Array.Empty<double>();
+        // 当前子扫描线的交点（X 升序）+ 后缀 winding/奇偶标记
+        public double[] X = Array.Empty<double>();
+        public int[] Dir = Array.Empty<int>();
+        public byte[] SuffOdd = Array.Empty<byte>();
+        public int[] SuffWind = Array.Empty<int>();
+        // 裁剪跨度（clip 的 OddSpans 结果）
+        public double[] ClipSpans0 = Array.Empty<double>();
+        public double[] ClipSpans1 = Array.Empty<double>();
+        // 裁剪交点的独立缓冲（轮廓与裁剪不能共用同一组 X/Dir）
+        public double[] ClipX = Array.Empty<double>();
+        public int[] ClipDir = Array.Empty<int>();
+        public byte[] ClipSuffOdd = Array.Empty<byte>();
+        public int[] ClipSuffWind = Array.Empty<int>();
+        public List<Pt> QuadPts = new(4);
+        public List<List<Pt>> Quad = new();
+        public RasterScratch() { Quad.Add(QuadPts); }
+    }
+
+    /// <summary>已展平并预建全页扫描线行桶的裁剪区，同一命令的所有填充/描边段共享。</summary>
+    private sealed class ClipMask
+    {
+        public readonly List<List<Pt>> Contours;
+        public readonly RowBuckets Buckets;
+        public ClipMask(List<List<Pt>> contours, RasterScratch scratch, int height)
+        {
+            Contours = contours;
+            // 借用线程本地 scratch.Clip 的行桶（同一时刻仅一个 RenderCore 调用使用），
+            // 避免每条描边段重复 Build；FillPolygon 不再另行构建 clipB。
+            Buckets = scratch.Clip;
+            Buckets.Build(contours, 0, Math.Max(1, height));
+        }
+    }
+
+    [ThreadStatic] private static RasterScratch? t_scratch;
+    private static RasterScratch Scratch => t_scratch ??= new RasterScratch();
+
+    private static void EnsureCrossingBuffers(RasterScratch sc, int n)
+    {
+        if (sc.X.Length < n)
+        {
+            int cap = Math.Max(n, 16);
+            sc.X = new double[cap]; sc.Dir = new int[cap];
+            sc.SuffOdd = new byte[cap]; sc.SuffWind = new int[cap];
+        }
+    }
+
+    /// <summary>收集行 [start,end) 的边在当前 y 的交点写入 sc.X/sc.Dir，按 X 升序（插入排序），并填充后缀统计。</summary>
+    private static int CollectCrossings(RasterScratch sc, RowBuckets buckets, int start, int end, double y)
+    {
+        int n = 0;
+        for (int k = start; k < end; k++)
+        {
+            ref readonly var e = ref buckets.Edges[buckets.RowEdges[k]];
+            if (y < e.YMin || y >= e.YMax) continue;
+            EnsureCrossingBuffers(sc, n + 1);
+            double x = e.XAt(y);
+            int d = e.Dir;
+            // 插入排序（行内交点通常很少：字形轮廓 2~8 个）
+            int pos = n;
+            while (pos > 0 && sc.X[pos - 1] > x)
+            {
+                sc.X[pos] = sc.X[pos - 1]; sc.Dir[pos] = sc.Dir[pos - 1]; pos--;
+            }
+            sc.X[pos] = x; sc.Dir[pos] = d; n++;
+        }
+        byte odd = 0; int wind = 0;
+        for (int i = n - 1; i >= 0; i--)
+        {
+            odd ^= 1; wind += sc.Dir[i];
+            sc.SuffOdd[i] = odd; sc.SuffWind[i] = wind;
+        }
+        return n;
+    }
+
+    private static void EnsureClipBuffers(RasterScratch sc, int n)
+    {
+        if (sc.ClipX.Length >= n) return;
+        int cap = Math.Max(n, 16);
+        sc.ClipX = new double[cap]; sc.ClipDir = new int[cap];
+        sc.ClipSuffOdd = new byte[cap]; sc.ClipSuffWind = new int[cap];
+    }
+
+    /// <summary>收集裁剪边在当前 y 的交点并生成 OddSpans（等价于原 CrossingRow.OddSpans）。</summary>
+    private static int CollectClipSpans(RasterScratch sc, RowBuckets buckets, int start, int end, double y, bool evenOdd)
+    {
+        int n = 0;
+        for (int k = start; k < end; k++)
+        {
+            ref readonly var e = ref buckets.Edges[buckets.RowEdges[k]];
+            if (y < e.YMin || y >= e.YMax) continue;
+            EnsureClipBuffers(sc, n + 1);
+            double x = e.XAt(y); int d = e.Dir; int pos = n;
+            while (pos > 0 && sc.ClipX[pos - 1] > x)
+            {
+                sc.ClipX[pos] = sc.ClipX[pos - 1]; sc.ClipDir[pos] = sc.ClipDir[pos - 1]; pos--;
+            }
+            sc.ClipX[pos] = x; sc.ClipDir[pos] = d; n++;
+        }
+        if (n < 2) return 0;
+        byte odd = 0; int wind = 0;
+        for (int i = n - 1; i >= 0; i--)
+        {
+            odd ^= 1; wind += sc.ClipDir[i];
+            sc.ClipSuffOdd[i] = odd; sc.ClipSuffWind[i] = wind;
+        }
+        if (sc.ClipSpans0.Length < n) { sc.ClipSpans0 = new double[Math.Max(n, 16)]; sc.ClipSpans1 = new double[Math.Max(n, 16)]; }
+        int cnt = 0;
+        for (int i = 0; i + 1 < n; i++)
+        {
+            bool inside = evenOdd ? sc.ClipSuffOdd[i + 1] != 0 : sc.ClipSuffWind[i + 1] != 0;
+            if (inside && sc.ClipX[i + 1] > sc.ClipX[i])
+            { sc.ClipSpans0[cnt] = sc.ClipX[i]; sc.ClipSpans1[cnt] = sc.ClipX[i + 1]; cnt++; }
+        }
+        return cnt;
+    }
+
+    private static void AccumulateSpan(RasterScratch sc, double a, double b, int x0, int x1, int sub)
+    {
+        int sx0 = Math.Max(x0, (int)Math.Floor(a));
+        int sx1 = Math.Min(x1, (int)Math.Floor(b - 1e-12));
+        for (int px = sx0; px <= sx1; px++)
+        {
+            double l = Math.Max(a, px), r = Math.Min(b, px + 1);
+            if (r > l) sc.Coverage[px] += (r - l) / sub;
+        }
+    }
+
+    private static void FillPolygon(byte[] dst, IReadOnlyList<IReadOnlyList<Pt>> contours,
+        RasterPaint paint, bool evenOdd, ClipMask? clipMask, int w, int h,
+        bool clipEvenOdd = false)
+    {
+        var clip = clipMask?.Contours;
         var (x0, y0, x1, y1) = Bounds(contours);
         x0 = Math.Max(0, x0 - 1); y0 = Math.Max(0, y0 - 1);
         x1 = Math.Min(w - 1, x1 + 1); y1 = Math.Min(h - 1, y1 + 1);
         if (y0 > y1 || x0 > x1) return;
 
         int sub = CanUseSingleSample(contours, paint, evenOdd, clip) ? 1 : Sub;
-        var edgeTable = new EdgeTable(contours, y0, y1 - y0 + 1);
-        var clipTable = clip is null ? null : new EdgeTable(clip, y0, y1 - y0 + 1);
+        var sc = Scratch;
+        int rows = y1 - y0 + 1;
+        var contour = sc.Contour;
+        contour.Build(contours, y0, rows);
+        RowBuckets? clipB = clipMask?.Buckets;
         var grad = paint.Gradient;
-        var contourRows = new CrossingRow[sub];
-        var clipRows = clip is null ? null : new CrossingRow[sub];
-        var coverage = new double[w];
-        for (int py = y0; py <= y1; py++)
+        if (sc.Coverage.Length < w) sc.Coverage = new double[w];
+        var coverage = sc.Coverage;
+        for (int r = 0; r < rows; r++)
         {
-            var rowEdges = edgeTable.ForRow(py);
-            var clipEdges = clipTable?.ForRow(py);
+            int py = y0 + r;
+            int cStart = contour.RowStart[r], cEnd = contour.RowStart[r + 1];
+            // clipMask 行桶按 yBase=0 构建，故行索引为全局 py
+            int kStart = clipB is null ? 0 : clipB.RowStart[py], kEnd = clipB is null ? 0 : clipB.RowStart[py + 1];
             Array.Clear(coverage, x0, x1 - x0 + 1);
             bool anyEdge = false;
             for (int sy = 0; sy < sub; sy++)
             {
                 double y = py + (sy + 0.5) / sub;
-                contourRows[sy] = new CrossingRow(rowEdges, y);
-                if (clipRows is not null)
-                    clipRows[sy] = new CrossingRow(clipEdges, y);
-                anyEdge |= contourRows[sy].Count > 0;
-            }
-            if (!anyEdge) continue;
-            for (int sy = 0; sy < sub; sy++)
-            {
-                foreach (var span in contourRows[sy].Spans(evenOdd, clipRows?[sy]))
+                int clipSpans = clipB is not null && kStart < kEnd
+                    ? CollectClipSpans(sc, clipB, kStart, kEnd, y, clipEvenOdd) : 0;
+                int n = cStart < cEnd ? CollectCrossings(sc, contour, cStart, cEnd, y) : 0;
+                if (n < 2) continue;
+                anyEdge = true;
+                int ci = 0;
+                for (int i = 0; i + 1 < n; i++)
                 {
-                    int sx0 = Math.Max(x0, (int)Math.Floor(span.X0));
-                    int sx1 = Math.Min(x1, (int)Math.Floor(span.X1 - 1e-12));
-                    for (int px = sx0; px <= sx1; px++)
+                    if (!(evenOdd ? sc.SuffOdd[i + 1] != 0 : sc.SuffWind[i + 1] != 0)) continue;
+                    double a = sc.X[i], b = sc.X[i + 1];
+                    if (b <= a) continue;
+                    if (clipB is null)
                     {
-                        double l = Math.Max(span.X0, px), r = Math.Min(span.X1, px + 1);
-                        if (r > l) coverage[px] += (r - l) / sub;
+                        AccumulateSpan(sc, a, b, x0, x1, sub);
+                        continue;
+                    }
+                    if (clipSpans == 0) continue;
+                    while (ci < clipSpans && sc.ClipSpans1[ci] <= a) ci++;
+                    for (int k = ci; k < clipSpans && sc.ClipSpans0[k] < b; k++)
+                    {
+                        double s = Math.Max(a, sc.ClipSpans0[k]), e = Math.Min(b, sc.ClipSpans1[k]);
+                        if (e > s) AccumulateSpan(sc, s, e, x0, x1, sub);
                     }
                 }
             }
-
+            if (!anyEdge) continue;
             for (int px = x0; px <= x1; px++)
             {
                 double alpha = coverage[px];
@@ -493,9 +706,12 @@ public sealed class ManagedRasterBackend : IRasterBackend, IRasterSceneBackend
         }
     }
     private static void DrawStroke(byte[] dst, IReadOnlyList<IReadOnlyList<Pt>> contours,
-        RasterCommand cmd, RasterMatrix m, IReadOnlyList<IReadOnlyList<Pt>>? clip, int w, int h)
+        RasterCommand cmd, RasterMatrix m, ClipMask? clipMask, int w, int h)
     {
         double half = Math.Max(0.05, cmd.Stroke!.Width * Math.Max(m.A, m.D) / 2.0);
+        var sc = Scratch;
+        var pts = sc.QuadPts;
+        var quad = sc.Quad;
         foreach (var poly in contours)
         for (int i = 1; i < poly.Count; i++)
         {
@@ -503,14 +719,16 @@ public sealed class ManagedRasterBackend : IRasterBackend, IRasterSceneBackend
             double dx = b.X - a.X, dy = b.Y - a.Y, len = Math.Sqrt(dx * dx + dy * dy);
             if (len < 1e-9) continue;
             double nx = -dy / len * half, ny = dx / len * half;
-            var quad = new[] { new[] { new Pt(a.X + nx, a.Y + ny), new Pt(b.X + nx, b.Y + ny),
-                               new Pt(b.X - nx, b.Y - ny), new Pt(a.X - nx, a.Y - ny) } };
-            FillPolygon(dst, quad, cmd.Stroke.Paint ?? cmd.Paint, cmd.EvenOdd, clip, w, h);
+            // 复用线程本地四点容器，避免每段 new Pt[][]（描边占栅格耗时约 25%）
+            pts.Clear();
+            pts.Add(new Pt(a.X + nx, a.Y + ny)); pts.Add(new Pt(b.X + nx, b.Y + ny));
+            pts.Add(new Pt(b.X - nx, b.Y - ny)); pts.Add(new Pt(a.X - nx, a.Y - ny));
+            FillPolygon(dst, quad, cmd.Stroke.Paint ?? cmd.Paint, cmd.EvenOdd, clipMask, w, h, cmd.ClipEvenOdd);
         }
     }
 
     private static void DrawImage(byte[] dst, RasterBitmap img, RasterMatrix m,
-        IReadOnlyList<IReadOnlyList<Pt>>? clip, bool interpolate, int w, int h)
+        IReadOnlyList<IReadOnlyList<Pt>>? clip, bool interpolate, int w, int h, bool clipEvenOdd = false)
     {
         var o = m.Transform(new RasterPoint(0, 0));
         var ux = m.Transform(new RasterPoint(1, 0));
@@ -523,14 +741,79 @@ public sealed class ManagedRasterBackend : IRasterBackend, IRasterSceneBackend
         var box = Bounds(new[] { System.Linq.Enumerable.Select(corners, p => new Pt(p.X, p.Y)).ToList() });
         int x0 = Math.Max(0, box.X0 - 1), y0 = Math.Max(0, box.Y0 - 1);
         int x1 = Math.Min(w - 1, box.X1 + 1), y1 = Math.Min(h - 1, box.Y1 + 1);
+        if (y0 > y1 || x0 > x1) return;
+        var pix = img.Pixels; int iw = img.Width, ih = img.Height;
+        var sc = Scratch;
+        static double L(double p, double q, double t) => p + (q - p) * t;
         for (int py = y0; py <= y1; py++)
-        for (int px = x0; px <= x1; px++)
         {
-            double dx = px - o.X, dy = py - o.Y;
-            double sx = (dx * by - dy * bx) / det, sy = (dy * ax - dx * ay) / det;
-            if (sx < 0 || sy < 0 || sx >= img.Width || sy >= img.Height) continue;
-            if (clip is not null && !InPolygon(clip, px, py, false)) continue;
-            Blend(dst, px, py, w, interpolate ? Bilinear(img, sx, sy) : Nearest(img, sx, sy), 1);
+            // 裁剪交集：逐行构建与 InPolygon(clip, px, py, false) 等价的交点表（x 升序 + 后缀 winding），
+            // 像素沿 x 递增用单调游标判定，把每像素 O(裁剪边数) 降为摊还 O(1)。
+            int clipN = 0;
+            if (clip is not null)
+            {
+                foreach (var poly in clip)
+                    for (int i = 0, j = poly.Count - 1; i < poly.Count; j = i++)
+                    {
+                        var ca = poly[j]; var cb = poly[i];
+                        if ((cb.Y > py) != (ca.Y > py))
+                        {
+                            double xc = ca.X + (py - ca.Y) * (cb.X - ca.X) / (cb.Y - ca.Y);
+                            int dir = cb.Y > ca.Y ? 1 : -1;
+                            EnsureClipBuffers(sc, clipN + 1);
+                            int pos = clipN;
+                            while (pos > 0 && sc.ClipX[pos - 1] > xc)
+                            {
+                                sc.ClipX[pos] = sc.ClipX[pos - 1]; sc.ClipDir[pos] = sc.ClipDir[pos - 1]; pos--;
+                            }
+                            sc.ClipX[pos] = xc; sc.ClipDir[pos] = dir; clipN++;
+                        }
+                    }
+                if (clipN == 0) { continue; }
+                if (clipEvenOdd)
+                {
+                    byte odd = 0;
+                    for (int i = clipN - 1; i >= 0; i--) { odd ^= 1; sc.ClipSuffOdd[i] = odd; }
+                }
+                else
+                {
+                    int wind = 0;
+                    for (int i = clipN - 1; i >= 0; i--) { wind += sc.ClipDir[i]; sc.ClipSuffWind[i] = wind; }
+                }
+            }
+            int ci = 0;
+            for (int px = x0; px <= x1; px++)
+            {
+                double dx = px - o.X, dy = py - o.Y;
+                double sx = (dx * by - dy * bx) / det, sy = (dy * ax - dx * ay) / det;
+                if (sx < 0 || sy < 0 || sx >= iw || sy >= ih) continue;
+                if (clip is not null)
+                {
+                    while (ci < clipN && sc.ClipX[ci] <= px) ci++;
+                    if (ci >= clipN) continue;
+                    if (clipEvenOdd ? sc.ClipSuffOdd[ci] == 0 : sc.ClipSuffWind[ci] == 0) continue;
+                }
+                RasterColor c;
+                if (interpolate)
+                {
+                    int ix0 = (int)Math.Floor(sx), iy0 = (int)Math.Floor(sy);
+                    int ix1 = Math.Min(ix0 + 1, iw - 1), iy1 = Math.Min(iy0 + 1, ih - 1);
+                    double fx = sx - ix0, fy = sy - iy0;
+                    int ka = (iy0 * iw + ix0) * 4, kb = (iy0 * iw + ix1) * 4;
+                    int kc = (iy1 * iw + ix0) * 4, kd = (iy1 * iw + ix1) * 4;
+                    c = new RasterColor(
+                        (byte)Math.Round(L(L(pix[ka], pix[kb], fx), L(pix[kc], pix[kd], fx), fy)),
+                        (byte)Math.Round(L(L(pix[ka + 1], pix[kb + 1], fx), L(pix[kc + 1], pix[kd + 1], fx), fy)),
+                        (byte)Math.Round(L(L(pix[ka + 2], pix[kb + 2], fx), L(pix[kc + 2], pix[kd + 2], fx), fy)),
+                        (byte)Math.Round(L(L(pix[ka + 3], pix[kb + 3], fx), L(pix[kc + 3], pix[kd + 3], fx), fy)));
+                }
+                else
+                {
+                    int k = ((int)sy * iw + (int)sx) * 4;
+                    c = new RasterColor(pix[k], pix[k + 1], pix[k + 2], pix[k + 3]);
+                }
+                Blend(dst, px, py, w, c, 1);
+            }
         }
     }
 

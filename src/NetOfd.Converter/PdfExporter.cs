@@ -108,7 +108,9 @@ public class PdfExporter : IOfdExporter
             try
             {
                 var pages = targets.Select(i => _maker.BuildPageSource(i)).ToArray();
-                var source = new PdfRenderSource(pages);
+                // 透传 Options.PdfTextAsPath：PdfRenderSource.TextAsPath 默认 true，
+                // 不透传会导致用户显式设 false（嵌入子集字体 + 文字可提取）仍被强制转路径。
+                var source = new PdfRenderSource(pages, TextAsPath: _maker.Options.PdfTextAsPath);
                 _pdfBackend.RenderPdf(source, stream);
             }
             finally

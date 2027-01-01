@@ -12,13 +12,14 @@ public class SKCanvas : IDisposable
     private readonly int _width, _height;
     private readonly List<RasterCommand> _commands = new();
     private readonly Stack<SKMatrix> _matrixStack = new();
-    private readonly Stack<IReadOnlyList<RasterSegment>?> _clipStack = new();
+    private readonly Stack<(IReadOnlyList<RasterSegment>? Clip, bool EvenOdd)> _clipStack = new();
     // 逐画布的路径变换缓存：字形路径由 OfdPageRenderer 全局缓存复用同一 SKPath 实例，
     // 同一字形在同一 CTM 下（fill+stroke、重复字符）避免重复分配/变换 RasterSegment[]。
-    // 以画布为作用域，随页面释放，不跨文档累积；key 中 SKPath 按引用相等。
-    private readonly Dictionary<(SKPath Path, SKMatrix Matrix), IReadOnlyList<RasterSegment>> _transformedPaths = new();
+    // 以画布为作用域，随页面释放，不跨文档累积；key 中路径容器（SKPath 或字形段列表）按引用相等。
     private SKMatrix _matrix = SKMatrix.Identity;
     private IReadOnlyList<RasterSegment>? _clip;
+    private bool _clipEvenOdd;
+    private readonly SKPath _rectScratch = new();
 
     private readonly SKBitmap? _target;
     public SKCanvas(int width, int height) { _width = Math.Max(1, width); _height = Math.Max(1, height); }
@@ -33,12 +34,14 @@ public class SKCanvas : IDisposable
     public int Width => _width;
     public int Height => _height;
 
-    public int Save() { _matrixStack.Push(_matrix); _clipStack.Push(_clip); return _matrixStack.Count - 1; }
+    public int Save() { _matrixStack.Push(_matrix); _clipStack.Push((_clip, _clipEvenOdd)); return _matrixStack.Count - 1; }
     public void Restore()
     {
         if (_matrixStack.Count == 0) return;
         _matrix = _matrixStack.Pop();
-        _clip = _clipStack.Pop();
+        var clip = _clipStack.Pop();
+        _clip = clip.Clip;
+        _clipEvenOdd = clip.EvenOdd;
     }
     public void RestoreToCount(int count)
     {
@@ -75,17 +78,27 @@ public class SKCanvas : IDisposable
         path.Transform(_matrix, transformed);
         var segs = transformed.Segments;
         if (op == SKClipOperation.Intersect)
+        {
             _clip = segs.Count == 0 ? Array.Empty<RasterSegment>() : segs;
+            _clipEvenOdd = path.FillType == SKPathFillType.EvenOdd;
+        }
         else
+        {
             _clip = null; // Difference 语义：移除区域；本兼容层保守放开（渲染器只使用 Intersect）
+            _clipEvenOdd = false;
+        }
     }
 
     public void DrawPath(SKPath path, SKPaint paint)
     {
         if (path.IsEmpty) return;
+        RecordPath(path.GetTransformed(_matrix), path.FillType == SKPathFillType.EvenOdd, paint);
+    }
+
+    private void RecordPath(IReadOnlyList<RasterSegment> segs, bool evenOdd, SKPaint paint)
+    {
         bool hasStroke = paint.Style != SKPaintStyle.Fill;
         bool hasFill = paint.Style != SKPaintStyle.Stroke;
-        var segs = GetTransformedSegments(path, _matrix);
 
         var paintColor = new RasterColor(paint.Color.Red, paint.Color.Green, paint.Color.Blue, paint.Color.Alpha);
         // 路径点已由局部坐标变换到像素坐标，渐变锚点必须同步变换，否则轴向 t 恒为 1（整块纯蓝/纯红）。
@@ -100,8 +113,9 @@ public class SKCanvas : IDisposable
                 Paint = rasterPaint,
                 Clip = _clip,
                 ClipIsPixel = true,
+                ClipEvenOdd = _clipEvenOdd,
                 Transform = RasterMatrix.Identity,
-                EvenOdd = false
+                EvenOdd = evenOdd
             });
         }
         if (hasStroke)
@@ -128,6 +142,8 @@ public class SKCanvas : IDisposable
                 Paint = rasterPaint,
                 Clip = _clip,
                 ClipIsPixel = true,
+                ClipEvenOdd = _clipEvenOdd,
+                EvenOdd = evenOdd,
                 Stroke = new StrokeOptions(paint.StrokeWidth * strokeScale, rasterPaint, dash, paint.PathEffect?.Phase ?? 0, cap, join)
             });
         }
@@ -135,7 +151,10 @@ public class SKCanvas : IDisposable
 
     public void DrawRect(SKRect rect, SKPaint paint)
     {
-        var path = new SKPath();
+        // 复用画布级临时路径：DrawRect 是高频调用，逐次 new SKPath 产生大量短命对象
+        var path = _rectScratch;
+        path.Reset();
+        path.FillType = SKPathFillType.Winding;
         path.MoveTo(rect.Left, rect.Top);
         path.LineTo(rect.Right, rect.Top);
         path.LineTo(rect.Right, rect.Bottom);
@@ -184,6 +203,7 @@ public class SKCanvas : IDisposable
             Transform = m.ToRaster(),
             Clip = _clip,
             ClipIsPixel = true,
+            ClipEvenOdd = _clipEvenOdd,
             Interpolate = paint?.FilterQuality != SKFilterQuality.None
         });
     }
@@ -262,11 +282,19 @@ public class SKCanvas : IDisposable
 
     private void DrawGlyph(SKFont font, ushort gid, float x, float y, SKPaint paint)
     {
-        var path = ManagedSkiaFontEngine.GetGlyphPath(font.Typeface, gid, font.Size);
-        if (path is null || path.IsEmpty) return;
+        var face = ManagedSkiaFontEngine.GetFace(font.Typeface);
+        if (face is null) return;
+        var segs = face.GetSizedSegments(gid, font.Size);
+        if (segs.Count == 0) return;
         var saved = _matrix;
-        _matrix = SKMatrix.Concat(_matrix, SKMatrix.CreateTranslation(x, y));
-        DrawPath(path, paint);
+        // 字形位置逐字不同，按 (segs, matrix) 做全局缓存永不命中且会滞留整页的段副本，
+        // 因此字形路径不入缓存，直接变换（纯平移走快速路径，免逐点乘法）。
+        var m = SKMatrix.Concat(_matrix, SKMatrix.CreateTranslation(x, y));
+        // HScale（font.ScaleX）：字形轮廓在自身原点处横向缩放，推进宽度已在 GetGlyphWidths 中乘过 ScaleX。
+        if (font.ScaleX != 1f && font.ScaleX > 0f)
+            m = SKMatrix.Concat(m, SKMatrix.CreateScale(font.ScaleX, 1f));
+        _matrix = m;
+        RecordPath(TransformSegments(segs, m), false, paint);
         _matrix = saved;
     }
 
@@ -305,7 +333,8 @@ public class SKCanvas : IDisposable
             Paint = new RasterPaint(new RasterColor(255, 255, 255, 255),
                 new RasterGradient(RasterGradientKind.Mesh, Array.Empty<RasterStop>(), Mesh: mesh)),
             Clip = _clip,
-            ClipIsPixel = true
+            ClipIsPixel = true,
+            ClipEvenOdd = _clipEvenOdd
         });
     }
 
@@ -318,21 +347,21 @@ public class SKCanvas : IDisposable
 
     public RasterBitmap Render() => new ManagedRasterBackend().Render(ToPage()) ?? new RasterBitmap(_width, _height);
 
-    private IReadOnlyList<RasterSegment> GetTransformedSegments(SKPath path, SKMatrix m)
-    {
-        if (m.IsIdentity) return path.Segments;
-        var key = (path, m);
-        if (_transformedPaths.TryGetValue(key, out var cached)) return cached;
-        // 上限保护：极端文档（大量唯一字形+唯一矩阵）下避免字典无限增长
-        if (_transformedPaths.Count >= 32768) _transformedPaths.Clear();
-        var transformed = TransformSegments(path.Segments, m);
-        _transformedPaths[key] = transformed;
-        return transformed;
-    }
-
     internal static IReadOnlyList<RasterSegment> TransformSegments(IReadOnlyList<RasterSegment> segs, SKMatrix m)
     {
         var result = new RasterSegment[segs.Count];
+        // 纯平移（占字形绘制绝大多数）只做加法，避免每点 4 次浮点乘加
+        if (m.ScaleX == 1f && m.ScaleY == 1f && m.SkewX == 0f && m.SkewY == 0f)
+        {
+            double tx = m.TransX, ty = m.TransY;
+            for (int i = 0; i < segs.Count; i++)
+            {
+                var s = segs[i];
+                result[i] = new RasterSegment(s.Verb, Shift(s.End), Shift(s.Control1), Shift(s.Control2));
+            }
+            RasterPoint Shift(RasterPoint p) => new(p.X + tx, p.Y + ty);
+            return result;
+        }
         for (int i = 0; i < segs.Count; i++)
         {
             var s = segs[i];

@@ -5,4 +5,7 @@
     <PackageId>NetOfd.PdfWriter</PackageId>
     <Description>Minimal dependency-free PDF 1.7 writer: objects, xref, streams, Type0/CID fonts with TrueType subsetting, text/path/image content streams.</Description>
   </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\NetOfd.Font\NetOfd.Font.csproj" />
+  </ItemGroup>
 </Project>

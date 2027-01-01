@@ -35,11 +35,11 @@ public sealed class CachePolicy
     /// <summary>文本缓存默认最大页数（≤0 不限）。默认 256。</summary>
     public int MaxTextPages { get; init; } = 256;
 
-    /// <summary>字形路径缓存默认最大条目数（P1-PERF1，≤0 不限）。默认 4096。</summary>
-    public int MaxGlyphPathEntries { get; init; } = 4096;
+    /// <summary>字形路径缓存默认最大条目数（P1-PERF1，≤0 不限）。默认 2048。</summary>
+    public int MaxGlyphPathEntries { get; init; } = 2048;
 
-    /// <summary>图像解码缓存默认最大字节数（P1-PERF2，≤0 不限）。默认 128MB。</summary>
-    public long MaxImageDecodeBytes { get; init; } = 128L * 1024 * 1024;
+    /// <summary>图像解码缓存默认最大字节数（P1-PERF2，≤0 不限）。默认 64MB。</summary>
+    public long MaxImageDecodeBytes { get; init; } = 64L * 1024 * 1024;
 
     // ── P1-性能：此前无界静态缓存的统一预算（≤0 不限）────────────
     /// <summary>OfdFontCache 按字体名缓存的 SKTypeface 最大条目数。默认 512。</summary>
@@ -56,6 +56,12 @@ public sealed class CachePolicy
 
     /// <summary>PDF 字体注册表缓存的最大条目数（字体字节 + TrueTypeReader 各一份）。默认 256。</summary>
     public int MaxPdfFontEntries { get; init; } = 256;
+
+    /// <summary>PDF 系统字体字节缓存的最大字节数（权重 = 字节长度）。默认 128MB。
+    /// <para>注意与 <see cref="MaxPdfFontEntries"/> 分开：字体字节缓存按字节计权，
+    /// 若误用条目数 256 作预算，单份 9.7MB 的 simhei.ttf 也会立刻被淘汰，导致每次解析字体重新读盘。</para>
+    /// </summary>
+    public long MaxPdfFontBytes { get; init; } = 32L * 1024 * 1024;
 
     /// <summary>创建一个关闭全部缓存的策略（兼容旧行为）。</summary>
     public static CachePolicy Disabled { get; } = new()

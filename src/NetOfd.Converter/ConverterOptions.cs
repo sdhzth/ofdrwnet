@@ -49,18 +49,18 @@ public class ConverterOptions
     public bool SvgTextAsPath { get; set; } = true;
 
     /// <summary>
-    /// PDF 输出时文字是否转为字形轮廓路径。默认 <c>true</c>。
+    /// PDF 输出时文字是否转为字形轮廓路径。默认 <c>false</c>（嵌入按用字子集化的 TrueType 字体 + ToUnicode）。
     /// <para>
-    /// 文字转为轮廓后不再依赖嵌入字体：999.ofd 实测 PDF 体积 16.8MB → 1.34MB、
-    /// 生成耗时 6-12s → 0.1s
-    /// （避免放大后文字发虚、彩色重影）。适合发票/票据等以打印和视觉保真为主的场景。
+    /// <c>false</c>（默认）：文字可选中/可检索；纯托管 PDF 写出器按实际用字子集化字体，
+    /// 实测 5 样本：intro 9.39MB→7.62MB、999 428KB→327KB、intro 耗时 2943→947ms
+    /// （仅极小文档因字体对象开销略增，如 hello 5.9KB→55KB）。
     /// </para>
     /// <para>
-    /// 设为 <c>false</c> 可保留可选中/可检索文字（Skia 会嵌入完整中文字体，
-    /// 体积与耗时会显著增加）。
+    /// <c>true</c>：字形展开为矢量路径（不嵌入字体、不可提取文字），
+    /// 与旧 Skia 默认行为一致；适合不接受任何字体依赖、只追求逐轮廓一致的场景。
     /// </para>
     /// </summary>
-    public bool PdfTextAsPath { get; set; } = true;
+    public bool PdfTextAsPath { get; set; } = false;
 
     /// <summary>
     /// PDF 输出时是否复用模板层。默认 <c>true</c>。

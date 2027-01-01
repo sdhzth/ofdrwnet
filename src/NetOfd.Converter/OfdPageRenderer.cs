@@ -313,8 +313,9 @@ public static class OfdPageRenderer
     private static void DrawLayerObjects(SKCanvas canvas, CTLayer layer, ResourceManage resMgt,
         ConverterOptions opts, double layerAlpha)
     {
+        var objs = layer.GetGraphicObjects();
         // GetGraphicObjects 已递归展开 PageBlock，顺序即 Z 序
-        foreach (var obj in layer.GetGraphicObjects())
+        foreach (var obj in objs)
         {
             if (obj is null) continue;
 
@@ -536,10 +537,26 @@ public static class OfdPageRenderer
                     // 裁剪区先在对象空间经 CTM 变换，再平移到 Boundary 原点，最后 ×PPM。
                     // 与 ApplyGraphicUnitMatrix 的 Scale(PPM)·Translate(Boundary)·CTM 一致；
                     // 若把 Translate 放在 CTM 之后，Boundary 原点会被 CTM 二次缩放（275× 时飞出画布）。
-                    if (boundary is not null &&
-                        !(boundary.TopLeftX < 0 || boundary.TopLeftY < 0))
+                    // 只要存在规范子节点 ClipObject/Path，坐标就是对象空间（相对 Boundary 原点），
+                    // 必须平移；不能因 Boundary 顶边略超出页面（负 TopLeftY）而跳过平移——Apple 报告
+                    // 第 7/37/59 页图片 Boundary.Y=-0.4588、裁剪路径 0..250.46 被当作页绝对坐标，
+                    // 整图右半被错误裁掉（PNG 只渲染出左半边）。
+                    if (boundary is not null)
                         m = SKMatrix.Concat(m, SKMatrix.CreateTranslation(
                             (float)boundary.TopLeftX, (float)boundary.TopLeftY));
+                    // Area/Path 的 Boundary 是该 Path 在对象坐标系中的包围盒，
+                    // AbbreviatedData 相对该 Boundary 左上角（与所有 OFD 图元一致）。
+                    // 必须再叠加 clipObj.Boundary.TopLeft，否则裁剪圆/裁剪框整体错位，
+                    // Apple 报告第 42 页 5676 个带圆形裁剪的绿色虚线斜线溢出成大片斜纹。
+                    var clipBox = clipObj switch
+                    {
+                        CTPath cp => cp.Boundary,
+                        CTText ct => ct.Boundary,
+                        _ => null
+                    };
+                    if (clipBox is { } cbx)
+                        m = SKMatrix.Concat(m, SKMatrix.CreateTranslation(
+                            (float)cbx.TopLeftX, (float)cbx.TopLeftY));
                     if (useObjCtm) m = SKMatrix.Concat(m, ToSKMatrix(obj.CTM!));
 
                     var areaCtm = area.CTM ?? (clipObj as CTPath)?.CTM;
@@ -733,6 +750,11 @@ public static class OfdPageRenderer
     /// 渲染页面注释外观：每个 <see cref="NetOfd.Core.Annotation.PageAnnot.Annot.Appearance"/>（CT_PageBlock）按 Boundary
     /// 平移到页面位置后，递归绘制其中的图元（文字 / 路径 / 图像 / 复合对象）。
     /// 电子印章（Stamp）、水印等注释均走此路径。
+    /// <para>
+    /// 水印组透明度：当注释外观内所有带 Alpha 的图元共享同一有效 Alpha（且无 DrawParam α）时，
+    /// 先在透明临时画布以不透明方式绘制整组图元，再按该 Alpha 一次性合成——对齐参考 PDF 的
+    /// Form XObject + /ca 组透明度语义，避免同一组斜向水印交叠处 α 重复相乘而整体偏深。
+    /// </para>
     /// </summary>
     private static void RenderAnnots(SKCanvas canvas, IReadOnlyList<AnnotionEntity> annots,
         ResourceManage resMgt, ConverterOptions opts)
@@ -753,6 +775,25 @@ public static class OfdPageRenderer
                     var b = appearance.Boundary;
                     if (b is not null)
                         canvas.Translate((float)(b.TopLeftX * opts.PPM), (float)(b.TopLeftY * opts.PPM));
+
+                    if (TryGetUniformAnnotAlpha(appearance, out byte groupAlpha))
+                    {
+                        using var layer = new SKBitmap(canvas.Width, canvas.Height);
+                        using var layerCanvas = new SKCanvas(layer);
+                        RenderBlockChildren(layerCanvas, appearance, resMgt, opts, 0,
+                            parentAlpha: 1.0, ignoreOwnAlpha: true);
+                        // 临时层已是像素坐标，合成时用单位矩阵避免外层 mm→px/注释平移再次缩放
+                        var saved = canvas.TotalMatrix;
+                        canvas.SetMatrix(SKMatrix.Identity);
+                        try
+                        {
+                            using var paint = new SKPaint { Color = new SKColor(255, 255, 255, groupAlpha), FilterQuality = SKFilterQuality.Low };
+                            using var img = SKImage.FromBitmap(layer);
+                            canvas.DrawImage(img, new SKRect(0, 0, layer.Width, layer.Height), paint);
+                        }
+                        finally { canvas.SetMatrix(saved); }
+                    }
+                    else
                     RenderBlockChildren(canvas, appearance, resMgt, opts, 0);
                 }
                 finally
@@ -761,6 +802,32 @@ public static class OfdPageRenderer
                 }
             }
         }
+    }
+
+    /// <summary>检测注释外观是否所有带 Alpha 的图元共享同一非空 Alpha（且无 DrawParam α）。</summary>
+    private static bool TryGetUniformAnnotAlpha(OFDElement appearance, out byte alpha)
+    {
+        alpha = 255;
+        bool found = false;
+        foreach (var e in appearance.Element.Descendants())
+        {
+            switch (e.Name.LocalName)
+            {
+                case "TextObject":
+                case "ImageObject":
+                case "PathObject":
+                case "CompositeObject":
+                    // DrawParam α 与组透明度语义可能不同，保守回退逐图元混合
+                    if (e.Attribute("DrawParam") is not null) return false;
+                    var a = e.Attribute("Alpha");
+                    if (a is null) continue;
+                    if (!byte.TryParse(a.Value, out var v) || v == 255) return false;
+                    if (found && v != alpha) return false;
+                    alpha = v; found = true;
+                    break;
+            }
+        }
+        return found;
     }
 
     /// <summary>
@@ -773,8 +840,10 @@ public static class OfdPageRenderer
     /// <param name="opts">转换选项（PPM 等）。</param>
     /// <param name="depth">当前递归深度，用于防御自引用或超深嵌套。</param>
     /// <param name="parentAlpha">父容器（复合对象）已累积的有效不透明度，内部图元在此基础上继续级联。</param>
+    /// <param name="ignoreOwnAlpha">注释组透明度路径：忽略图元自身 Alpha 与 DrawParam，由外层一次性合成。</param>
     private static void RenderBlockChildren(SKCanvas canvas, OFDElement block,
-        ResourceManage resMgt, ConverterOptions opts, int depth, double parentAlpha = 1.0)
+        ResourceManage resMgt, ConverterOptions opts, int depth, double parentAlpha = 1.0,
+        bool ignoreOwnAlpha = false)
     {
         // 防御：异常文件可能构造出自引用或超深嵌套
         if (depth > 32) return;
@@ -797,15 +866,25 @@ public static class OfdPageRenderer
                         "PathObject" => new CTPath(e),
                         _ => new CT_Composite(e)
                     };
-                    if (!TryResolveGraphicUnitStyle(unit, resMgt, parentAlpha,
-                            out var objAlpha, out var visible, out var dp))
-                        break;
-                    DrawGraphicUnit(canvas, unit, resMgt, opts, objAlpha, dp);
+                    CT_DrawParam? dp;
+                    double eff;
+                    if (ignoreOwnAlpha)
+                    {
+                        if (!unit.Visible) break;
+                        eff = parentAlpha;
+                        dp = null;
+                    }
+                    else
+                    {
+                        if (!TryResolveGraphicUnitStyle(unit, resMgt, parentAlpha,
+                                out eff, out var visible, out dp) || !visible) break;
+                    }
+                    DrawGraphicUnit(canvas, unit, resMgt, opts, eff, dp);
                     break;
                 case "PageBlock":
                 case "Content":
                 case "Layer":
-                    RenderBlockChildren(canvas, new CT_PageBlock(e), resMgt, opts, depth + 1, parentAlpha);
+                    RenderBlockChildren(canvas, new CT_PageBlock(e), resMgt, opts, depth + 1, parentAlpha, ignoreOwnAlpha);
                     break;
             }
         }

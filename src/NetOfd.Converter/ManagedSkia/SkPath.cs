@@ -9,23 +9,53 @@ public sealed class SKPath : IDisposable
     public bool IsEmpty => _segments.Count == 0;
     public IReadOnlyList<RasterSegment> Segments => _segments;
 
+    // 画布像素空间变换的「最近一次」缓存：同一路径常被连续以同一矩阵绘制两次（描边 + 填充），
+    // 命中即免去重复的逐段矩阵乘法。此前缓存放 SKCanvas 全局字典、按 SKPath 实例/Object 键存，
+    // 而调用方几乎总是每次解析新建 SKPath，导致每页累积大量永不命中的 RasterSegment[] 副本。
+    private SKMatrix _lastMatrix;
+    private IReadOnlyList<RasterSegment>? _lastTransformed;
+    private void InvalidateCache() => _lastTransformed = null;
+
+    /// <summary>按矩阵取变换后的段列表（结果只在未修改路径且矩阵相同时复用）。</summary>
+    internal IReadOnlyList<RasterSegment> GetTransformed(SKMatrix m)
+    {
+        if (m.IsIdentity) return _segments;
+        if (_lastTransformed is not null && _lastMatrix.Equals(m)) return _lastTransformed;
+        var transformed = SKCanvas.TransformSegments(_segments, m);
+        _lastMatrix = m;
+        _lastTransformed = transformed;
+        return transformed;
+    }
+
     public SKPath() { }
     public SKPath(SKPath other) => _segments.AddRange(other._segments);
+    internal void AppendSegments(IReadOnlyList<RasterSegment> segs)
+    {
+        _segments.AddRange(segs);
+        InvalidateCache();
+    }
 
-    public void MoveTo(float x, float y) => _segments.Add(new RasterSegment(RasterVerb.Move, new RasterPoint(x, y)));
-    public void LineTo(float x, float y) => _segments.Add(new RasterSegment(RasterVerb.Line, new RasterPoint(x, y)));
-    public void QuadTo(float cx, float cy, float x, float y) => _segments.Add(new RasterSegment(RasterVerb.Quad, new RasterPoint(x, y), new RasterPoint(cx, cy)));
+    /// <summary>清空全部子路径并失效变换缓存（复用路径实例减少分配）。</summary>
+    internal void Reset() { _segments.Clear(); InvalidateCache(); }
+
+    public void MoveTo(float x, float y) { InvalidateCache(); _segments.Add(new RasterSegment(RasterVerb.Move, new RasterPoint(x, y))); }
+    public void LineTo(float x, float y) { InvalidateCache(); _segments.Add(new RasterSegment(RasterVerb.Line, new RasterPoint(x, y))); }
+    public void QuadTo(float cx, float cy, float x, float y) { InvalidateCache(); _segments.Add(new RasterSegment(RasterVerb.Quad, new RasterPoint(x, y), new RasterPoint(cx, cy))); }
     /// <summary>Conic 兼容：按权重近似为二次贝塞尔（纯托管）。</summary>
     public void ConicTo(float cx, float cy, float x, float y, float weight)
         => QuadTo(cx, cy, x, y);
     public void CubicTo(float c1x, float c1y, float c2x, float c2y, float x, float y)
-        => _segments.Add(new RasterSegment(RasterVerb.Cubic, new RasterPoint(x, y), new RasterPoint(c1x, c1y), new RasterPoint(c2x, c2y)));
-    public void Close() => _segments.Add(new RasterSegment(RasterVerb.Close, default));
+    {
+        InvalidateCache();
+        _segments.Add(new RasterSegment(RasterVerb.Cubic, new RasterPoint(x, y), new RasterPoint(c1x, c1y), new RasterPoint(c2x, c2y)));
+    }
+    public void Close() { InvalidateCache(); _segments.Add(new RasterSegment(RasterVerb.Close, default)); }
 
     /// <summary>把路径按矩阵变换（SKPath.Transform(m, dest)）。</summary>
     public void Transform(SKMatrix m, SKPath dest)
     {
         dest._segments.Clear();
+        dest.InvalidateCache();
         foreach (var s in _segments)
             dest._segments.Add(new RasterSegment(s.Verb,
                 P(m.MapPoint(new SKPoint((float)s.End.X, (float)s.End.Y))),
@@ -60,6 +90,7 @@ public sealed class SKPath : IDisposable
     {
         if (_segments.Count == 0) return false;
         dest._segments.Clear();
+        dest.InvalidateCache();
         float half = Math.Max(0.5f, paint.StrokeWidth / 2f);
         RasterPoint cur = default;
         bool hasCur = false;

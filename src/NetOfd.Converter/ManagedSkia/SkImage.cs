@@ -143,7 +143,7 @@ public sealed class SKImage : IDisposable
 
     public static SKImage? FromEncodedData(SKData data) => FromEncodedData(data.Bytes);
 
-    public static SKImage FromBitmap(SKBitmap bmp) => new(bmp.Width, bmp.Height, (byte[])bmp.Inner.Pixels.Clone());
+    public static SKImage FromBitmap(SKBitmap bmp) => new(bmp.Width, bmp.Height, (byte[])bmp.Pixels.Clone());
     public bool ReadPixels(SKImageInfo info, byte[] pixels, int srcX = 0, int srcY = 0)
     {
         if (info.Width != Width || info.Height != Height || pixels.Length < Width * Height * 4) return false;

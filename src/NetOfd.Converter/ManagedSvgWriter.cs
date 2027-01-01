@@ -79,7 +79,8 @@ public static class ManagedSvgWriter
                     ? (cmd.Image is { Width: > 0, Height: > 0 } ? m.Inverse() : RasterMatrix.Identity)
                     : m;
                 AppendPathData(defs, cmd.Clip, clipM);
-                defs.Append("\"/></clipPath>\n");
+                // 裁剪偶奇规则须透传：clip-rule 只作用于 <path> 自身（默认 nonzero）
+                defs.Append(cmd.ClipEvenOdd ? "\" clip-rule=\"evenodd\"/></clipPath>\n" : "\"/></clipPath>\n");
             }
             else if (cmd.Clip is not null) continue;
 

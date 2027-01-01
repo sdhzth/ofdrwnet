@@ -3,6 +3,7 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using NetOfd.Converter;
+using NetOfd.PdfWriter;
 using Xunit;
 
 namespace NetOfd.Tests.Converter;
@@ -97,6 +98,74 @@ public class NativePdfExporterTest
             AssertPairXAligned(letters, '备', '注', 2.5);
         }
         finally { File.Delete(path); }
+    }
+
+    /// <summary>
+    /// 内嵌字体优先：PDF 文字模式应使用 OFD 包内 Font/@FontFile 的真实字体（而不是一律回退系统字体），
+    /// 且文字仍可检索。
+    /// </summary>
+    [Fact]
+    public void NativePdf_Intro_UsesEmbeddedFonts_NotSystemFallback()
+    {
+        var fixture = @"D:/ofd-fixtures-main/testdata/ofdrw/intro.ofd";
+        if (!File.Exists(fixture)) return;
+
+        var pdf = ConvertHelper.ToPdfBytesNative(fixture);
+        var raw = Encoding.ASCII.GetString(pdf);
+        int fontFileCount = CountOccurrences(raw, "/FontFile2");
+        _out.WriteLine($"intro PDF size={pdf.Length / 1024.0:F1}KB FontFile2={fontFileCount}");
+        // intro 内嵌多个字体（含 Apple 'true' 版本 TrueType 与裸 CFF），可子集化的应逐个嵌入，
+        // 而不是统一回退到 1 份系统字体。
+        Assert.True(fontFileCount >= 3, $"应嵌入多个内嵌字体，实测 FontFile2={fontFileCount}");
+
+        var path = Path.Combine(Path.GetTempPath(), "netofd_intro_embed_test.pdf");
+        File.WriteAllBytes(path, pdf);
+        try
+        {
+            using var doc = UglyToad.PdfPig.PdfDocument.Open(path);
+            // 封面页（第 0 页）只有矢量图形没有文本对象，故汇总全文字后断言
+            var text = string.Concat(doc.GetPages().SelectMany(pg => pg.Letters).Select(l => l.Value));
+            Assert.True(text.Length > 1000, $"intro 应可提取大量文字，实测 {text.Length}");
+            Assert.Contains("INTRODUCTION", text);
+            Assert.Contains("关于", text);
+        }
+        finally { File.Delete(path); }
+    }
+
+    /// <summary>
+    /// Apple 'true' 版本标记（0x74727565）的 TrueType 字体必须被 TrueTypeReader 接受；
+    /// 此前只识别 0x00010000 / OTTO，导致 intro 等文档大量 'true' 字体被整体忽略。
+    /// CFF 轮廓（OTTO）无 glyf/loca，IsSubsettable=false，调用方据此回退系统字体。
+    /// </summary>
+    [Fact]
+    public void TrueTypeReader_AcceptsAppleTrueVersion_AndDetectsCffOutline()
+    {
+        var simhei = OwnPdfFontRegistry.LoadSystemFont("SimSun");
+        Assert.NotNull(simhei);
+        var baseline = TrueTypeReader.Parse(simhei!);
+        Assert.True(baseline.IsSubsettable);
+
+        var patched = (byte[])simhei!.Clone();
+        "true"u8.CopyTo(patched); // 仅改版本号（表内容不变）
+        var fromTrue = TrueTypeReader.Parse(patched);
+        Assert.Equal(baseline.NumGlyphs, fromTrue.NumGlyphs);
+        Assert.True(fromTrue.IsSubsettable);
+        Assert.True(fromTrue.TryGetGlyph('中', out _));
+
+        var asm = typeof(NetOfd.Font.EmbeddedFonts).Assembly;
+        using var res = asm.GetManifestResourceStream("NetOfd.Font.Resources.fonts.NotoSansCJKsc-Regular.otf");
+        Assert.NotNull(res);
+        using var ms = new MemoryStream();
+        res!.CopyTo(ms);
+        var otto = TrueTypeReader.Parse(ms.ToArray());
+        Assert.False(otto.IsSubsettable);
+    }
+
+    private static int CountOccurrences(string haystack, string needle)
+    {
+        int count = 0, idx = 0;
+        while ((idx = haystack.IndexOf(needle, idx, StringComparison.Ordinal)) >= 0) { count++; idx += needle.Length; }
+        return count;
     }
 
     private static void AssertPairXAligned(

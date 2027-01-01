@@ -105,14 +105,18 @@ public class ClipTransformTest
     [Fact]
     public void TwoAreas_ShouldBothContributeToClip()
     {
-        // 两个 Area：A=[10,30] B=[20,40] → 并集 [10,40]（px 100..400）。
+        // 两个 Area（Area/Path 的 AbbreviatedData 相对自身 Boundary 左上角）：
+        // A: Boundary=(0,0) + 局部 [10,30] → [10,30]；
+        // B: Boundary=(50,0) + 局部 [0,20] → [50,70]，故并集为 [10,30] ∪ [50,70]。
+        // 断言点取各 Area 内部（15mm / 55mm）与并集之外（5mm / 45mm / 75mm）。
         var clips = StandardClips("M 10 10 L 30 10 L 30 50 L 10 50 C ",
-                                 "M 20 10 L 40 10 L 40 50 L 20 50 C ");
+                                 "M 0 10 L 20 10 L 20 50 L 0 50 C ");
         using var bmp = Render(RedBand(), clips);
         AssertRed(bmp, 150, 300);   // 15mm ∈ A
-        AssertRed(bmp, 350, 300);   // 35mm ∈ B
-        AssertWhite(bmp, 450, 300);  // 45mm > 并集
-        AssertWhite(bmp, 50, 300);   // 5mm  < 并集
+        AssertRed(bmp, 550, 300);   // 55mm ∈ B
+        AssertWhite(bmp, 450, 300);  // 45mm ∉ 并集
+        AssertWhite(bmp, 50, 300);   // 5mm  ∉ 并集
+        AssertWhite(bmp, 750, 300);  // 75mm ∉ 并集
     }
 
     [Fact]
@@ -135,6 +139,72 @@ public class ClipTransformTest
         AssertWhite(bmp, 350, 300);   // 35mm < 窗口
         AssertRed(bmp, 450, 300);   // 45mm ∈ 窗口
         AssertWhite(bmp, 650, 300);  // 65mm > 窗口
+    }
+
+    /// <summary>
+    /// 图元 Boundary 顶边略超出页面（负 TopLeftY）时，Object 空间裁剪路径仍须按 Boundary
+    /// 原点平移；否则被当作页绝对坐标，裁剪窗口落到页首导致目标区域被裁空。
+    /// Apple 报告第 7/37/59 页图片 Boundary.Y=-0.4588 实证。
+    /// </summary>
+    [Fact]
+    public void ClipOnNegativeBoundaryOrigin_ShouldStillTranslateClipToObjectSpace()
+    {
+        var p = new CTPath
+        {
+            Boundary = new STBox(20, -0.5, 80, 61),
+            Fill = true,
+            Stroke = false,
+            AbbreviatedData = "M 0 0 L 80 0 L 80 61 L 0 61 C ",
+            FillColor = new CT_Color { Value = "255 0 0" },
+        };
+        var clip = new CT_Clip();
+        var area = new ClipArea();
+        var cp = new CTPath
+        {
+            Boundary = new STBox(0, 0, 20, 60),
+            AbbreviatedData = "M 0 0 L 20 0 L 20 60 L 0 60 C ",
+        };
+        area.Element.Add(cp.Element);
+        clip.AddArea(area);
+        var clips = new CT_Clips().AddClip(clip);
+
+        using var bmp = Render(p, clips);
+        AssertRed(bmp, 250, 300);    // x=25mm ∈ 窗口 20..40mm（对象空间 0..20 平移 Boundary.X=20）
+        AssertWhite(bmp, 450, 300);  // x=45mm ∉ 窗口
+    }
+
+    /// <summary>
+    /// Apple 报告第 42 页实证：Area/Path 的 Boundary 非零时，其 AbbreviatedData 相对
+    /// 该 Boundary 左上角，必须叠加 obj.Boundary.TopLeft + clipObj.Boundary.TopLeft。
+    /// 若漏掉后者，圆形裁剪错位到对象左上角，斜线虚线溢出成大片绿色斜纹。
+    /// </summary>
+    [Fact]
+    public void NonZeroClipBoundaryOrigin_ShouldTranslateClipRelativeToObject()
+    {
+        var p = new CTPath
+        {
+            Boundary = new STBox(10, 10, 80, 40),
+            Fill = true,
+            Stroke = false,
+            AbbreviatedData = "M 0 0 L 80 0 L 80 40 L 0 40 C ",
+            FillColor = new CT_Color { Value = "255 0 0" },
+        };
+        var clip = new CT_Clip();
+        var area = new ClipArea();
+        // obj.TopLeft(10,10) + clipBox.TopLeft(30,10) + 局部 [0,10] → 页 [40,50]mm
+        var cp = new CTPath
+        {
+            Boundary = new STBox(30, 10, 10, 10),
+            AbbreviatedData = "M 0 0 L 10 0 L 10 10 L 0 10 C ",
+        };
+        area.Element.Add(cp.Element);
+        clip.AddArea(area);
+        var clips = new CT_Clips().AddClip(clip);
+
+        using var bmp = Render(p, clips);
+        AssertRed(bmp, 450, 250);    // (45,25)mm ∈ 窗口 [40,50]×[20,30]
+        AssertWhite(bmp, 150, 250);  // x=15mm ∉（漏加 clipBox.TopLeft 会误落在此处）
+        AssertWhite(bmp, 550, 250);  // x=55mm ∉
     }
 
     [Fact]

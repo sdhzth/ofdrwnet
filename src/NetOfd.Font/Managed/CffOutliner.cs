@@ -406,6 +406,7 @@ public sealed class CffOutliner : IGlyphSource
         private int _vsindex;
         private int _hintCount;      // 累计 stem 对数（CFF 规范：hintmask 字节数 = ceil(hintCount/8)）
         private int _hintMaskBytes;   // 首个 hintmask 计算后缓存，后续 mask 固定同宽
+        private bool _gotWidth;      // Type2：首条含 width 的操作符已剥离 width（fontTools popallWidth 等价）
 
         public IReadOnlyList<GlyphPoint> Points => _pts;
         public IReadOnlyList<int> ContourEnds => _ends;
@@ -433,6 +434,21 @@ public sealed class CffOutliner : IGlyphSource
             foreach (var v in blended) _stack.Add(v);
         }
 
+        /// <summary>
+        /// Type2 width 处理（等价 fontTools popallWidth）：charstring 开头若出现的第一个
+        /// 宽度相关操作符（hstem/vstem/…/hintmask/rmoveto/hmoveto/vmoveto/endchar）的操作数
+        /// 奇偶性与期望不符，则栈底第一个数即 width，须剥离，否则它会污染后续所有 op 的操作数
+        /// （hlineto/vvcurveto/hvcurveto 等按整栈取参的指令会整体错位 → 轮廓畸变）。
+        /// evenOdd: 该操作符「无 width 时」操作数个数应为偶数则传 0，奇数传 1。
+        /// </summary>
+        private void StripWidth(int evenOdd)
+        {
+            if (_gotWidth) return;
+            if (((_stack.Count & 1) != evenOdd) && _stack.Count > 0)
+                _stack.RemoveAt(0);
+            _gotWidth = true;
+        }
+
         public void Execute(byte[] cs, int depth)
         {
             if (depth > 8) return;
@@ -451,10 +467,12 @@ public sealed class CffOutliner : IGlyphSource
                         case 3: // vstem
                         case 18: // hstemhm
                         case 23: // vstemhm
+                            StripWidth(0);
                             _hintCount += _stack.Count / 2;
                             _stack.Clear(); break;
                         case 4: // vmoveto：单个 dy
                             CloseOpen();
+                            StripWidth(1);
                             _y += Pop(); AddPoint(_x, _y, true); _x0 = _x; _y0 = _y; break;
                         case 5: // rlineto：dx dy 成对，必须按压栈顺序取
                             {
@@ -506,6 +524,7 @@ public sealed class CffOutliner : IGlyphSource
                         case 11: // return
                             return;
                         case 14: // endchar / seac：操作数顺序 adx ady bchar achar
+                            StripWidth(0);
                             if (_stack.Count >= 4)
                             {
                                 var a = PopInOrder(4);
@@ -520,6 +539,7 @@ public sealed class CffOutliner : IGlyphSource
                             CloseOpen(); return;
                         case 21: // rmoveto：dx dy
                             CloseOpen();
+                            StripWidth(0);
                             {
                                 var a = PopInOrder(2);
                                 if (a.Length == 2) { _x += a[0]; _y += a[1]; }
@@ -527,43 +547,30 @@ public sealed class CffOutliner : IGlyphSource
                             AddPoint(_x, _y, true); _x0 = _x; _y0 = _y; break;
                         case 22: // hmoveto：dx
                             CloseOpen();
+                            StripWidth(1);
                             _x += Pop(); AddPoint(_x, _y, true); _x0 = _x; _y0 = _y; break;
-                        case 24: // rcurveline：若干六元组曲线 + 末尾一组 dx dy 直线
+                        case 24: // rcurveline：{dxa dya dxb dyb dxc dyc}+ dxd dyd（末尾两个是直线）
                             {
-                                int n = _stack.Count;
-                                int curves = n / 6;
-                                int lines = (n - curves * 6) / 2;
-                                if (curves > 0)
-                                {
-                                    var ca = PopInOrder(curves * 6);
-                                    for (int k = 0; k < ca.Length; k += 6)
-                                        Curve(ca[k], ca[k + 1], ca[k + 2], ca[k + 3], ca[k + 4], ca[k + 5]);
-                                }
-                                if (lines > 0)
-                                {
-                                    var la = PopInOrder(lines * 2);
-                                    for (int k = 0; k < la.Length; k += 2)
-                                    { _x += la[k]; _y += la[k + 1]; AddPoint(_x, _y, true); }
-                                }
+                                var a = PopInOrder(_stack.Count);
+                                int n = a.Length;
+                                int curveLen = n - 2;
+                                if (curveLen > 0 && curveLen % 6 == 0)
+                                    for (int k = 0; k < curveLen; k += 6)
+                                        Curve(a[k], a[k + 1], a[k + 2], a[k + 3], a[k + 4], a[k + 5]);
+                                if (n >= 2)
+                                { _x += a[n - 2]; _y += a[n - 1]; AddPoint(_x, _y, true); }
                                 break;
                             }
-                        case 25: // rlinecurve：若干 dx dy 直线 + 末尾一个六元组曲线
+                        case 25: // rlinecurve：{dxa dya}+ dxb dyb dxc dyc dxd dyd（末尾六个是曲线）
                             {
-                                int n = _stack.Count;
-                                int curves = n / 6;
-                                int lines = (n - curves * 6) / 2;
-                                if (lines > 0)
-                                {
-                                    var la = PopInOrder(lines * 2);
-                                    for (int k = 0; k < la.Length; k += 2)
-                                    { _x += la[k]; _y += la[k + 1]; AddPoint(_x, _y, true); }
-                                }
-                                if (curves > 0)
-                                {
-                                    var ca = PopInOrder(curves * 6);
-                                    for (int k = 0; k < ca.Length; k += 6)
-                                        Curve(ca[k], ca[k + 1], ca[k + 2], ca[k + 3], ca[k + 4], ca[k + 5]);
-                                }
+                                var a = PopInOrder(_stack.Count);
+                                int n = a.Length;
+                                int curveIdx = n - 6;
+                                if (curveIdx < 0) break;
+                                for (int k = 0; k + 1 < curveIdx; k += 2)
+                                { _x += a[k]; _y += a[k + 1]; AddPoint(_x, _y, true); }
+                                Curve(a[curveIdx], a[curveIdx + 1], a[curveIdx + 2],
+                                      a[curveIdx + 3], a[curveIdx + 4], a[curveIdx + 5]);
                                 break;
                             }
                         case 26: // vvcurveto：首参奇数时为 dx1；每组 dy1 dx2 dy2 dy3
@@ -601,6 +608,7 @@ public sealed class CffOutliner : IGlyphSource
                         case 19: // hintmask
                         case 20: // cntrmask
                             {
+                                StripWidth(0);
                                 if (_hintMaskBytes == 0)
                                 {
                                     // fontTools 交叉验证：mask 宽度 = ceil((stem 对数 + mask 前栈上剩余操作数对数)/8)。
@@ -609,8 +617,23 @@ public sealed class CffOutliner : IGlyphSource
                                     _hintMaskBytes = (pairs + 7) / 8;
                                     _stack.Clear();
                                 }
+                                else if (_stack.Count > 0) _stack.Clear();
                                 i += _hintMaskBytes; break;
                             }
+                        case 12: // 两字节扩展操作符：flex 系列（hflex/flex/hflex1/flex1）与已废弃 dotsection
+                            if (i < cs.Length)
+                            {
+                                byte b2 = cs[i++];
+                                switch (b2)
+                                {
+                                    case 34: Hflex(); break;
+                                    case 35: Flex(); break;
+                                    case 36: Hflex1(); break;
+                                    case 37: Flex1(); break;
+                                    default: _stack.Clear(); break; // dotsection(0) 及算术/存储类操作符（轮廓用不到）
+                                }
+                            }
+                            break;
                         case 16: // CFF2: blend（CFF 中 16 未使用）
                             if (_cff2 is not null) Blend(); else _stack.Clear();
                             break;
@@ -638,7 +661,50 @@ public sealed class CffOutliner : IGlyphSource
                 }
                 else _stack.Add(_f._nominalWidthX);
             }
-            CloseOpen();
+            if (depth == 0) CloseOpen();
+        }
+
+        /// <summary>hflex(12 34)：dx1 dx2 dy2 dx3 dx4 dx5 dx6，两段曲线，dy1/dy3/dy4/dy6=0、dy5=-dy2。</summary>
+        private void Hflex()
+        {
+            var a = PopInOrder(7);
+            if (a.Length < 7) return;
+            Curve(a[0], 0, a[1], a[2], a[3], 0);
+            Curve(a[4], 0, a[5], -a[2], a[6], 0);
+        }
+
+        /// <summary>flex(12 35)：12 个增量 + 1 个忽略的 flex depth。</summary>
+        private void Flex()
+        {
+            var a = PopInOrder(13);
+            if (a.Length < 13) return;
+            Curve(a[0], a[1], a[2], a[3], a[4], a[5]);
+            Curve(a[6], a[7], a[8], a[9], a[10], a[11]);
+        }
+
+        /// <summary>hflex1(12 36)：dx1 dy1 dx2 dy2 dx3 dx4 dx5 dy5 dx6；dy3=dy4=0，dy6=-(dy1+dy2+dy5)。</summary>
+        private void Hflex1()
+        {
+            var a = PopInOrder(9);
+            if (a.Length < 9) return;
+            double dx1 = a[0], dy1 = a[1], dx2 = a[2], dy2 = a[3], dx3 = a[4],
+                   dx4 = a[5], dx5 = a[6], dy5 = a[7], dx6 = a[8];
+            Curve(dx1, dy1, dx2, dy2, dx3, 0);
+            Curve(dx4, 0, dx5, dy5, dx6, -(dy1 + dy2 + dy5));
+        }
+
+        /// <summary>flex1(12 37)：10 个增量 + 末段补全量 d6（按总位移绝对值较大轴定向）。</summary>
+        private void Flex1()
+        {
+            var a = PopInOrder(11);
+            if (a.Length < 11) return;
+            double dx = 0, dy = 0;
+            for (int k = 0; k < 10; k += 2) { dx += a[k]; dy += a[k + 1]; }
+            double dx6, dy6;
+            if (Math.Abs(dx) > Math.Abs(dy)) { dx6 = a[10]; dy6 = -dy; }
+            else { dx6 = -dx; dy6 = a[10]; }
+            Curve(a[0], a[1], a[2], a[3], a[4], a[5]);
+            Curve(a[6], a[7], a[8], a[9], dx6, dy6);
         }
 
         /// <summary>

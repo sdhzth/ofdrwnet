@@ -8,10 +8,16 @@ namespace NetOfd.PdfWriter;
 public sealed class PdfFontResource
 {
     public required string ResourceName { get; init; }
+    /// <summary>字体注册 key（"embed:" 前缀表示来自 OFD 内嵌字体字节，CGTransform GID 可直接使用）。</summary>
+    public string Key { get; init; } = "";
     public required string BaseFontName { get; init; }
     public required TrueTypeReader Reader { get; init; }
     public HashSet<int> UsedGlyphs { get; } = new();
-    /// <summary>GID → Unicode 码位，用于 ToUnicode CMap（同一 GID 保留首次登记的码位）。</summary>
+    /// <summary>
+    /// PDF CID → Unicode 码位，用于 ToUnicode CMap（同一 CID 保留首次登记的码位）。
+    /// CID 由 <see cref="TrueTypeReader.GetPdfCid"/> 映射：TrueType/name-keyed CFF 时 CID == GID，
+    /// CID-keyed CFF 时为 CFF charset 中的 CID。
+    /// </summary>
     public Dictionary<int, int> ToUnicodeMap { get; } = new();
     public PdfReference? FontRef { get; set; }
 }
@@ -38,6 +44,7 @@ public sealed class PdfFontManager
         var resource = new PdfFontResource
         {
             ResourceName = "F" + _nextIndex++,
+            Key = key,
             BaseFontName = "AAAAAA+" + Sanitize(reader.PostScriptName),
             Reader = reader
         };
@@ -49,7 +56,7 @@ public sealed class PdfFontManager
     public void UseGlyph(PdfFontResource font, int gid, int codePoint)
     {
         font.UsedGlyphs.Add(gid);
-        font.ToUnicodeMap.TryAdd(gid, codePoint);
+        font.ToUnicodeMap.TryAdd(font.Reader.GetPdfCid(gid), codePoint);
     }
 
     /// <summary>为每页的字体资源字典登记所有字体（即使某页未用到，也无副作用）。</summary>
@@ -69,8 +76,28 @@ public sealed class PdfFontManager
     {
         foreach (var font in _fonts.Values)
         {
-            var fontFile = BuildFontFile2(font);
-            var fontFileRef = _doc.Add(fontFile);
+            bool cff = font.Reader.IsCffUsable;
+            byte[] fontProgram;
+            string fontFileKey;
+            string cidSubtype;
+            if (cff)
+            {
+                // OTTO/CFF：FontFile3 + CFF 数据流（CID-keyed CFF 用 CIDFontType0C；
+                // name-keyed CFF 同样以 CIDFontType0C 嵌入、CID == GID，由阅读器直接按 GID 索引）。
+                fontProgram = font.Reader.GetCffData();
+                fontFileKey = "FontFile3";
+                cidSubtype = "CIDFontType0";
+            }
+            else
+            {
+                fontProgram = TrueTypeSubsetter.Subset(font.Reader, font.UsedGlyphs);
+                fontFileKey = "FontFile2";
+                cidSubtype = "CIDFontType2";
+            }
+            var fontStream = new PdfStream(fontProgram).UseFlate();
+            if (cff) fontStream.Dictionary.Set("Subtype", "CIDFontType0C");
+            else fontStream.Dictionary.Set("Length1", fontProgram.Length);
+            var fontFileRef = _doc.Add(fontStream);
 
             var bbox = font.Reader.GetFontBBox();
             var descriptor = new PdfDictionary()
@@ -87,13 +114,12 @@ public sealed class PdfFontManager
                 .Set("Descent", font.Reader.Descender)
                 .Set("CapHeight", font.Reader.Ascender)
                 .Set("StemV", 80)
-                .Set("FontFile2", fontFileRef);
+                .Set(fontFileKey, fontFileRef);
             var descriptorRef = _doc.Add(descriptor);
 
-            // CIDFontType2（Identity 编码：CID == GID）
             var cidFont = new PdfDictionary()
                 .Set("Type", "Font")
-                .Set("Subtype", "CIDFontType2")
+                .Set("Subtype", cidSubtype)
                 .Set("BaseFont", font.BaseFontName)
                 .Set("CIDSystemInfo", new PdfDictionary()
                     // PDF 规范要求 Registry/Ordering 是字符串而非名字对象；
@@ -104,25 +130,26 @@ public sealed class PdfFontManager
                 .Set("FontDescriptor", descriptorRef)
                 .Set("DW", 1000);
             // /W 数组：连续同宽 CID 合并为区间 `c1 c2 w`，其余为 `c [w]`。
-            // PDF 规范要求 CID 与宽度数组平铺，不能写成 [[cid [w]] ...]（PdfPig 会报 ArrayToken 解析失败）。
-            // 逐 CID 写法会让 pdfminer/pdfplumber 的宽度解析退化到近 O(n²)（数万 CID 时解析达分钟级）。
-            // 宽度必须是 1/1000 em：hmtx 是原始字体单位（宋体 upem=256 → 全宽应写 1000 而非 256）。
+            // 宽度按 GID 从 hmtx 读取（1/1000 em），CID 由 GetPdfCid 映射（CID-keyed CFF ≠ GID）。
             var widths = new PdfArray();
-            var ordered = font.UsedGlyphs.OrderBy(g => g).ToList();
+            var ordered = font.UsedGlyphs
+                .Select(g => (cid: font.Reader.GetPdfCid(g), gid: g))
+                .OrderBy(x => x.cid)
+                .ToList();
             double Advance1000(int g) => font.Reader.GetAdvanceWidth1000(g);
             int i = 0;
             while (i < ordered.Count)
             {
-                int start = ordered[i];
-                double w0 = Advance1000(start);
+                int start = ordered[i].cid;
+                double w0 = Advance1000(ordered[i].gid);
                 int j = i + 1;
-                while (j < ordered.Count && ordered[j] == ordered[j - 1] + 1 &&
-                       Math.Abs(Advance1000(ordered[j]) - w0) < 0.5)
+                while (j < ordered.Count && ordered[j].cid == ordered[j - 1].cid + 1 &&
+                       Math.Abs(Advance1000(ordered[j].gid) - w0) < 0.5)
                     j++;
                 if (j - i >= 2)
                 {
                     widths.Add(new PdfNumber(start));
-                    widths.Add(new PdfNumber(ordered[j - 1]));
+                    widths.Add(new PdfNumber(ordered[j - 1].cid));
                     widths.Add(new PdfNumber(Math.Round(w0, 1)));
                 }
                 else
@@ -133,8 +160,8 @@ public sealed class PdfFontManager
                 i = j;
             }
             if (ordered.Count > 0) cidFont.Set("W", widths);
-            // CIDToGIDMap /Identity 可省略（默认值），显式写出更稳健
-            cidFont.Set("CIDToGIDMap", "Identity");
+            // CIDToGIDMap 仅 TrueType（CIDFontType2）适用；CIDFontType0 不得写出
+            if (!cff) cidFont.Set("CIDToGIDMap", "Identity");
             var cidFontRef = _doc.Add(cidFont);
 
             // ToUnicode CMap
@@ -151,14 +178,6 @@ public sealed class PdfFontManager
             if (toUnicodeRef is not null) type0.Set("ToUnicode", toUnicodeRef);
             font.FontRef = _doc.Add(type0);
         }
-    }
-
-    private static PdfStream BuildFontFile2(PdfFontResource font)
-    {
-        byte[] subset = TrueTypeSubsetter.Subset(font.Reader, font.UsedGlyphs);
-        var stream = new PdfStream(subset).UseFlate();
-        stream.Dictionary.Set("Length1", subset.Length);
-        return stream;
     }
 
     /// <summary>构造 ToUnicode CMap（bfchar 映射 CID → Unicode，含双字节 CID）。</summary>

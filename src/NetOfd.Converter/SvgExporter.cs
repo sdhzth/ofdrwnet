@@ -80,10 +80,11 @@ public class SvgExporter : IOfdExporter
                 var source = _maker.BuildSource(index);
                 // 与 Java 一致：文件名按“已生成数量”递增，而非原始页码
                 string dst = Path.Combine(_outDir, $"{_generated.Count}.svg");
-                using (var writer = new StringWriter())
+                // 流式写出：旧实现先用 StringWriter 缓存整页 SVG，再 ToString() + File.WriteAllText，
+                // 单页 SVG 可达 ~2MB 且产生 3 份副本；直接写文件流可削减导出期峰值内存与拷贝。
+                using (var writer = new StreamWriter(dst, false, new UTF8Encoding(false)))
                 {
                     var resources = _svgBackend.RenderSvg(source, writer, SvgResourceMode.Inline);
-                    File.WriteAllText(dst, writer.ToString(), new UTF8Encoding(false));
                     foreach (var res in resources.Files)
                         File.WriteAllBytes(Path.Combine(_outDir, res.Name), res.Data);
                 }

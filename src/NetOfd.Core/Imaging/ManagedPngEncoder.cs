@@ -74,19 +74,19 @@ public static class ManagedPngEncoder
             ? ChooseFilter(bitmap.Pixels, h, stride)
             : (byte)((int)options.Filter - 1);
 
-        var raw = new byte[h * (1 + stride)];
-        var prev = new byte[stride];
+        // 整页 raw 一次性压入 ZLibStream：相比逐行 z.Write(row)，避免 Deflate 每行分块开销；
+        // 仅分配 1 份 h*(1+stride) 缓冲（单行滤波在 span 原地计算）。
+        byte[] raw = new byte[h * (1 + stride)];
         for (int y = 0; y < h; y++)
         {
-            int rowStart = y * (1 + stride);
-            raw[rowStart] = filter;
-            ApplyFilter(bitmap.Pixels.AsSpan(y * stride, stride), prev, filter,
-                raw.AsSpan(rowStart + 1, stride));
-            Buffer.BlockCopy(bitmap.Pixels, y * stride, prev, 0, stride);
+            int off = y * (1 + stride);
+            raw[off] = filter;
+            ApplyFilter(bitmap.Pixels.AsSpan(y * stride, stride),
+                y > 0 ? bitmap.Pixels.AsSpan((y - 1) * stride, stride) : ReadOnlySpan<byte>.Empty,
+                filter, raw.AsSpan(off + 1, stride));
         }
-
         byte[] zdata;
-        using (var ms = new MemoryStream(raw.Length / 2 + 1024))
+        using (var ms = new MemoryStream(Math.Min(raw.Length / 2, 4 * 1024 * 1024) + 1024))
         {
             using (var z = new ZLibStream(ms, options.Compression, leaveOpen: true))
                 z.Write(raw, 0, raw.Length);

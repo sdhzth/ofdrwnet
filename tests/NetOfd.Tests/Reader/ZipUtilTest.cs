@@ -123,6 +123,24 @@ public class ZipUtilTest : IDisposable
             ZipUtil.UnZipFiles(Path.Combine(_root, "nope.zip"), NewDir("x")));
         Assert.Contains("解压文件不存在", ex.Message);
     }
+
+    [Fact]
+    public void UnZipFiles_ZipSlipAfterValidEntries_LeavesNoPartialDirectories()
+    {
+        var zip = BuildZip(
+            ("Good/File.txt", "ok"),
+            ("../Evil.txt", "bad"));
+        var dest = NewDir("slip_no_partial");
+
+        Assert.ThrowsAny<IOException>(() =>
+        {
+            using var src = new MemoryStream(zip);
+            ZipUtil.UnZipFiles(src, dest);
+        });
+        // 预扫描阶段只校验不落盘：非法条目报错后不应留下 Good 目录/文件
+        Assert.False(Directory.Exists(Path.Combine(dest, "Good")));
+        Assert.Empty(Directory.GetFileSystemEntries(dest));
+    }
 }
 
 /// <summary>
@@ -193,4 +211,5 @@ public class ReaderModelTest
         NameSpaceCleaner.Clean(doc); // 不应抛异常
         Assert.Equal("x", doc.Root!.Element("Text")!.Value);
     }
+
 }

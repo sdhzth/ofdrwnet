@@ -491,17 +491,29 @@ public class ResourceManage
     /// 读取字体资源引用 <c>FontFile</c> 的字节（用于内嵌/子集字体的位图渲染，对齐 Go MatchFontFiles / Java AWTMaker）。
     /// <para>路径按与 MediaFile/Profile 相同的 Res/@BaseLoc 规则解析；文件缺失/读取失败返回 null。</para>
     /// </summary>
+    // 内嵌字体字节按 CT_Font 实例缓存：渲染每个文字图元都会请求同一字体的子集字节，
+    // 未缓存时每次都要走路径解析 + 读盘 + 重新分配 byte[]（既慢又让上层按字节引用的
+    // 哈希/类型面缓存全部失效）。字体字节不可变，直接共享引用安全。
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<CT_Font, byte[]?> _fontFileBytesCache
+        = new(ReferenceEqualityComparer.Instance);
+
     public byte[]? GetFontFileBytes(CT_Font font)
     {
+        if (_fontFileBytesCache.TryGetValue(font, out var cached)) return cached;
         var file = font.FontFile;
         if (string.IsNullOrWhiteSpace(file?.Value) || !_fontSources.TryGetValue(font, out var resFile))
             return null;
         var path = ResolveResFilePath(resFile.DirPath, resFile.BaseLoc, file!.Value);
         if (path.Length == 0) return null;
         var bytes = GetRawByPath(path);
-        if (bytes is not null) return bytes;
-        var fallback = ResolveResFilePath(resFile.DirPath, null, file.Value);
-        return fallback == path ? null : GetRawByPath(fallback);
+        if (bytes is null)
+        {
+            var fallback = ResolveResFilePath(resFile.DirPath, null, file.Value);
+            bytes = fallback == path ? null : GetRawByPath(fallback);
+        }
+        // 仅在解析出字节后写缓存（资源文件表可能尚未就绪时不要固化 null）
+        if (bytes is not null) _fontFileBytesCache[font] = bytes;
+        return bytes;
     }
 
     /// <summary>

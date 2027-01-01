@@ -99,6 +99,69 @@ public class VirtualContainer : IDisposable
     /// <summary>二进制文件缓存：文件名 → 字节数组</summary>
     protected Dictionary<string, byte[]> RawFiles;
 
+    /// <summary>
+    /// 物理目录模式下 <see cref="GetRaw"/> 的有界字节缓存（按文件名）；
+    /// 与 <see cref="RawFiles"/> 分开，避免把「读盘缓存」误当作写入容器的数据而被 <see cref="WriteTo"/> 回写。
+    /// 同一图像/字体资源被 PDF 预编码与逐页渲染反复读取时复用同一 byte[]，
+    /// 消除重复 File.ReadAllBytes 的分配与 I/O（intro 42 页实测重复读盘显著）。
+    /// 并发只读安全（ConcurrentDictionary），按全局字节预算淘汰。
+    /// </summary>
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, LinkedListNode<(string Path, byte[] Data)>> s_physicalRawNodes
+        = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly LinkedList<(string Path, byte[] Data)> s_physicalRawLru = new();
+    private static readonly object s_physicalRawLock = new();
+    private const long PhysicalRawCacheBudget = 32L * 1024 * 1024;
+    private static long s_physicalRawCacheBytes;
+
+    private static byte[] ReadPhysicalRawWithCache(string filePath)
+    {
+        if (s_physicalRawNodes.TryGetValue(filePath, out var node))
+        {
+            lock (s_physicalRawLock)
+            {
+                if (s_physicalRawNodes.TryGetValue(filePath, out var fresh))
+                {
+                    s_physicalRawLru.Remove(fresh);
+                    s_physicalRawLru.AddLast(fresh);
+                    return fresh.Value.Data;
+                }
+            }
+        }
+        var data = File.ReadAllBytes(filePath);
+        if (data.Length > PhysicalRawCacheBudget / 4) return data; // 超大单文件不缓存，避免挤掉其余
+        lock (s_physicalRawLock)
+        {
+            if (s_physicalRawNodes.TryGetValue(filePath, out var existing))
+            {
+                s_physicalRawLru.Remove(existing);
+                s_physicalRawLru.AddLast(existing);
+                return existing.Value.Data;
+            }
+            var created = s_physicalRawLru.AddLast((filePath, data));
+            s_physicalRawNodes[filePath] = created;
+            s_physicalRawCacheBytes += data.Length;
+            while (s_physicalRawCacheBytes > PhysicalRawCacheBudget && s_physicalRawLru.Count > 1)
+            {
+                var first = s_physicalRawLru.First!;
+                s_physicalRawLru.RemoveFirst();
+                s_physicalRawNodes.TryRemove(first.Value.Path, out _);
+                s_physicalRawCacheBytes -= first.Value.Data.Length;
+            }
+        }
+        return data;
+    }
+
+    /// <summary>清空物理文件读盘缓存（供显式释放内存使用）。</summary>
+    public static void ClearPhysicalRawCache()
+    {
+        lock (s_physicalRawLock)
+        {
+            s_physicalRawNodes.Clear();
+            s_physicalRawLru.Clear();
+            s_physicalRawCacheBytes = 0;
+        }
+    }
+
     // P1-F：本容器缓存字典创建时所依据的兼容策略版本
     private int _cacheVersion;
 
@@ -238,7 +301,7 @@ public class VirtualContainer : IDisposable
         {
             string filePath = Path.Combine(PhysicalPath, fileName);
             if (File.Exists(filePath))
-                return File.ReadAllBytes(filePath);
+                return ReadPhysicalRawWithCache(filePath);
         }
         return null;
     }

@@ -245,6 +245,85 @@ public class ManagedJpegDecoderTest
         Assert.True(a.Pixels.AsSpan().SequenceEqual(b.Pixels), "f=1 路径必须与默认全尺寸解码逐位一致");
     }
 
+    /// <summary>
+    /// DRI 重启间隔（基线 SOF0 + RSTn）：T.81 要求重启边界重置 DC 预测器。
+    /// 本样本 4 个 MCU、DRI=1、每块 DC 差分值 8；若重启处不重置 Pred，4 块 DC 会
+    /// 累加成 8/16/24/32 导致块间亮度漂移（真实样本 Apple 报告首页 76 次重启后
+    /// Cb/Cr 饱和成荧光绿）。正确解码时 4 块内容完全相同。
+    /// </summary>
+    [Fact]
+    public void Decode_BaselineWithRestartInterval_ResetsDcPredictorAndResyncsBitstream()
+    {
+        var jpeg = BuildDriBaselineJpeg();
+        var bmp = ManagedJpegDecoder.Decode(jpeg);
+        Assert.Equal(32, bmp.Width);
+        Assert.Equal(8, bmp.Height);
+        int r0 = bmp.Pixels[0], g0 = bmp.Pixels[1], b0 = bmp.Pixels[2];
+        Assert.Equal(255, bmp.Pixels[3]);
+        Assert.True(r0 > 128, $"DC=8 解码后应亮于 128，实际 {r0}");
+        for (int y = 0; y < bmp.Height; y++)
+        for (int x = 0; x < bmp.Width; x++)
+        {
+            int k = (y * bmp.Width + x) * 4;
+            Assert.True(bmp.Pixels[k] == r0 && bmp.Pixels[k + 1] == g0 && bmp.Pixels[k + 2] == b0,
+                $"像素({x},{y})=({bmp.Pixels[k]},{bmp.Pixels[k + 1]},{bmp.Pixels[k + 2]}) 与首块 ({r0},{g0},{b0}) 不一致，疑似重启后 DC 预测器未重置");
+        }
+    }
+
+    /// <summary>构造 32×8 灰度基线 JPEG：4 个 8×8 MCU，DRI=1，MCU 间插 RST0..RST2。</summary>
+    private static byte[] BuildDriBaselineJpeg()
+    {
+        var ms = new MemoryStream();
+        void Marker(byte m, params byte[] payload)
+        {
+            ms.WriteByte(0xFF); ms.WriteByte(m);
+            ms.WriteByte((byte)((payload.Length + 2) >> 8));
+            ms.WriteByte((byte)(payload.Length + 2));
+            ms.Write(payload, 0, payload.Length);
+        }
+
+        ms.WriteByte(0xFF); ms.WriteByte(0xD8); // SOI
+
+        // DQT：表 0，64 项全 1
+        var dqt = new byte[65];
+        for (int i = 1; i < 65; i++) dqt[i] = 1;
+        Marker(0xDB, dqt);
+
+        // SOF0：8 位、高 8、宽 32、1 分量(1x1 采样、量化表 0)
+        Marker(0xC0, new byte[] { 8, 0, 8, 0, 32, 1, 1, 0x11, 0 });
+
+        // DHT(DC,0)：标准亮度 DC 表，符号 4 码字 "101"
+        var dhtDc = new byte[1 + 16 + 12];
+        dhtDc[0] = 0x00;
+        new byte[] { 0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0 }.CopyTo(dhtDc, 1);
+        for (int i = 0; i < 12; i++) dhtDc[17 + i] = (byte)i;
+        Marker(0xC4, dhtDc);
+
+        // DHT(AC,0)：极简表，仅 EOB(0x00) 码字 "00"
+        var dhtAc = new byte[1 + 16 + 1];
+        dhtAc[0] = 0x10;
+        dhtAc[2] = 1; // BITS[2]=1
+        dhtAc[17] = 0x00;
+        Marker(0xC4, dhtAc);
+
+        // DRI = 1
+        Marker(0xDD, new byte[] { 0, 1 });
+
+        // SOS：1 分量，Td=0/Ta=0，Ss=0 Se=63 AhAl=0
+        Marker(0xDA, new byte[] { 1, 1, 0x00, 0, 63, 0 });
+
+        // 每块：DC 符号 4 "101" + 值 8 "1000" + AC EOB "00" = 9 位，补 7 个 1 对齐
+        // → "1011000001111111" = 0xB0 0x7F
+        byte[] block = { 0xB0, 0x7F };
+        for (int mcu = 0; mcu < 4; mcu++)
+        {
+            ms.Write(block, 0, 2);
+            if (mcu < 3) { ms.WriteByte(0xFF); ms.WriteByte((byte)(0xD0 + mcu)); }
+        }
+        ms.WriteByte(0xFF); ms.WriteByte(0xD9); // EOI
+        return ms.ToArray();
+    }
+
     private static (double Mean, int Max) Diff(SKBitmap sk, RasterBitmap mg)
     {
         long sum = 0; int max = 0, n = 0;

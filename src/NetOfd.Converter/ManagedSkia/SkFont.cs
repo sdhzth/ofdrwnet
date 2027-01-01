@@ -23,7 +23,14 @@ public sealed class SKFont : IDisposable
         var face = ManagedSkiaFontEngine.GetFace(Typeface);
         if (face is null || string.IsNullOrEmpty(text)) { Array.Clear(glyphs); return; }
         for (int i = 0; i < glyphs.Length && i < text.Length; i++)
-            glyphs[i] = ManagedSkiaFontEngine.GlyphIndex(face, text[i].ToString());
+            glyphs[i] = ManagedSkiaFontEngine.GlyphIndex(face, text[i]);
+    }
+
+    /// <summary>单字符取字形索引（免去逐字符 ToString 分配）。</summary>
+    public ushort GetGlyph(char c)
+    {
+        var face = ManagedSkiaFontEngine.GetFace(Typeface);
+        return face is null ? (ushort)0 : ManagedSkiaFontEngine.GlyphIndex(face, c);
     }
 
     public int CountGlyphs(string text) => text?.Length ?? 0;
@@ -49,7 +56,7 @@ public sealed class SKFont : IDisposable
         double sum = 0;
         foreach (char c in text)
         {
-            ushort gid = face is null ? (ushort)0 : ManagedSkiaFontEngine.GlyphIndex(face, c.ToString());
+            ushort gid = face is null ? (ushort)0 : ManagedSkiaFontEngine.GlyphIndex(face, c);
             sum += face is null ? 0.5 : ManagedSkiaFontEngine.AdvanceRatio(face, gid);
         }
         return (float)(sum * Size * ScaleX);

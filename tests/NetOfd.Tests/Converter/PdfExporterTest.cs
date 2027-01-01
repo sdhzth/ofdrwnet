@@ -179,10 +179,10 @@ public class PdfExporterTest
     }
 
     [Fact]
-    public void PdfTextAsPath_DefaultTrue_AndToggleWorks()
+    public void PdfTextAsPath_DefaultEmbedded_AndToggleWorks()
     {
-        Assert.True(new ConverterOptions().PdfTextAsPath,
-            "PDF 文字路径化应默认开启（避免嵌入完整中文字体、保证跨查看器显示一致）");
+        Assert.False(new ConverterOptions().PdfTextAsPath,
+            "PDF 文字默认嵌入按用字子集化的字体（可提取/可检索；实测 4/5 样本体积更小、导出更快）");
 
         var dir = Dir("pdf_textpath_toggle");
         string ofd = MakeTextOfd(dir, "路径化开关验证", "第二行文字");
@@ -206,6 +206,26 @@ public class PdfExporterTest
         // 路径化不嵌入完整字体，体积应显著小于默认字体内嵌模式
         Assert.True(pathBytes > 100, "路径化 PDF 应有实际内容");
         Assert.True(fontBytes > pathBytes, $"字体内嵌模式应更大：路径 {pathBytes} vs 内嵌 {fontBytes}");
+    }
+
+    [Fact]
+    public void PdfExporter_OptionsPdfTextAsPath_TogglesEmbeddedFonts()
+    {
+        // 回归：PdfRenderSource.TextAsPath 默认 true，PdfExporter.Export 必须透传 Options.PdfTextAsPath，
+        // 否则用户显式设 false（嵌入子集字体 + 文字可提取）仍被强制转路径。
+        var dir = Dir("pdf_exporter_text_toggle");
+        string ofd = MakeTextOfd(dir, "文字模式切换验证", "第二行文字");
+        string pathPdf = Path.Combine(dir, "path.pdf");
+        string textPdf = Path.Combine(dir, "text.pdf");
+
+        using (var e = new PdfExporter(ofd, pathPdf)) { e.Options.PdfTextAsPath = true; e.Export(); }
+        using (var e = new PdfExporter(ofd, textPdf)) { e.Options.PdfTextAsPath = false; e.Export(); }
+
+        string pathBytes = System.Text.Encoding.Latin1.GetString(File.ReadAllBytes(pathPdf));
+        string textBytes = System.Text.Encoding.Latin1.GetString(File.ReadAllBytes(textPdf));
+        Assert.DoesNotContain("/BaseFont", pathBytes);
+        Assert.Contains("/BaseFont", textBytes);
+        Assert.Contains("/FontFile2", textBytes);
     }
 
     [Fact]

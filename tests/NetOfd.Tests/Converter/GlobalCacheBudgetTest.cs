@@ -34,6 +34,7 @@ public class GlobalCacheBudgetTest
             MaxEmbeddedFontData = 1,
             MaxIccProfiles = 1,
             MaxPdfFontEntries = 1,
+            MaxPdfFontBytes = 1,
         });
 
         // P1-F：缓存实例原地更新预算（不再整体替换），旧条目保留但受新预算约束。

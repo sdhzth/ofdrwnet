@@ -75,6 +75,11 @@ public sealed class SKTypeface : IDisposable
     /// <summary>供 FontKey 使用的样式位（粗 1 / 斜 2）。</summary>
     public int StyleBits => _styleBits;
 
+    // 字体引擎解析结果缓存（ManagedSkiaFontEngine.GetFace 快速出口）。
+    internal ManagedSkiaFontEngine.Face? FaceCache;
+    internal volatile bool FaceResolved;
+    internal void SetFaceCache(ManagedSkiaFontEngine.Face? face) => FaceCache = face;
+
     public static SKTypeface Default { get; } = new("Sans");
     public static SKTypeface? FromFamilyName(string family) => new(family);
     public static SKTypeface? FromFamilyName(string family, SKFontStyle style) => new(family, style);
@@ -132,7 +137,7 @@ public sealed class SKTypeface : IDisposable
         var result = new ushort[text?.Length ?? 0];
         if (face is null || string.IsNullOrEmpty(text)) return result;
         for (int i = 0; i < result.Length; i++)
-            result[i] = ManagedSkiaFontEngine.GlyphIndex(face, text[i].ToString());
+            result[i] = ManagedSkiaFontEngine.GlyphIndex(face, text[i]);
         return result;
     }
     public int GlyphCount => ManagedSkiaFontEngine.GetFace(this)?.Font.NumGlyphs ?? 0;

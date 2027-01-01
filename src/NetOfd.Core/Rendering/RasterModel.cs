@@ -87,6 +87,8 @@ public sealed record RasterCommand
     /// 此时后端不得再按命令 Transform 二次变换（否则逆矩阵放大坐标会导致超采样循环爆炸）。
     /// </summary>
     public bool ClipIsPixel { get; init; }
+    /// <summary>裁剪路径是否按偶奇规则（f* / SKPathFillType.EvenOdd）判定；false 为非零环绕。</summary>
+    public bool ClipEvenOdd { get; init; }
     public StrokeOptions? Stroke { get; init; }
     public RasterGroupKind Group { get; init; }
     public byte GroupAlpha { get; init; } = 255;
@@ -132,8 +134,11 @@ public sealed class RasterPage
     public double Height { get; init; }
     public double Dpi { get; init; } = 96;
     public IReadOnlyList<RasterCommand> Commands { get; init; } = Array.Empty<RasterCommand>();
-    public int PixelWidth => (int)Math.Ceiling(Width * Dpi / 25.4);
-    public int PixelHeight => (int)Math.Ceiling(Height * Dpi / 25.4);
+    // Ceiling 前减去容差：SKCanvas.ToPage() 以 Width=像素宽、Dpi=25.4 表示像素画布，
+    // Width*Dpi/25.4 的浮点噪声（如 1451×25.4/25.4 = 1451.0000000000002）会被 Ceiling 放大成 +1 像素，
+    // 与画布尺寸不一致后 FlushToTarget 整页丢弃 → 整页空白（Apple 报告 1451px 宽实证）。
+    public int PixelWidth => (int)Math.Ceiling(Width * Dpi / 25.4 - 1e-9);
+    public int PixelHeight => (int)Math.Ceiling(Height * Dpi / 25.4 - 1e-9);
     public RasterPage Clone() => new() { Width = Width, Height = Height, Dpi = Dpi, Commands = new List<RasterCommand>(Commands) };
 }
 

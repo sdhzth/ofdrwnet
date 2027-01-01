@@ -171,28 +171,29 @@ public class OfdSvgMaker : IDisposable
 
         string svg = svgCanvas.SvgText ?? string.Empty;
         if (options.SvgImagePassthrough && OfdPageRenderer.EndSvgImageRecords() is { } records)
-            svg = ReplaceImageHrefs(svg, records);
-        writer.Write(svg);
+            WriteImageHrefs(writer, svg, records);
+        else
+            writer.Write(svg);
     }
 
     /// <summary>
-    /// 把 SKSvgCanvas 生成的全透明占位 &lt;image&gt; 的 data URI 替换为 OFD 原始图片字节。
+    /// 把 SKSvgCanvas 生成的全透明占位 &lt;image&gt; 的 data URI 替换为 OFD 原始图片字节，
+    /// 并直接分段写入目标 writer（避免再构造一份整页 SVG 字符串副本）。
     /// <para>
     /// 占位与真实位图同尺寸，defs/use 的几何完全一致；替换只改 href 文本，
     /// 因此产物与"Skia 重编码"方案的画面几何/像素一致，但体积/耗时大幅下降。
     /// </para>
     /// </summary>
-    private static string ReplaceImageHrefs(
+    private static void WriteImageHrefs(
+        TextWriter writer,
         string svg,
         List<(string Format, byte[] Data)> records)
     {
-        if (records.Count == 0) return svg;
+        if (records.Count == 0) { writer.Write(svg); return; }
 
         // SKSvgCanvas 每次 DrawBitmap 生成一个 <image> defs，顺序与绘制调用一致；
         // 渲染器按同一顺序记录原始字节，因此按出现顺序一一替换即可。
-        // 用 IndexOf + StringBuilder 手工定位，避免 Regex.Replace 超长 replacement 的坑。
         const string oldPrefix = "data:image/png;base64,";
-        var sb = new StringBuilder(svg.Length);
         int pos = 0, idx = 0;
         while (idx < records.Count)
         {
@@ -201,14 +202,18 @@ public class OfdSvgMaker : IDisposable
             int end = svg.IndexOf('"', start + oldPrefix.Length);
             if (end < 0) break;
             var rec = records[idx++];
-            sb.Append(svg, pos, start - pos);
-            sb.Append("data:image/").Append(rec.Format).Append(";base64,")
-              .Append(Convert.ToBase64String(rec.Data));
+            writer.Write(svg.AsSpan(pos, start - pos));
+            writer.Write("data:image/");
+            writer.Write(rec.Format);
+            writer.Write(";base64,");
+            // 直接把 Base64 字符写入 writer，避免 Convert.ToBase64String 再分配大字符串
+            char[] buf = new char[((rec.Data.Length + 2) / 3) * 4];
+            int n = Convert.ToBase64CharArray(rec.Data, 0, rec.Data.Length, buf, 0);
+            writer.Write(buf, 0, n);
             pos = end;
         }
-        if (idx == 0) return svg;
-        sb.Append(svg, pos, svg.Length - pos);
-        return sb.ToString();
+        if (idx == 0) { writer.Write(svg); return; }
+        writer.Write(svg.AsSpan(pos, svg.Length - pos));
     }
 
     private List<AnnotionEntity>? _annots;
