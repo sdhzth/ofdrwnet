@@ -101,7 +101,7 @@ public class VirtualContainer : IDisposable
 
     /// <summary>
     /// 物理目录模式下 <see cref="GetRaw"/> 的有界字节缓存（按文件名）；
-    /// 与 <see cref="RawFiles"/> 分开，避免把「读盘缓存」误当作写入容器的数据而被 <see cref="WriteTo"/> 回写。
+    /// 与 <see cref="RawFiles"/> 分开，避免把「读盘缓存」误当作写入容器的数据而被回写。
     /// 同一图像/字体资源被 PDF 预编码与逐页渲染反复读取时复用同一 byte[]，
     /// 消除重复 File.ReadAllBytes 的分配与 I/O（intro 42 页实测重复读盘显著）。
     /// 并发只读安全（ConcurrentDictionary），按全局字节预算淘汰。

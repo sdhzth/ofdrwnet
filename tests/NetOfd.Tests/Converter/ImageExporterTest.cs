@@ -88,6 +88,7 @@ public class ImageExporterTest
 
         // 验证红色填充矩形确实渲染到画布上（按像素统计，避免依赖具体坐标翻转）
         using var bmp = SKBitmap.Decode(paths[0]);
+        Assert.NotNull(bmp);
         int redCount = 0;
         for (int y = 0; y < bmp.Height; y++)
             for (int x = 0; x < bmp.Width; x++)
@@ -274,6 +275,7 @@ internal static class SKBitmapLoader
     {
         using var stream = File.OpenRead(path);
         using var codec = SKCodec.Create(stream);
+        Assert.NotNull(codec);
         var info = codec.Info;
         return (info.Width, info.Height);
     }

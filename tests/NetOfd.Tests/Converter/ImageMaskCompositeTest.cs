@@ -68,6 +68,7 @@ public class ImageMaskCompositeTest
         exporter.Export(0);
         var files = Directory.GetFiles(dir, "*.png");
         using var bmp = SKBitmap.Decode(File.ReadAllBytes(files[0]));
+        Assert.NotNull(bmp);
         return bmp.GetPixel(bmp.Width / 2, bmp.Height / 2);
     }
 
