@@ -325,8 +325,10 @@ internal static class OwnPdfImageRenderer
             var opts = new ConverterOptions { PPM = ppm * factor, Background = new RasterColor(0, 0, 0, 0) };
             var source = new DefaultPageCompiler.PageSource(
                 page, reader.GetResourceManager(), wmm, hmm, opts);
-            // 纯托管图形级渲染（零 Skia）；复杂样式页自动回退整页位图编译。
-            using var bmp = OfdRendererFacade.RenderGraphicLevel(source, opts.PPM * 25.4);
+            // 矢量章必须走整页位图编译：图形级编译器在无字体后端时把文字画成矩形近似，
+            // 导致 GB/T 38540 章内「国家税务总局」等红色文字变成黑色色块（999.ofd）。
+            using var bmp = OfdRendererFacade.Render(source, OfdRendererFacade.Backends(),
+                opts.PPM * 25.4);
             return bmp is null ? null : ManagedPngEncoder.Encode(bmp);
         }
         catch { return null; }

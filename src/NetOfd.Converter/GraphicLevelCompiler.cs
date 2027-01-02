@@ -334,7 +334,7 @@ public sealed class GraphicLevelCompiler : IGraphicPageCompilerBackend
             // 字形轮廓复用键：同族/同风格/同字号/同 glyphId 的轮廓在 SVG 中只写一次
             // <defs><path id>，其余位置用 <use transform> 引用；只在支持精确字形身份时填充。
             string shapePrefix = string.Concat(family, "|", style.ToString(), "|", sizeMm.ToString("R", System.Globalization.CultureInfo.InvariantCulture), "|");
-            var paint = new RasterPaint(ManagedColorUtil.ToColorOrNull(text.TextColor) ?? ManagedColorUtil.Black);
+            var paint = new RasterPaint(ManagedColorUtil.ToColorOrNull(text.TextColor, res) ?? ManagedColorUtil.Black);
             bool any = false;
             foreach (var code in text.GetTextCodes())
             {
@@ -380,7 +380,7 @@ public sealed class GraphicLevelCompiler : IGraphicPageCompilerBackend
                 new RasterSegment(RasterVerb.Line, new RasterPoint(code.X, code.Y + size)),
                 new RasterSegment(RasterVerb.Close, default),
             };
-            var c = ManagedColorUtil.ToColorOrNull(text.TextColor) ?? ManagedColorUtil.Black;
+            var c = ManagedColorUtil.ToColorOrNull(text.TextColor, res) ?? ManagedColorUtil.Black;
             commands.Add(new RasterCommand { Path = segs, Paint = new RasterPaint(c), Transform = m });
         }
         return true;

@@ -81,6 +81,20 @@ public class NativePdfPathStyleTest
         Assert.True(content.Contains("S\n") || content.Contains("S\r"), "应输出描边指令 S，实际内容:\n" + content); // 描边
     }
 
+    [Fact]
+    public void NativePdf_StrokeOnlyPath_ShouldEmitStrokeColorRG()
+    {
+        // 纯描边（Fill=false）路径此前漏设 RG，继承 PDF 默认黑色：
+        // 999.ofd 模板中 22 条棕色表格线（StrokeColor="156 82 35"）在原生 PDF 全变黑。
+        var ofd = BuildStyleOfd(
+            "<PathObject ID=\"3\" Boundary=\"0 0 200 200\" Fill=\"false\" Stroke=\"true\" LineWidth=\"0.25\">" +
+            "<AbbreviatedData>M 0 0.2 L 200 0.2</AbbreviatedData>" +
+            "<StrokeColor Value=\"156 82 35\"/></PathObject>");
+        var content = ExportAndDecompress(ofd);
+        Assert.Contains("0.611765 0.321569 0.137255 RG", content);
+        Assert.True(content.Contains("\nS\n") || content.Contains("\nS\r"), "应输出描边指令 S");
+    }
+
     // ── helpers ──────────────────────────────────────────────────────────
 
     private static string ExportAndDecompress(string ofd)

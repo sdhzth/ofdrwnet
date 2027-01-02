@@ -36,9 +36,12 @@ internal static class OwnPdfPathRenderer
             var dash = path.DashPattern ?? dp?.DashPattern;
             double dashOffset = path.DashOffset ?? dp?.DashOffset ?? 0;
 
-            // 描边样式：线宽/线帽/线连接/斜接限制/虚线，显式复位实线避免继承上一图元
+            // 描边样式：颜色/线宽/线帽/线连接/斜接限制/虚线，显式复位实线避免继承上一图元。
+            // StrokeColor 必须在纯描边路径上也设置：此前只在 fill&&stroke 分支设色，
+            // 导致 Fill="false" 的纯描边路径继承 PDF 默认黑色（999.ofd 棕色表格线全变黑）。
             if (stroke)
             {
+                c.SetStrokeColor(sc.r, sc.g, sc.b);
                 c.SetLineWidth(lineWidth * canvas.PPM); // OFD mm → PDF pt
                 c.SetLineCap(MapCap(cap)).SetLineJoin(MapJoin(join)).SetMiterLimit(DefaultMiterLimit);
                 if (dash is { Count: > 0 } d && d.ToDoubleArray() is { Length: > 0 } arr && arr.Any(v => v > 0))
@@ -55,7 +58,6 @@ internal static class OwnPdfPathRenderer
             EmitPath(canvas, abbr!);
             if (fill && stroke)
             {
-                c.SetStrokeColor(sc.r, sc.g, sc.b);
                 if (pattern is not null) c.SetPatternFillColor(pattern);
                 else c.SetFillColor(fc.r, fc.g, fc.b);
                 if (evenOdd) c.FillAndStrokeEvenOdd();
